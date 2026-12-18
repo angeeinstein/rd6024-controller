@@ -83,13 +83,38 @@ polling (verify in phase 0).
 | 80–119 | M0–M9: V, I, OVP, OCP (4 registers each); M0 = active values | slow |
 | 256 | System (bootloader entry) | **never written** |
 
-**Verify** the scaling for the RD6024. It is expected to be 0.01 V and 0.01 A; the power and Ah
-registers may be 32 bit. Also verify which registers exist on its firmware version.
+**Compatibility (D3):** the firmware supports the whole RD60xx family and every firmware version,
+not only the owner's unit. The model comes from register 0, and the scaling from a model table
+(`tools/rdlib.py` now; the same table moves to the firmware's `core/`):
+
+| Model | IDs | V | I | P | Note |
+|---|---|---|---|---|---|
+| RD6006 | 60060–60064 | /100 | /1000 | /100 | |
+| RD6006P | 60065 | /1000 | /10000 | /1000 | |
+| RK6006 | 60066 | /100 | /1000 | /100 | |
+| RD6012 | 60120–60124 | /100 | /100 | /100 | |
+| RD6012P | 60125–60129 | /1000 | /10000 or /1000 | /1000 | current range in register 20 |
+| RD6018 | 60180–60184 | /100 | /100 | /100 | |
+| RD6018P | 60185–60189 | /1000 | /1000 | /1000 | |
+| RD6024 | 60240–60244 (60241 seen) | /100 | /100 | /100 | |
+| RD6030 | 60300–60304 (60301 seen) | /100 | /100 | /100 | |
+
+- Power (registers 12–13), Ah and Wh are 32 bit. Ah and Wh are /1000.
+- Differences between firmware versions are handled as **detected capabilities and a quirks
+  table**: the controller reads what answers, and known quirks are keyed by model and firmware.
+  Examples: the inverted buzzer register on old UniSoft versions; the preset register that does
+  not follow the front panel.
+- Unknown models or IDs are shown with a clear message and the raw values. They are never guessed
+  silently.
+- Speed and quirks are measured on the RD6024 first. Other models are added when someone measures
+  them with `rd_probe`.
 
 ### 2.3 Phase 0 checklist (before any firmware)
 
-The quickest way is a USB-TTL adapter and a small Python script on a PC (pymodbus); no ESP32 is
-needed yet.
+The tools exist: `tools/rd_probe.py` (with `tools/rd_sim.py` to try it), and the steps for the
+owner are in [`docs/hardware/phase0.md`](hardware/phase0.md). It runs on a PC with a USB-TTL
+adapter. Later the same script also runs through the firmware's debug bridge over Wi-Fi
+(section 8.2).
 
 1. Measure the module header with a multimeter: pinout, logic level (expected 3.3 V), the 5 V rail,
    and what EN does.
@@ -266,6 +291,26 @@ With about 5–10 transactions per second (measured in phase 0):
 | NiMH / NiCd | CC with a voltage cap | cap 1.60 V | −ΔV (NiMH 3–5 mV/cell, NiCd 10–20 mV/cell) or zero-ΔV plateau, dT/dt (1 °C/min, with the probe), timer, capacity limit | Top-off at C/10; trickle optional |
 | Custom | CC/CV or a stage list | anything within the hard limits | any of the above | |
 
+**All standard chemistries (D5).** Profiles are data files (JSON, one per profile, built into the
+firmware and editable in the UI), not code. The charger implements a small set of methods, and
+each profile is parameters for one of them:
+- CC/CV
+- CC/CV with precharge
+- bulk/absorption/float with temperature compensation
+- CC with −ΔV/dT-dt termination
+- a free stage list
+
+| Family | Profiles |
+|---|---|
+| Lithium-ion | NMC/NCA/LCO 4.20 V (and 4.10 long life), LiHV 4.35 V and 4.40 V, LMO 4.20 V, LiFePO4 3.60/3.65 V (and 3.45 long life), LTO 2.80 V; storage variants (3.80 V/cell, LFP 3.30 V) |
+| Sodium-ion | Na-ion 4.0 V (per datasheet, editable) |
+| Lead-acid | Flooded, calcium (Ca/Ca), AGM, spiral AGM, gel, deep cycle; each with float, temperature compensation, and equalize only where allowed |
+| Nickel | NiMH, NiCd (−ΔV, dT/dt, timer); NiZn (CC/CV 1.90 V/cell) |
+| Other | Supercapacitor / EDLC (CC/CV to the rated voltage, end by current); custom |
+
+Every value is from a datasheet or a manufacturer's guide, with the source written in the file.
+The guard clamps every profile to the hard limits.
+
 ### 6.3 Charge state machine
 
 ```
@@ -409,9 +454,14 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
 - `onEmergencyStop`: output off and every engine aborted. `onConnectionLost`: configurable; the
   default is to keep running, because the local UI and the charger have their own watchdogs.
 - Hub URL, device ID and key in NVS, set under Settings › benchlink (no recompile).
-- The benchlink library still plans a Limits module, a `PowerOutput` trait helper and the
-  `rd60xx_power_supply` example. This project is their first real user. Open question: build them
-  here first and move them into benchlink later, or build them in benchlink right away (Q4).
+- **Changes to the library go into the benchlink repository (D4).** Examples are the Limits module,
+  the `PowerOutput` trait helper and `sequencer/1`, which benchlink already plans. Other projects
+  get them too, and this repository keeps no fork.
+  - It is one library: the same source is both an ESP-IDF component and an Arduino library. This
+    project uses it as an ESP-IDF component, through a git submodule pinned to a benchlink commit.
+  - Each change is a pull request in benchlink. Then the submodule moves forward.
+  - Writing to benchlink from here needs the owner's OK and repository access when the first
+    change comes up.
 
 ### 8.2 Optional, later
 
@@ -419,6 +469,7 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
 |---|---|
 | SCPI over TCP (port 5025, `*IDN?`, `VOLT`, `CURR`, `OUTP`, `MEAS:…?`) | Lab software, lxi-tools, Python scripts. The command set of riden-dongle is a model. |
 | Modbus TCP bridge | So the original Riden PC software still works. It shares the poll budget, so it is only allowed when no engine owns the output. |
+| Debug bridge: raw Modbus RTU frames over TCP | `rd_probe.py --port socket://rd6024.local:<port>` measures through the ESP32 over Wi-Fi. Off by default, admin PIN, and only when no engine owns the output. |
 | MQTT / Home Assistant discovery | Charge status at home |
 
 ---
@@ -542,6 +593,10 @@ to LittleFS, with a smaller history.
 | D0 | 2026-12-18 | Good rather than easy: no compromises on functionality or performance for a simpler build | Owner |
 | D1 | 2026-12-18 | A plain ESP32-S3 board (8–16 MB flash, PSRAM) in its own case outside the supply, not the VibraShock board | Owner's choice. The VibraShock patterns (LED, recorder, OTA, Wi-Fi) are taken as code, not as hardware. |
 | D2 | 2026-12-18 | Web UI with npm: React + TypeScript + Vite, built and embedded in the firmware image | Owner. A large UI needs types, modules and a dev server; components can come from windtunnel-controller. Node becomes part of the firmware build. |
+| D3 | 2026-12-18 | The whole RD60xx family and every firmware version: model from register 0, scaling from a model table, capabilities detected, quirks in a table | Owner: not only for one unit |
+| D4 | 2026-12-18 | benchlink: use the library; changes are made in the benchlink repository, not here | Owner: cleaner, and other projects benefit |
+| D5 | 2026-12-18 | Charge profiles for all standard chemistries, as data files on a few charge methods | Owner |
+| D6 | 2026-12-18 | Phase 0 on a PC (Python, USB-TTL adapter); the firmware later gets a debug bridge so the same script runs over Wi-Fi | Fastest start, and no firmware needed; measures the supply, not our code |
 
 These move to `docs/decisions.md` with the first code.
 
@@ -550,12 +605,10 @@ These move to `docs/decisions.md` with the first code.
 1. ~~Board~~: decided, a plain ESP32-S3 board (D1). Still open:
    - Which exact board and how much flash: N8R8 or N16R8?
    - Is the dongle an original ESP-12F or a newer ESP8684 one? Is it kept as a spare?
-2. **Firmware version** on the RD6024 (shown at boot)?
-3. ~~Web UI stack~~: decided, React + TypeScript + Vite (D2).
-4. **benchlink library:** build the Limits module, the `PowerOutput` helper and `sequencer/1`
-   here first, or in the benchlink repository right away?
-5. **Batteries** you actually want to charge (chemistry, voltage, size), so the first profiles are
-   the ones you need.
+2. ~~Firmware version~~: all versions (D3). The owner's version comes from phase 0.
+3. ~~Web UI stack~~: React + TypeScript + Vite (D2).
+4. ~~benchlink library~~: changes go into the benchlink repository (D4).
+5. ~~Batteries~~: all standard chemistries (D5).
 6. **Working rules:** VibraShock's `CLAUDE.md` rules are the base:
    - build before done
    - CHANGELOG, ARCHITECTURE and README kept current

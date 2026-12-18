@@ -1,0 +1,202 @@
+"""Tests for rdlib, rd_sim and rd_probe. Run from the repository root:
+
+    python -m unittest discover -s tools/tests -v
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+
+TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.abspath(TOOLS))
+
+import rd_probe  # noqa: E402
+import rd_sim  # noqa: E402
+import rdlib  # noqa: E402
+
+
+class FramingTest(unittest.TestCase):
+    def test_crc_known_frame(self):
+        # Read 1 holding register at 0 from address 1: the well-known frame 01 03 00 00 00 01 84 0A.
+        self.assertEqual(rdlib.build_read(1, 0, 1).hex(" "), "01 03 00 00 00 01 84 0a")
+
+    def test_crc_ok_detects_corruption(self):
+        frame = bytearray(rdlib.build_read(1, 8, 11))
+        self.assertTrue(rdlib.crc_ok(bytes(frame)))
+        frame[3] ^= 0x01
+        self.assertFalse(rdlib.crc_ok(bytes(frame)))
+
+    def test_write_multiple_frame(self):
+        frame = rdlib.build_write_multiple(1, 48, [2026, 12, 18, 9, 30, 0])
+        self.assertEqual(frame[:7], bytes([1, 0x10, 0, 48, 0, 6, 12]))
+        self.assertEqual(len(frame), 9 + 12)
+        self.assertTrue(rdlib.crc_ok(frame))
+
+    def test_sim_split_frame(self):
+        self.assertIsNone(rd_sim.split_frame(b"\x01"))
+        self.assertEqual(rd_sim.split_frame(rdlib.build_read(1, 0, 4) + b"\x01"), 8)
+        multi = rdlib.build_write_multiple(1, 8, [1, 2])
+        self.assertIsNone(rd_sim.split_frame(multi[:-1]))
+        self.assertEqual(rd_sim.split_frame(multi), len(multi))
+
+
+class ModelTest(unittest.TestCase):
+    def test_model_ids(self):
+        self.assertEqual(rdlib.model_for_id(60241).name, "RD6024")
+        self.assertEqual(rdlib.model_for_id(60062).name, "RD6006")
+        self.assertEqual(rdlib.model_for_id(60065).name, "RD6006P")
+        self.assertEqual(rdlib.model_for_id(60301).name, "RD6030")
+        self.assertIsNone(rdlib.model_for_id(12345))
+
+    def test_decode_scaling_per_model(self):
+        regs = {8: 1234, 9: 500, 10: 1200, 11: 480, 12: 0, 13: 5760, 14: 6500}
+        rd6024 = rdlib.decode(regs, rdlib.model_by_name("RD6024"))
+        self.assertAlmostEqual(rd6024["v_set"], 12.34)
+        self.assertAlmostEqual(rd6024["i_set"], 5.00)
+        self.assertAlmostEqual(rd6024["p_out"], 57.60)
+        rd6006 = rdlib.decode(regs, rdlib.model_by_name("RD6006"))
+        self.assertAlmostEqual(rd6006["i_set"], 0.500)
+
+    def test_decode_range_model_uses_register_20(self):
+        model = rdlib.model_by_name("RD6012P")
+        self.assertAlmostEqual(rdlib.decode({9: 10000, 20: 0}, model)["i_set"], 1.0)
+        self.assertAlmostEqual(rdlib.decode({9: 10000, 20: 1}, model)["i_set"], 10.0)
+
+    def test_decode_signed_temperature_and_32_bit(self):
+        out = rdlib.decode({4: 1, 5: 7, 38: 1, 39: 0}, None)
+        self.assertEqual(out["int_temp_c"], -7)
+        self.assertAlmostEqual(out["ah"], 65.536)
+
+    def test_probe_never_writes_dangerous_registers(self):
+        self.assertEqual(rdlib.PROBE_WRITABLE & {18, 19, 256}, set())
+        self.assertEqual(rdlib.PROBE_WRITABLE & rdlib.NEVER_WRITE, set())
+
+
+class WithSimulator(unittest.TestCase):
+    """Runs the probe against rd_sim over TCP, as a user would against a real supply."""
+
+    def setUp(self):
+        self.sim = rd_sim.SimRiden("RD6024", latency_ms=2)
+        self.server = rd_sim.SimServer(self.sim, port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.results = os.path.join(self.tmp.name, "results.json")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def probe(self, *argv: str) -> str:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = rd_probe.main(["--port", self.server.url, "--baud", "115200", "--yes",
+                                  "--results", self.results, *argv])
+        self.assertEqual(code, 0, buf.getvalue())
+        return buf.getvalue()
+
+    def last_run(self) -> dict:
+        with open(self.results, encoding="utf-8") as f:
+            return json.load(f)["runs"][-1]
+
+    def test_identify(self):
+        out = self.probe("identify")
+        self.assertIn("RD6024", out)
+        data = self.last_run()["data"]
+        self.assertEqual(data["decoded"]["model_id"], 60241)
+        self.assertEqual(data["decoded"]["firmware"], "1.36")
+
+    def test_dump_reads_every_group_as_a_block(self):
+        self.probe("dump", "--scan", "120-130")
+        data = self.last_run()["data"]
+        self.assertTrue(all(g["block"] for g in data["groups"].values()))
+        self.assertAlmostEqual(data["decoded"]["v_set"], 5.0)
+        self.assertAlmostEqual(data["decoded"]["v_in"], 65.0)
+        self.assertEqual(data["decoded"]["m1"]["v"], 2.0)
+        self.assertEqual(len(data["scan"]), 11)
+
+    def test_speed(self):
+        self.probe("speed", "--count", "5")
+        data = self.last_run()["data"]
+        self.assertEqual(len(data["patterns"]), len(rd_probe.SPEED_PATTERNS))
+        self.assertTrue(all(p["ok"] == 5 for p in data["patterns"]))
+        self.assertEqual(data["block_sizes"]["120"], "ok")
+
+    def test_watch(self):
+        self.probe("watch", "--rate", "20", "--seconds", "0.3")
+        self.assertGreater(self.last_run()["data"]["samples"], 2)
+
+    def test_write_test_restores_setpoints_and_sets_clock(self):
+        before = list(self.sim.regs[8:10])
+        self.probe("write-test")
+        self.assertEqual(self.sim.regs[8:10], before)
+        written = {reg for reg, _ in self.sim.writes}
+        self.assertTrue(written <= rdlib.PROBE_WRITABLE, written)
+        self.assertEqual(self.sim.refused_writes, [])
+        self.assertNotEqual(self.sim.regs[48], 2026 - 1)
+
+    def test_write_test_refuses_when_output_is_on(self):
+        self.sim.regs[18] = 1
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = rd_probe.main(["--port", self.server.url, "--baud", "115200", "--yes",
+                                  "--results", self.results, "write-test"])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sim.writes, [])
+
+    def test_safe_writer_refuses_output_register(self):
+        client = rdlib.RtuClient(self.server.url, 115200)
+        try:
+            with self.assertRaises(RuntimeError):
+                rd_probe.SafeWriter(client).write_single(18, 1)
+        finally:
+            client.close()
+        self.assertEqual(self.sim.regs[18], 0)
+
+    def test_sim_cv_cc_and_keypad(self):
+        client = rdlib.RtuClient(self.server.url, 115200)
+        try:
+            client.write_single(18, 1)  # direct client: only the test turns the simulated output on
+            regs = dict(zip(range(8, 19), client.read_holding(8, 11)))
+            values = rdlib.decode(regs, self.sim.model)
+            self.assertEqual(values["mode"], "CV")
+            self.assertAlmostEqual(values["i_out"], 0.5)  # 5 V into 10 ohm
+            self.assertTrue(values["keypad_lock"])
+            client.write_single(9, 20)  # 0.2 A: current limited
+            values = rdlib.decode(dict(zip(range(8, 19), client.read_holding(8, 11))), self.sim.model)
+            self.assertEqual(values["mode"], "CC")
+            self.assertAlmostEqual(values["v_out"], 2.0)
+            with self.assertRaises(rdlib.ModbusException):
+                client.write_single(56, 1)  # calibration: refused by the simulator
+        finally:
+            client.close()
+
+    def test_unanswered_request_times_out(self):
+        client = rdlib.RtuClient(self.server.url, 115200, address=7, timeout_s=0.1)
+        try:
+            with self.assertRaises(rdlib.ModbusTimeout):
+                client.read_holding(0, 4)
+        finally:
+            client.close()
+
+    def test_report(self):
+        self.probe("identify")
+        self.probe("speed", "--count", "3")
+        md = os.path.join(self.tmp.name, "r.md")
+        rd_probe.main(["--results", self.results, "report", "--md", md])
+        with open(md, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("**RD6024**", text)
+        self.assertIn("| status block 8-18 |", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

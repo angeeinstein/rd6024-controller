@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pio/
+.vscode/
+dist/
+node_modules/
+# probe output while working; results that matter go to docs/hardware/
+rd-probe-results.json
+rd-probe-results.md
+watch.csv
