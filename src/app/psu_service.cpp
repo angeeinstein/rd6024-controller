@@ -587,17 +587,21 @@ void enforce_limits_locked(const char *why) {
 
 // --- NVS ------------------------------------------------------------------------------------------
 
-std::optional<float> load_milli(const char *key) {
+// Limits in NVS as u32 in units of 1/scale (V and A in micro, W in milli: finer than any model's
+// step, so a limit reloads exactly; 60 V = 60,000,000 µV fits). 0 means "no limit". A value that
+// would round to 0 is stored as 1 unit, so rounding can only make a limit stricter, never drop it.
+std::optional<float> load_scaled(const char *key, double scale) {
     const uint32_t v = store_get_u32(kNsLimits, key, 0);
     if (v == 0) {
         return std::nullopt;
     }
-    return static_cast<float>(v) / 1000.0f;
+    return static_cast<float>(static_cast<double>(v) / scale);
 }
 
-void save_milli(const char *key, const std::optional<float> &v) {
+void save_scaled(const char *key, const std::optional<float> &v, double scale) {
     if (v && std::isfinite(*v) && *v > 0) {
-        store_set_u32(kNsLimits, key, static_cast<uint32_t>(std::lround(static_cast<double>(*v) * 1000.0)));
+        const long raw = std::lround(static_cast<double>(*v) * scale);
+        store_set_u32(kNsLimits, key, static_cast<uint32_t>(raw < 1 ? 1 : raw));
     } else {
         store_erase(kNsLimits, key);
     }
@@ -605,16 +609,16 @@ void save_milli(const char *key, const std::optional<float> &v) {
 
 rdc::UserLimits load_user_limits() {
     rdc::UserLimits u;
-    u.v_max = load_milli("v_max_mv");
-    u.i_max = load_milli("i_max_ma");
-    u.p_max = load_milli("p_max_mw");
+    u.v_max = load_scaled("v_max_uv", 1e6);
+    u.i_max = load_scaled("i_max_ua", 1e6);
+    u.p_max = load_scaled("p_max_mw", 1e3);
     return u;
 }
 
 void save_user_limits(const rdc::UserLimits &u) {
-    save_milli("v_max_mv", u.v_max);
-    save_milli("i_max_ma", u.i_max);
-    save_milli("p_max_mw", u.p_max);
+    save_scaled("v_max_uv", u.v_max, 1e6);
+    save_scaled("i_max_ua", u.i_max, 1e6);
+    save_scaled("p_max_mw", u.p_max, 1e3);
 }
 
 void preset_key(int n, char *key, size_t len) {
@@ -2334,6 +2338,9 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
             cJSON_Delete(o);
             return 422;
         }
+        // As in PUT /api/limits: an explicit null removes that limit, a missing key keeps it.
+        auto is_null = [l](const char *key) { return cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(l, key)) != 0; };
+        const bool clear_v = is_null("v_max"), clear_i = is_null("i_max"), clear_p = is_null("p_max");
         rdc::UserLimits saved;
         {
             Lock lock;
@@ -2349,9 +2356,20 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
                     char qerr[160];
                     queue_setpoints_locked(d.setpoints, qerr, sizeof(qerr));
                 }
+                if (clear_v || clear_i || clear_p) {
+                    rdc::UserLimits cur = s.guard.user_limits(); // removing only raises the limits
+                    if (clear_v) cur.v_max.reset();
+                    if (clear_i) cur.i_max.reset();
+                    if (clear_p) cur.p_max.reset();
+                    s.guard.restore_user_limits(cur);
+                }
                 s.check_limits = true; // check again on the next read
             } else {
-                s.guard.restore_user_limits(u);
+                rdc::UserLimits cur = s.guard.user_limits();
+                if (u.v_max || clear_v) cur.v_max = u.v_max;
+                if (u.i_max || clear_i) cur.i_max = u.i_max;
+                if (u.p_max || clear_p) cur.p_max = u.p_max;
+                s.guard.restore_user_limits(cur);
             }
             saved = s.guard.user_limits();
             add_event_locked(rdc::EventLevel::info, "limits_changed", "Limits restored from a configuration backup.");

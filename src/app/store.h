@@ -23,8 +23,10 @@
 // | psu       | sim_model    | str, model name      | simulated model ("RD6024")                    | "RD6024"              | 0.1.0 |
 // | psu       | sim_mohm     | u32, milliohm        | simulated resistive load                      | 10000 (10 ohm)        | 0.1.0 |
 // | psu       | pname1..9    | str, < 25 chars      | names of presets M1..M9 (the supply has none) | no name               | 0.1.0 |
-// | limits    | v_max_mv     | u32, mV              | user voltage limit                            | the model's rating    | 0.1.0 |
-// | limits    | i_max_ma     | u32, mA              | user current limit                            | the model's rating    | 0.1.0 |
+// | limits    | v_max_mv     | (retired, never reuse) was u32 mV; too coarse                          | -                     | -     |
+// | limits    | i_max_ma     | (retired, never reuse) was u32 mA; too coarse for 0.1 mA models        | -                     | -     |
+// | limits    | v_max_uv     | u32, µV (0 = none)   | user voltage limit                            | the model's rating    | 0.1.0 |
+// | limits    | i_max_ua     | u32, µA (0 = none)   | user current limit                            | the model's rating    | 0.1.0 |
 // | limits    | p_max_mw     | u32, mW              | user power limit                              | the model's rating    | 0.1.0 |
 //
 // Namespaces reserved for later: "charger", "bench".
