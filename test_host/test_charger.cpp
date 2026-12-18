@@ -1060,6 +1060,42 @@ TEST(codex_nothing_connected_never_floats) {
   CHECK(aborted_with(c, AbortReason::battery_removed));
 }
 
+TEST(codex_resume_during_an_ir_step_is_not_read_as_minus_dv) {
+  // 10 NiMH cells, 2 Ah, 2 A, 0.6 ohm: a 10 s reboot during the second IR step (after the
+  // hold-off). The voltage is still low from the step when the charge resumes; that is no -dV.
+  const Profile ni = profile("nimh");
+  BatteryModelParams mp = BatteryModelParams::for_profile(ni, 10, 2.0f, 0.3f);
+  mp.probe = true;
+  mp.r0_ohm = 0.6f;
+  mp.r1_ohm = 0.3f;
+  Bench b(ni, battery("nimh", 10, 2.0f, false, true), mp);
+  b.opt.current_a = 2.0f;
+  b.opt.ir_interval_ms = 10 * 60000;
+  REQUIRE(b.start().ok);
+  int steps = 0;
+  bool low = false;
+  REQUIRE(b.run_until(3600, [&] {
+    const bool now_low = b.last.setpoints.i_set && *b.last.setpoints.i_set < 1.5f;
+    if (now_low && !low) ++steps;
+    low = now_low;
+    return steps == 2 && low;
+  }));
+  REQUIRE(b.ch.active());
+  b.step();  // one second into the step
+  const SessionState st = b.ch.save(b.now);
+  b.now += 10000;  // the reboot; the supply keeps the half current
+  Charger c;
+  REQUIRE(c.resume(b.now, st, ni, b.read(), 10000).ok);
+  b.apply(c.last_command());
+  for (int k = 0; k < 120; ++k) {
+    b.now += 1000;
+    b.apply(c.tick(b.now, b.read()));
+  }
+  CHECK(c.active());
+  CHECK(c.phase() == ChargePhase::cc);
+  CHECK(b.model.soc() < 0.8f);  // still mid-charge, so a -dV end here would have been false
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

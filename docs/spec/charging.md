@@ -357,7 +357,8 @@ Sent with every command (`backstop_changed` says when to write it). The firmware
   kept ("the voltage step is too small"). An event is sent for the first value and when it
   changes by more than its uncertainty or 10 %. Not for capacitors. The step and the 30 s after
   it are kept out of the voltage filter and out of the nickel end detection: the lowered voltage
-  would otherwise look like −ΔV.
+  would otherwise look like −ΔV. The same 30 s apply after a resume (the reboot may have come
+  during a step).
 - **State of charge:** from the resting voltage before the start (OCV table), plus the Ah the
   engine counts itself (trapezoid rule over the ticks while the output is on; across missing
   samples, up to `link_timeout_ms`, the higher of the two currents, so the count, and with it the

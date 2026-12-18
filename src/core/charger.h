@@ -393,6 +393,7 @@ class Charger {
   std::optional<float> soc_start_;
   // filters
   bool filt_init_ = false;
+  bool v_filt_init_ = false;  // the voltage filter starts after the voltage has settled
   float i_filt_ = 0, v_filt_ = 0;
   int cv_ticks_ = 0;
   float v_peak_ = NAN;

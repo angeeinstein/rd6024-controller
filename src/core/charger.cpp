@@ -638,6 +638,7 @@ void Charger::enter(int64_t t, ChargePhase phase) {
   cv_ticks_ = 0;
   cap_since_ = -1;
   filt_init_ = false;
+  v_filt_init_ = false;
   float_cc_since_ = -1;
   minute_mixed_ = true;
   if (phase == ChargePhase::cc) {
@@ -725,16 +726,23 @@ ChargeCommand Charger::tick(int64_t now_ms, const Measurement& m) {
     minute_log(t, m);
     // filters
     const float dt = have_last_ ? static_cast<float>(t - last_sample_t_) : 0.0f;
+    const float a = dt > 0 ? dt / (kFilterTauMs + dt) : 0.0f;
     if (!filt_init_) {
       i_filt_ = *m.i;
-      v_filt_ = *m.v;
       filt_init_ = true;
-    } else if (dt > 0) {
-      const float a = dt / (kFilterTauMs + dt);
+    } else {
       i_filt_ += a * (*m.i - i_filt_);
-      // The internal-resistance step lowers the voltage for a moment: keep it out of the voltage
-      // filter (nickel -dV would read it as full).
-      if (!ir_low_ && t >= ir_recover_until_) v_filt_ += a * (*m.v - v_filt_);
+    }
+    // The internal-resistance step (and a resume, which may come during one) lowers the voltage
+    // for a while: keep it out of the voltage filter, and start the filter only once the voltage
+    // has settled (nickel -dV would read a lowered voltage as full).
+    if (!ir_low_ && t >= ir_recover_until_) {
+      if (!v_filt_init_) {
+        v_filt_ = *m.v;
+        v_filt_init_ = true;
+      } else {
+        v_filt_ += a * (*m.v - v_filt_);
+      }
     }
     run_phase(t, m);
     if (outcome_ == ChargeOutcome::running) {
@@ -1012,7 +1020,7 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
 
     case ChargePhase::precharge: {
       const Precharge& q = *prof_.cccv.precharge;
-      if (filt_init_ && v_filt_ >= n * q.below_v && ph >= 10000) {
+      if (v_filt_init_ && v_filt_ >= n * q.below_v && ph >= 10000) {
         enter(t, ChargePhase::cc);
         return;
       }
@@ -1181,7 +1189,7 @@ void Charger::run_nickel_cc(int64_t t, const Measurement& m) {
   } else {
     cap_since_ = -1;
   }
-  if (ph < static_cast<int64_t>(k.holdoff_s * 1000.0f) || ir_low_ || t < ir_recover_until_) return;
+  if (ph < static_cast<int64_t>(k.holdoff_s * 1000.0f) || ir_low_ || t < ir_recover_until_ || !v_filt_init_) return;
   if (!finite(v_peak_) || v_filt_ > v_peak_) v_peak_ = v_filt_;
   if (minus_dv_usable_ && v_peak_ - v_filt_ >= *k.minus_dv_v * n) {
     nickel_full(t, DoneReason::minus_dv);
@@ -1723,6 +1731,12 @@ CheckResult Charger::resume(int64_t now_ms, const SessionState& st, const Profil
   output_seen_on_ = out_on || st.phase != ChargePhase::check;
   enter(elapsed, st.phase);
   phase_start_ = st.phase_start_ms;
+  // The reboot may have come during an internal-resistance step (the supply kept the half current),
+  // and the voltage settles after any change: the same recovery as after a step, so nickel end
+  // detection does not compare a lowered voltage with the stored peak.
+  ir_recover_until_ = elapsed + kIrRecoverMs;
+  // A step missed during the reboot waits until the voltage has settled.
+  if (next_ir_ >= 0 && next_ir_ < ir_recover_until_) next_ir_ = ir_recover_until_;
   // While the controller was off, the supply kept charging at its setpoints: count that charge
   // as an estimate (the last current for the time off), so the Ah limit stays conservative.
   if (out_on && finite(st.last_i) && st.last_i > 0) {
