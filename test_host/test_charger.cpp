@@ -1119,6 +1119,19 @@ TEST(codex_nickel_voltage_cap_without_the_mode_flag) {
   }
 }
 
+TEST(codex_a_distant_finish_by_deadline_still_starts) {
+  // NMC 4S 10 Ah at about 20 %, 24 h ahead: the current from the deadline is below the lowest
+  // useful one; the charge starts at that minimum and says it will finish early.
+  const Profile li = profile("li-ion-nmc-4v20");
+  Bench b(li, battery("li-ion-nmc-4v20", 4, 10.0f, true, false), 0.2f);
+  b.opt.finish_by_ms = b.now + 24LL * 3600 * 1000;
+  const CheckResult r = b.start();
+  CHECK(r.ok);
+  if (!r.ok) std::printf("  %s\n", r.message);
+  CHECK(note_contains(r, "It will finish early"));
+  CHECK(r.i_charge_a > 2.0f * r.term_a);
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

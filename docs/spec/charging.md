@@ -368,7 +368,7 @@ Sent with every command (`backstop_changed` says when to write it). The firmware
   absorption, at most the absorption time left.
 - **Finish by:** an end time instead of a current: `current = (1 − SoC) × capacity / coulomb_eff × k / hours`,
   with k = 1.25 (cccv), 1.6 (lead), 1.0 (nickel). Kept within the profile's maximum ("it should
-  end about … later") and above the lowest useful current (2 × the end current; nickel 0.05C)
+  end about … later") and above the lowest useful current (one current step above 2 × the end current, so the "too small for this supply" check passes; nickel 0.05C; never above what the profile and the battery allow)
   ("it will finish early"). At least 10 min ahead. Not for stage lists.
 - **Storage mode** (cccv with `storage_v`): charges to the storage voltage only.
 - **Maintain** (`ChargeOptions::maintain`, default on): lead floats and nickel trickles until

@@ -240,9 +240,13 @@ bool Charger::make_plan(int64_t now_ms, const Battery& b, const Profile& p, cons
     const float needed_ah = (1.0f - soc0) * cap / p.limits.coulomb_eff;
     const float k = p.method == ChargeMethod::cccv ? 1.25f : (p.method == ChargeMethod::lead ? 1.6f : 1.0f);
     float want = needed_ah * k / hours;
+    // The lowest useful current: one step above twice the end current, on the step grid, so the
+    // "too small for this supply" check below (end current >= half the charge current) passes.
     float lo = s.i_step;
-    if (p.method == ChargeMethod::cccv) lo = std::fmax(lo, 2.0f * std::fmax(p.cccv.term_c * cap, s.i_floor));
-    if (p.method == ChargeMethod::lead) lo = std::fmax(lo, 2.0f * std::fmax(p.lead.absorption_end_c * cap, s.i_floor));
+    if (p.method == ChargeMethod::cccv)
+      lo = std::fmax(lo, round_up(2.0f * std::fmax(p.cccv.term_c * cap, s.i_floor), s.i_step) + s.i_step);
+    if (p.method == ChargeMethod::lead)
+      lo = std::fmax(lo, round_up(2.0f * std::fmax(p.lead.absorption_end_c * cap, s.i_floor), s.i_step) + s.i_step);
     if (p.method == ChargeMethod::nickel) lo = std::fmax(lo, 0.05f * cap);
     lo = std::fmin(lo, limit);  // never above what the profile and the battery allow
     TextBuf t(note, sizeof note);
