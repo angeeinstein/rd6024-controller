@@ -17,12 +17,16 @@ from memory and must be checked on the real RD6024 first (phase 0).
    timers and auto-off conditions, sweeps and I-V curves, long recordings.
 3. **Smart battery charging:** a profile per chemistry, a battery library, a charge state machine
    with several independent safety stops, and a history per battery.
-4. **A web interface** that works offline on the LAN, on a phone and on a desktop. It uses the
-   shell and design of VibraShock.
+4. **A web interface** that works offline on the LAN, on a phone and on a desktop. It is built on
+   what VibraShock and windtunnel-controller taught (bug fixes, UI polish, performance).
 5. **benchlink** as the remote and Claude interface, built with the benchlink ESP32 library and
    the existing `power_supply` conventions (`power_output/1`, `limits/1`, `telemetry/1`,
    `sequencer/1`).
 6. **OTA updates with rollback.** One image carries both the firmware and the web UI.
+
+Principle (owner, 2026-12-18): **good rather than easy.** There are no compromises on
+functionality or performance for the sake of a simpler build. The earlier projects are sources of
+lessons, not templates to copy feature by feature.
 
 Non-goals:
 - **No load or discharge functions.** The RD6024 can only source current, not sink it. Capacity
@@ -313,27 +317,31 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
 
 ## 7. Web interface
 
-The model is **VibraShock**: it is the owner's most worked-out ESP32 interface. Its shell, look and
-connection handling are taken over. Only the content is new.
+The lessons come from **VibraShock** (connection behaviour, ESP32 server limits, look, how files
+are shown) and **windtunnel-controller** (React app, chart, dialogs, value input, export, help).
+Neither is copied as a whole.
 
-### 7.1 Technology
+### 7.1 Technology (D2)
 
 | Choice | From | Reason |
 |---|---|---|
-| UI embedded in the firmware image (no SD card or LittleFS for the UI) | VibraShock `tools/gen_html_c.py`, can-tool `embed_web.py` | One OTA image updates both the firmware and the UI. A UI hash in `/api/status` makes the page reload after an update. |
-| Vanilla JavaScript, no framework, no npm, charts drawn by hand on `<canvas>` | VibraShock | No toolchain beside PlatformIO. It is proven on the ESP32 and can be edited directly. |
-| Split into `web/*.html/css/js`; the build script joins them, gzips them and makes a C array | new | The RD6024 UI has more screens than VibraShock (charger, profiles, sequences). One 4,000-line file gets hard to work on, and gzip keeps the image small. |
-| `/api/status` polled every 1 s for all slow-changing state, plus a server-push WebSocket `/ws` for live samples and events. Commands go over REST, and errors come back as plain sentences that the UI shows. | VibraShock | The connection dot follows the poll ("offline" after 3.5 s), so one WebSocket hiccup does not make it flap. The chart redraws on `requestAnimationFrame`, not per message. WebSocket sends go through `httpd_queue_work`, at most 8 in flight. |
-| Chart: VibraShock's canvas chart, with the interaction ideas of windtunnel's `TimeChart.ts` | both | Live follow, pan/zoom, min/max per pixel, two axes (V and A), markers, an expand-to-fullscreen overlay that also works on iOS |
+| **React + TypeScript + Vite**, state in zustand | windtunnel-controller | A large UI (charger, profiles, sequences, sweeps, files, help) needs types and modules. The dev server shows the UI on the PC with instant reload, with no flash per change. Components carry over from windtunnel: `TimeChart.ts`, dialogs, keypad, `ExportDialog`, `LogBox`, help pages. |
+| Built into the firmware image: a PlatformIO pre-build script runs `npm ci && npm run build` when `web/` has changed, gzips the output and makes C arrays | can-tool `embed_web.py`, VibraShock `gen_html_c.py` | One OTA image updates both the firmware and the UI. Node is needed for the firmware build. Without it, the script stops with a clear message. |
+| Served for speed: file names with a content hash and `Cache-Control: immutable`, `index.html` `no-store`, gzip sent as is, the large screens loaded only when opened (code splitting) | new | After the first visit the page loads from the browser cache, and only `index.html` and the API come from the ESP32. A UI hash in `/api/status` makes the page reload after an update. |
+| One server-push WebSocket `/ws`: a `snapshot` on connect, then `state`, `samples` (only for channels a client subscribed to) and `event`. Commands go over REST, and errors are plain sentences. `/api/status` stays as a 1 s heartbeat. | VibraShock + windtunnel | The connection dot follows the heartbeat ("offline" after 3.5 s), so one WebSocket hiccup does not make it flap. After a reconnect the client fetches the samples it missed, so the chart has no holes. The chart redraws on `requestAnimationFrame`, not per message. Sends go through `httpd_queue_work`, at most 8 in flight. |
+| Chart: windtunnel's `TimeChart.ts` (canvas) | windtunnel + VibraShock | Live follow, pan/zoom, min/max per pixel column, axes grouped by unit, markers, history buckets from REST; VibraShock's fullscreen overlay, which also works on iOS |
 | httpd: `max_open_sockets` 7, LRU purge, header and URI limits 2048, `max_uri_handlers` raised as needed | VibraShock | Known pitfalls: blank pages with modern browser headers; endpoints that silently 404 above the handler cap |
-
-**Open (Q3):** vanilla JS as in VibraShock (recommended), or Preact + Vite if the UI grows a lot.
+| API types in one place, shared by the UI and its tests; a mock API for UI tests | windtunnel | |
+| Tests: Vitest for UI logic; Playwright checks every screen from 360×740 to 2560×1440, in light and dark | windtunnel D20 | |
+| `npm run dev` proxies `/api` and `/ws` to an ESP32 running the simulated supply, or to the real one | new | A board with no power supply attached is enough to work on the UI |
 
 ### 7.2 Look and screens
 
-The VibraShock shell:
-- **Look:** dark, GitHub-dark style palette, system font with tabular monospace numbers, cards
-  with a header strip, key/value rows, and `ok`/`warn`/`bad`/`live` pills.
+The shell combines both projects:
+- **Look:** VibraShock's dark palette (GitHub-dark style) as the default, plus a light theme for
+  bright benches (windtunnel: `prefers-color-scheme` and an override). Fixed colours per quantity
+  (V, I, P, temperature). Tabular numbers. Cards with a header strip, key/value rows, and
+  `ok`/`warn`/`bad`/`live` pills.
 - **Status bar, always visible:**
   - brand and live/offline dot
   - Wi-Fi bars and SSID, and the UTC clock
@@ -433,9 +441,9 @@ rd6024-controller/
 │   ├── core/                 pure C++: modbus, regmap, guard, charger, profiles, sequencer, battery model
 │   ├── app/                  psu, control, engines, api, web, logger, recorder (SD), wifi_manager, ota, ota_cloud, led, store, health
 │   └── main.c(pp)
-├── web/                      html/css/js → tools/gen_web.py → embedded, gzipped
+├── web/                      React + TypeScript + Vite app (package.json, src/, tests)
 ├── test/                     Unity tests of core/ on the PC (pio test -e native)
-├── tools/                    gen_web.py · rd_probe.py (phase 0) · rd_sim.py (Modbus RTU simulator on a serial port)
+├── tools/                    embed_web.py (pre-build: npm build → gzip → C arrays) · rd_probe.py (phase 0) · rd_sim.py (Modbus RTU simulator on a serial port)
 ├── pkg_firmware.py           dist/rd6024-v<ver>.bin; `pio run -t release` → GitHub release
 ├── provisioning/             make_image.py (full-flash image) · flasher.pyw (Tkinter, esptool)
 ├── CHANGELOG.md · ARCHITECTURE.md · RELEASING.md · CLAUDE.md
@@ -507,8 +515,8 @@ to LittleFS, with a smaller history.
 - **Simulated supply:** the RD6024 at register level, with a resistive load or a battery model.
   It runs in the firmware (a runtime switch) and in the `core/` tests. The UI, benchlink and the
   charger can be built and tested before the wiring exists, as `sim_psu` was for benchlink.
-- **Logic without a board:** Unity tests of `core/` on the PC, and the UI in jsdom with a mocked
-  API (VibraShock).
+- **Logic without a board:** Unity tests of `core/` on the PC, and Vitest and Playwright for the UI
+  against a mock API.
 - **Done means built:** every change is built before it is reported done.
 
 ---
@@ -531,7 +539,9 @@ to LittleFS, with a smaller history.
 
 | # | Date | Decision | Reason |
 |---|---|---|---|
+| D0 | 2026-12-18 | Good rather than easy: no compromises on functionality or performance for a simpler build | Owner |
 | D1 | 2026-12-18 | A plain ESP32-S3 board (8–16 MB flash, PSRAM) in its own case outside the supply, not the VibraShock board | Owner's choice. The VibraShock patterns (LED, recorder, OTA, Wi-Fi) are taken as code, not as hardware. |
+| D2 | 2026-12-18 | Web UI with npm: React + TypeScript + Vite, built and embedded in the firmware image | Owner. A large UI needs types, modules and a dev server; components can come from windtunnel-controller. Node becomes part of the firmware build. |
 
 These move to `docs/decisions.md` with the first code.
 
@@ -541,8 +551,7 @@ These move to `docs/decisions.md` with the first code.
    - Which exact board and how much flash: N8R8 or N16R8?
    - Is the dongle an original ESP-12F or a newer ESP8684 one? Is it kept as a spare?
 2. **Firmware version** on the RD6024 (shown at boot)?
-3. **Web UI stack:** vanilla JS as in VibraShock, split into files and gzipped (recommended), or
-   Preact + Vite?
+3. ~~Web UI stack~~: decided, React + TypeScript + Vite (D2).
 4. **benchlink library:** build the Limits module, the `PowerOutput` helper and `sequencer/1`
    here first, or in the benchlink repository right away?
 5. **Batteries** you actually want to charge (chemistry, voltage, size), so the first profiles are
