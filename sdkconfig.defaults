@@ -1,0 +1,60 @@
+# sdkconfig defaults for every chip. Chip-specific settings (console, flash, PSRAM, CPU clock) are
+# in sdkconfig.defaults.<chip>, which ESP-IDF adds on its own for the target being built.
+# Every block says why it is here. PlatformIO writes the full result to sdkconfig.<env> (not
+# committed); delete that file after changing this one, or the old values stay.
+
+# --- OTA rollback (CLAUDE.md, PLAN 9.1) ---------------------------------------------------------
+# A new image boots "pending verify" and becomes permanent only when app_main reaches its last
+# line, ota_mark_valid(). A crash before that makes the bootloader go back to the previous slot.
+# Every init before it warns and continues on missing hardware, so only a real crash rolls back.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# --- Main task stack ------------------------------------------------------------------------------
+# app_main runs the whole boot sequence, including JSON and printf-heavy logging.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# --- HTTP server (VibraShock lessons) -------------------------------------------------------------
+# WebSocket for the live push on /ws.
+CONFIG_HTTPD_WS_SUPPORT=y
+# The default 512-byte header budget is too small for real browsers: User-Agent, Accept-*,
+# Sec-Fetch-*, sec-ch-ua-* client hints, the WebSocket handshake headers and our session cookie.
+# Above it the server answers nothing and the browser shows a blank page ("header fields are too
+# long"). The URI limit covers the history query strings.
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+CONFIG_HTTPD_MAX_URI_LEN=1024
+
+# --- LWIP socket pool -----------------------------------------------------------------------------
+# The default 10 is used up by the web server alone (max_open_sockets 7 + 3 internal), which left
+# nothing for mDNS, SNTP and the outbound HTTPS client (OTA from GitHub, later benchlink).
+# 16 is the LWIP maximum.
+CONFIG_LWIP_MAX_SOCKETS=16
+
+# --- TLS ------------------------------------------------------------------------------------------
+# Server certificates (GitHub API and its release download host, later the benchlink hub) are
+# checked against ESP-IDF's CA bundle. The full bundle, so an unusual chain still validates.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+# A bulk TLS download receives full 16 KB records. Internal RAM (shared with Wi-Fi and httpd) has
+# no 16 KB block to spare, which made VibraShock's OTA download fail with -0x7F00. mbedTLS
+# allocates from PSRAM instead (only TLS is affected), with buffers sized to the actual records.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+
+# --- Core dump to flash (/api/health "last_crash") ------------------------------------------------
+# A panic writes an ELF core dump into the 64 KB coredump partition. The ELF format is needed for
+# esp_core_dump_get_summary() (task, PC, backtrace), which /api/health reports.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+
+# --- FreeRTOS task list (/api/health "tasks") -----------------------------------------------------
+# uxTaskGetSystemState() needs the trace facility; the core ID shows which core a task runs on.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
+
+# --- FreeRTOS tick: 1 ms -----------------------------------------------------------------------
+# The psu task waits for Modbus answers and the inter-frame gap in steps of one tick. At the
+# default 100 Hz a wait could be up to 10 ms late, which adds jitter to the 5 Hz status poll and
+# wastes bus time (the gap at 115200 baud is only 1.75 ms). can-tool uses 1000 Hz for the same
+# reason. The extra tick interrupts cost well under 1 % CPU.
+CONFIG_FREERTOS_HZ=1000

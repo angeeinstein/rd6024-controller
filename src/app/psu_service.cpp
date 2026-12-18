@@ -1,0 +1,2228 @@
+// The psu service: the seam of psu_service.h on top of the portable core (src/core).
+//
+// One task, "psu", owns the bus. It runs the loop of test_host/test_integration.cpp:
+//   scheduler.next -> master (UART or simulator) -> decode into SupplyState -> scheduler.on_result
+// Everything else (HTTP handlers, the button, the ws push task, the LED) goes through the
+// functions below, which take a mutex for a few microseconds at most: no bus I/O ever happens
+// under it. Writes are queued into the scheduler; the psu task sends them in its next slot.
+//
+// STOP never waits for anything: psu_service_stop() sets an atomic flag and wakes the task.
+// The flag is applied (guard latch + scheduler STOP, which goes ahead of everything) by the next
+// one to take the mutex, at the latest by the psu task before its next transaction. Status
+// answers count a pending flag as latched, so STOP shows at once.
+//
+// Thread model:
+//   g_mtx      guards the Service (scheduler, guard, state, events, counters)
+//   g_hist_mtx guards the history ring (appended by the psu task; read by httpd and ws push)
+//   lock order: g_mtx before g_hist_mtx; nobody takes g_mtx while holding g_hist_mtx.
+
+#include "psu_service.h"
+
+#include <atomic>
+#include <cstdarg>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <limits>
+#include <memory>
+#include <optional>
+
+#include "cJSON.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "events.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "guard.h"
+#include "history.h"
+#include "mem.h"
+#include "modbus_master.h"
+#include "pins.h"
+#include "poll_scheduler.h"
+#include "rd_models.h"
+#include "sim_rd60xx.h"
+#include "store.h"
+#include "timeutil.h"
+#include "transport.h"
+#include "uart_transport.h"
+
+namespace {
+
+using rdc::GroupId;
+using rdc::LinkState;
+using rdc::PollKind;
+using rdc::PollTx;
+using rdc::Reply;
+using rdc::Setpoints;
+
+const char *TAG = "psu";
+
+// --- configuration ------------------------------------------------------------------------------
+constexpr uint32_t kDefaultBaud = 115200;
+constexpr const char *kNsPsu = "psu";
+constexpr const char *kNsLimits = "limits";
+constexpr const char *kDefaultSimModel = "RD6024";
+constexpr float kDefaultSimOhms = 10.0f;
+constexpr int64_t kSimLatencyUs = 40000; // the stock firmware answers after ~40 ms
+
+// The psu task: above httpd (5) and the Wi-Fi task, below the button task (12). Pinned to core 1,
+// away from the Wi-Fi/LWIP tasks on core 0, so bus timing does not depend on network load.
+// Stack in internal RAM: PSRAM would be allowed (the task never writes flash), but this is the
+// timing-critical bus owner, and internal RAM is faster and is not stalled by PSRAM cache misses.
+constexpr UBaseType_t kTaskPriority = 10;
+constexpr uint32_t kTaskStack = 6144;
+constexpr BaseType_t kTaskCore = 1;
+constexpr int64_t kIdleWaitMaxMs = 200; // wake at least this often (link supervision)
+
+// History: every channel of api.md at the status rate (200 ms), ~30 min, in PSRAM.
+constexpr int64_t kHistoryDtMs = 200;
+constexpr size_t kHistoryCapacity = 9000; // 30 min at 5 Hz
+constexpr size_t kChannelCount = 9;
+struct ChannelInfo {
+    const char *name;
+    const char *unit;
+    const char *label;
+    int decimals;
+};
+constexpr ChannelInfo kChannels[kChannelCount] = {
+    {"out1.v", "V", "Voltage", 3},
+    {"out1.i", "A", "Current", 4},
+    {"out1.p", "W", "Power", 3},
+    {"out1.v_set", "V", "Voltage setpoint", 3},
+    {"out1.i_set", "A", "Current setpoint", 4},
+    {"out1.on", "", "Output on", 0},
+    {"in.v", "V", "Input voltage", 2},
+    {"temp.int", "\xC2\xB0" "C", "Internal temperature", 1},
+    {"temp.ext", "\xC2\xB0" "C", "Probe temperature", 1},
+};
+constexpr int kDefaultMaxPoints = 2000;
+constexpr int kMaxMaxPoints = 10000;
+
+constexpr size_t kEventCapacity = 128; // 128 x ~200 B: above the PSRAM malloc threshold
+constexpr size_t kSnapshotEvents = 20;
+constexpr size_t kPresetNameLen = 25;
+constexpr int64_t kStopRepeatMs = 2000;
+// M0's OVP ceiling: 62 V on the 60 V models (RD60xx menu range), i.e. v_max x 62/60.
+constexpr float kOvpCeilingFactor = 62.0f / 60.0f;
+constexpr float kOcpCeilingFactor = 1.05f;
+
+const float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+// ------------------------------------------------------------------------------------------------
+// Globals that exist before psu_service_start() (events and STOP may come early)
+
+// The mutexes are created on first use (from whichever task comes first: the LED task may ask
+// before app_main reaches psu_service_start), not in a global constructor.
+portMUX_TYPE g_init_mux = portMUX_INITIALIZER_UNLOCKED;
+StaticSemaphore_t g_mtx_buf;
+SemaphoreHandle_t g_mtx_handle = nullptr;
+StaticSemaphore_t g_hist_mtx_buf;
+SemaphoreHandle_t g_hist_mtx_handle = nullptr;
+
+void create_mutexes() {
+    taskENTER_CRITICAL(&g_init_mux);
+    if (g_mtx_handle == nullptr) {
+        g_mtx_handle = xSemaphoreCreateMutexStatic(&g_mtx_buf); // static: cannot fail
+        g_hist_mtx_handle = xSemaphoreCreateMutexStatic(&g_hist_mtx_buf);
+    }
+    taskEXIT_CRITICAL(&g_init_mux);
+}
+
+SemaphoreHandle_t main_mtx() {
+    if (g_mtx_handle == nullptr) {
+        create_mutexes();
+    }
+    return g_mtx_handle;
+}
+
+SemaphoreHandle_t hist_mtx() {
+    if (g_hist_mtx_handle == nullptr) {
+        create_mutexes();
+    }
+    return g_hist_mtx_handle;
+}
+
+rdc::EventLog g_events(kEventCapacity); // one allocation at start-up (~26 KB, PSRAM)
+
+std::atomic<bool> g_stop_req{false};
+std::atomic<int> g_stop_src{PSU_SRC_WEB};
+TaskHandle_t g_task = nullptr;
+
+rdc::History *g_history = nullptr; // under g_hist_mtx
+
+// ------------------------------------------------------------------------------------------------
+// The service (all under g_mtx, except the bus objects, which only the psu task touches)
+
+struct Service {
+    // Bus objects: psu task only.
+    rdcapp::EspClock clock;
+    rdcapp::UartTransport uart;
+    std::unique_ptr<rdc::SimRd60xx> sim;
+    std::unique_ptr<rdc::ResistiveLoad> load;
+    std::unique_ptr<rdc::SimTransport> sim_transport;
+    std::unique_ptr<rdc::ModbusMaster> master;
+
+    // Mode (written by HTTP handlers as a request, applied by the psu task).
+    bool sim_on = false;
+    char sim_model[12] = "";
+    float sim_ohms = kDefaultSimOhms;
+    uint32_t baud = kDefaultBaud;
+    bool transport_ok = false;
+    bool switch_pending = true; // the first loop builds the transport
+    bool want_sim = false;
+    char want_model[12] = "";
+    float want_ohms = kDefaultSimOhms;
+
+    // Supply knowledge.
+    rdc::PollScheduler sched;
+    rdc::Guard guard;
+    rdc::SupplyState state;
+    const rdc::Model *model = nullptr;
+    rdc::MasterStats stats; // copy of the master's, for /api/supply
+
+    // Change tracking.
+    uint32_t state_seq = 1;
+    LinkState last_link = LinkState::none;
+    bool wrote_since_read = false; // a write to 8..19 since the last status read
+    bool check_limits = false;     // enforce the limits after the next status read
+    bool unknown_reported = false;
+    int64_t cc_cv_since_ms = -1;
+    int64_t last_stop_ms = -1;
+
+    char preset_names[10][kPresetNameLen] = {};
+};
+
+Service *g_svc = nullptr;
+
+// ------------------------------------------------------------------------------------------------
+// Helpers
+
+int64_t now_ms() {
+    return time_ms_since_boot();
+}
+
+void add_event_locked(rdc::EventLevel level, const char *name, const char *text) {
+    g_events.add(now_ms(), level, name, text);
+    ESP_LOGI(TAG, "event %s: %s", name, text);
+}
+
+rdc::EventLevel to_level(psu_event_level_t l) {
+    switch (l) {
+        case PSU_EV_WARNING: return rdc::EventLevel::warning;
+        case PSU_EV_ALARM: return rdc::EventLevel::alarm;
+        default: return rdc::EventLevel::info;
+    }
+}
+
+const char *source_phrase(int src) {
+    switch (src) {
+        case PSU_SRC_BUTTON: return "the button";
+        case PSU_SRC_BENCHLINK: return "benchlink";
+        case PSU_SRC_SYSTEM: return "the controller";
+        default: return "the web interface";
+    }
+}
+
+void wake_task() {
+    if (g_task != nullptr) {
+        xTaskNotifyGive(g_task);
+    }
+}
+
+// Applies a pending STOP. Caller holds g_mtx.
+void apply_pending_stop_locked() {
+    if (g_svc == nullptr || !g_stop_req.exchange(false)) {
+        return;
+    }
+    // Idempotent: a second STOP while latched or within 2 s (e.g. WS and REST from one click)
+    // is sent again to the supply but makes no second event.
+    const int64_t now = now_ms();
+    const bool repeat = g_svc->guard.stop_latched() ||
+                        (g_svc->last_stop_ms >= 0 && now - g_svc->last_stop_ms < kStopRepeatMs);
+    g_svc->guard.stop();
+    g_svc->sched.request_stop();
+    g_svc->state_seq++;
+    g_svc->last_stop_ms = now;
+    if (repeat) {
+        return;
+    }
+    char text[120];
+    snprintf(text, sizeof(text), "STOP from %s. The output is off and stays off until STOP is released.",
+             source_phrase(g_stop_src.load()));
+    add_event_locked(rdc::EventLevel::warning, "stop", text);
+}
+
+class Lock {
+ public:
+    Lock() {
+        xSemaphoreTake(main_mtx(), portMAX_DELAY);
+        apply_pending_stop_locked();
+    }
+    ~Lock() { xSemaphoreGive(main_mtx()); }
+    Lock(const Lock &) = delete;
+    Lock &operator=(const Lock &) = delete;
+};
+
+class HistLock {
+ public:
+    HistLock() { xSemaphoreTake(hist_mtx(), portMAX_DELAY); }
+    ~HistLock() { xSemaphoreGive(hist_mtx()); }
+    HistLock(const HistLock &) = delete;
+    HistLock &operator=(const HistLock &) = delete;
+};
+
+Setpoints current_locked() {
+    Setpoints s;
+    s.v_set = g_svc->state.v_set;
+    s.i_set = g_svc->state.i_set;
+    s.on = g_svc->state.output;
+    return s;
+}
+
+double round_to(float v, int decimals) {
+    double m = 1.0;
+    for (int k = 0; k < decimals; k++) {
+        m *= 10.0;
+    }
+    return std::round(static_cast<double>(v) * m) / m;
+}
+
+void add_num(cJSON *o, const char *key, const std::optional<float> &v, int decimals) {
+    if (v && std::isfinite(*v)) {
+        cJSON_AddNumberToObject(o, key, round_to(*v, decimals));
+    } else {
+        cJSON_AddNullToObject(o, key);
+    }
+}
+
+void add_bool(cJSON *o, const char *key, const std::optional<bool> &v) {
+    if (v) {
+        cJSON_AddBoolToObject(o, key, *v);
+    } else {
+        cJSON_AddNullToObject(o, key);
+    }
+}
+
+// Prints obj into buf and deletes it. Returns the length, or -1 when it does not fit.
+int print_into(cJSON *obj, char *buf, size_t len) {
+    if (obj == nullptr) {
+        return -1;
+    }
+    const bool ok = len > 5 && cJSON_PrintPreallocated(obj, buf, static_cast<int>(len) - 5, false);
+    cJSON_Delete(obj);
+    return ok ? static_cast<int>(strlen(buf)) : -1;
+}
+
+// "12.345" / "null", trailing zeros dropped. buf >= 24 bytes.
+const char *fmt_float(float v, int decimals, char *buf, size_t len) {
+    if (!std::isfinite(v)) {
+        snprintf(buf, len, "null");
+        return buf;
+    }
+    snprintf(buf, len, "%.*f", decimals, static_cast<double>(v));
+    if (decimals > 0) {
+        char *p = buf + strlen(buf) - 1;
+        while (p > buf && *p == '0') {
+            *p-- = '\0';
+        }
+        if (*p == '.') {
+            *p = '\0';
+        }
+    }
+    if (strcmp(buf, "-0") == 0) {
+        snprintf(buf, len, "0");
+    }
+    return buf;
+}
+
+// Appends printf output to a buffer; tracks overflow.
+struct Out {
+    char *buf;
+    size_t len;
+    size_t off = 0;
+    bool ok = true;
+    void put(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+        if (!ok) {
+            return;
+        }
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = vsnprintf(buf + off, len - off, fmt, ap);
+        va_end(ap);
+        if (n < 0 || static_cast<size_t>(n) >= len - off) {
+            ok = false;
+            return;
+        }
+        off += static_cast<size_t>(n);
+    }
+    int result() const { return ok ? static_cast<int>(off) : -1; }
+};
+
+// --- model / refusals ---------------------------------------------------------------------------
+
+// The 409 sentence when no model is known (never guess). Caller holds g_mtx.
+void no_model_text_locked(char *err, size_t len) {
+    const LinkState link = g_svc->sched.link(now_ms());
+    if (g_svc->state.model_id && g_svc->model == nullptr) {
+        snprintf(err, len,
+                 "The supply reports model id %u, which this firmware does not know. Setpoints are "
+                 "refused until it is added to the model table.",
+                 static_cast<unsigned>(*g_svc->state.model_id));
+    } else if (link == LinkState::local) {
+        snprintf(err, len, "Local mode is on: the front panel is in use. Switch to Remote first.");
+    } else if (link == LinkState::none) {
+        snprintf(err, len, "No supply is connected.");
+    } else {
+        snprintf(err, len, "The supply's model is not known yet. Wait for the supply to answer, then try again.");
+    }
+}
+
+// Queues a write and maps the result to an HTTP status. Caller holds g_mtx.
+int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err, size_t len) {
+    const rdc::QueueResult q = g_svc->sched.queue_write(start, values, count);
+    switch (q) {
+        case rdc::QueueResult::queued:
+        case rdc::QueueResult::coalesced:
+            wake_task();
+            return 200;
+        case rdc::QueueResult::full:
+            snprintf(err, len, "The supply is busy. Try again in a moment.");
+            return 503;
+        default:
+            if (g_svc->sched.local()) {
+                snprintf(err, len, "Local mode is on: the front panel is in use. Switch to Remote first.");
+            } else {
+                snprintf(err, len, "This write is not allowed.");
+            }
+            return 409;
+    }
+}
+
+// Turns accepted setpoints into writes (as test_integration's apply()). Caller holds g_mtx.
+int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
+    Service &s = *g_svc;
+    std::optional<uint16_t> v, i;
+    if (sp.v_set) {
+        if (s.model == nullptr || !(v = rdc::encode_voltage(*s.model, *sp.v_set))) {
+            snprintf(err, len, "The voltage cannot be encoded for this supply.");
+            return 422;
+        }
+    }
+    if (sp.i_set) {
+        if (s.model == nullptr || !(i = rdc::encode_current(*s.model, *sp.i_set, s.state.current_range))) {
+            snprintf(err, len, "The current range of the supply is not known yet. Try again in a moment.");
+            return 409;
+        }
+    }
+    int status = 200;
+    if (v && i) {
+        const uint16_t vi[2] = {*v, *i};
+        status = queue_locked(rdc::reg::kVSet, vi, 2, err, len);
+    } else if (v) {
+        status = queue_locked(rdc::reg::kVSet, &*v, 1, err, len);
+    } else if (i) {
+        status = queue_locked(rdc::reg::kISet, &*i, 1, err, len);
+    }
+    if (status == 200 && sp.on) {
+        const uint16_t on = *sp.on ? 1 : 0;
+        status = queue_locked(rdc::reg::kOutput, &on, 1, err, len);
+    }
+    return status;
+}
+
+// Lowers setpoints that are above the limits (after a front-panel change, new limits, or the
+// model becoming known). Caller holds g_mtx.
+void enforce_limits_locked(const char *why) {
+    Service &s = *g_svc;
+    if (!s.guard.hardware_known() || s.sched.local()) {
+        return;
+    }
+    const Setpoints fix = s.guard.enforce(current_locked());
+    if (!fix.v_set && !fix.i_set) {
+        return;
+    }
+    char err[96];
+    if (queue_setpoints_locked(fix, err, sizeof(err)) != 200) {
+        ESP_LOGW(TAG, "could not lower the setpoints: %s", err);
+        return;
+    }
+    char text[160], a[16], b[16];
+    if (fix.v_set && fix.i_set) {
+        rdc::format_number(*fix.v_set, a, sizeof(a));
+        rdc::format_number(*fix.i_set, b, sizeof(b));
+        snprintf(text, sizeof(text), "Setpoints lowered to %s V and %s A to fit the limits (%s).", a, b, why);
+    } else if (fix.v_set) {
+        rdc::format_number(*fix.v_set, a, sizeof(a));
+        snprintf(text, sizeof(text), "Voltage setpoint lowered to %s V to fit the limits (%s).", a, why);
+    } else {
+        rdc::format_number(*fix.i_set, b, sizeof(b));
+        snprintf(text, sizeof(text), "Current setpoint lowered to %s A to fit the limits (%s).", b, why);
+    }
+    add_event_locked(rdc::EventLevel::warning, "setpoint_lowered", text);
+}
+
+// --- NVS ------------------------------------------------------------------------------------------
+
+std::optional<float> load_milli(const char *key) {
+    const uint32_t v = store_get_u32(kNsLimits, key, 0);
+    if (v == 0) {
+        return std::nullopt;
+    }
+    return static_cast<float>(v) / 1000.0f;
+}
+
+void save_milli(const char *key, const std::optional<float> &v) {
+    if (v && std::isfinite(*v) && *v > 0) {
+        store_set_u32(kNsLimits, key, static_cast<uint32_t>(std::lround(static_cast<double>(*v) * 1000.0)));
+    } else {
+        store_erase(kNsLimits, key);
+    }
+}
+
+rdc::UserLimits load_user_limits() {
+    rdc::UserLimits u;
+    u.v_max = load_milli("v_max_mv");
+    u.i_max = load_milli("i_max_ma");
+    u.p_max = load_milli("p_max_mw");
+    return u;
+}
+
+void save_user_limits(const rdc::UserLimits &u) {
+    save_milli("v_max_mv", u.v_max);
+    save_milli("i_max_ma", u.i_max);
+    save_milli("p_max_mw", u.p_max);
+}
+
+void preset_key(int n, char *key, size_t len) {
+    snprintf(key, len, "pname%d", n);
+}
+
+// ------------------------------------------------------------------------------------------------
+// The psu task
+
+// Builds the transport for the requested mode and forgets everything about the old supply.
+// psu task only; holds g_mtx.
+void apply_mode_locked() {
+    Service &s = *g_svc;
+    s.switch_pending = false;
+    s.master.reset();
+    s.sim_transport.reset();
+    s.sim.reset();
+    s.load.reset();
+    s.sim_on = s.want_sim;
+    snprintf(s.sim_model, sizeof(s.sim_model), "%s", s.want_model);
+    s.sim_ohms = s.want_ohms;
+
+    rdc::Transport *transport = nullptr;
+    if (s.sim_on) {
+        const rdc::Model *m = rdc::model_by_name(s.sim_model);
+        if (m == nullptr) {
+            m = rdc::model_by_name(kDefaultSimModel);
+        }
+        s.sim = std::make_unique<rdc::SimRd60xx>(*m);
+        s.load = std::make_unique<rdc::ResistiveLoad>(s.sim_ohms);
+        s.sim->set_load(s.load.get());
+        s.sim_transport = std::make_unique<rdc::SimTransport>(*s.sim, s.clock, kSimLatencyUs, kDefaultBaud);
+        transport = s.sim_transport.get();
+    } else {
+        if (!s.uart.ready() || s.uart.baud() != s.baud) {
+            s.uart.begin(PSU_UART_NUM, PIN_PSU_TX, PIN_PSU_RX, s.baud);
+        }
+        transport = s.uart.ready() ? static_cast<rdc::Transport *>(&s.uart) : nullptr;
+    }
+    s.transport_ok = transport != nullptr;
+    if (transport != nullptr) {
+        s.master = std::make_unique<rdc::ModbusMaster>(*transport, s.clock);
+    }
+
+    // A different supply: nothing known about it yet. User limits and a latched STOP stay.
+    const rdc::UserLimits user = s.guard.user_limits();
+    const bool stopped = s.guard.stop_latched();
+    s.guard = rdc::Guard();
+    s.guard.restore_user_limits(user);
+    if (stopped) {
+        s.guard.stop();
+    }
+    s.sched = rdc::PollScheduler();
+    s.state = rdc::SupplyState();
+    s.model = nullptr;
+    s.stats = rdc::MasterStats();
+    s.last_link = LinkState::none;
+    s.wrote_since_read = false;
+    s.unknown_reported = false;
+    s.cc_cv_since_ms = -1;
+    s.state_seq++;
+    {
+        HistLock h;
+        if (g_history != nullptr) {
+            g_history->clear();
+        }
+    }
+    ESP_LOGI(TAG, "supply link: %s", s.sim_on ? "simulator" : (s.transport_ok ? "UART" : "none (UART failed)"));
+}
+
+// The model from the identity block. Never guessed. Holds g_mtx.
+void update_model_locked() {
+    Service &s = *g_svc;
+    const rdc::Model *m = rdc::model_for_id(*s.state.model_id);
+    if (m == s.model) {
+        if (m == nullptr && !s.unknown_reported) {
+            s.unknown_reported = true;
+            char text[160];
+            snprintf(text, sizeof(text),
+                     "The supply reports model id %u, which this firmware does not know. "
+                     "Setpoints are refused until it is added.",
+                     static_cast<unsigned>(*s.state.model_id));
+            add_event_locked(rdc::EventLevel::alarm, "model_unknown", text);
+        }
+        return;
+    }
+    s.model = m;
+    s.sched.set_model(m);
+    if (m == nullptr) {
+        s.unknown_reported = false;
+        update_model_locked(); // reports it
+        return;
+    }
+    const uint16_t idiv = m->has_ranges() ? m->i_div_by_range[m->range_count - 1] : m->i_div;
+    s.guard.set_hardware(rdc::hardware_limits(*m), 1.0f / static_cast<float>(idiv));
+    s.check_limits = true;
+    char fw[12] = "?";
+    if (s.state.firmware_raw) {
+        rdc::format_firmware(*s.state.firmware_raw, fw, sizeof(fw));
+    }
+    char text[120];
+    snprintf(text, sizeof(text), "Found %s %s, firmware %s.", s.sim_on ? "a simulated" : "an", m->name, fw);
+    add_event_locked(rdc::EventLevel::info, "psu_found", text);
+}
+
+// After every status read: front-panel changes, protection, CC/CV time, limits, history.
+// Holds g_mtx. prev = the state before this read.
+void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
+    Service &s = *g_svc;
+    const rdc::SupplyState &st = s.state;
+
+    // Setpoints or output changed without a write from us: someone is at the front panel.
+    if (!s.wrote_since_read) {
+        char text[160] = "";
+        if (prev.output && st.output && *prev.output != *st.output) {
+            snprintf(text, sizeof(text), "The output was switched %s at the supply itself.",
+                     *st.output ? "on" : "off");
+        } else if (prev.v_set && st.v_set && std::fabs(*prev.v_set - *st.v_set) > 1e-4f) {
+            char a[16];
+            rdc::format_number(*st.v_set, a, sizeof(a));
+            snprintf(text, sizeof(text), "The voltage setpoint was changed to %s V at the supply itself.", a);
+        } else if (prev.i_set && st.i_set && std::fabs(*prev.i_set - *st.i_set) > 1e-5f) {
+            char a[16];
+            rdc::format_number(*st.i_set, a, sizeof(a));
+            snprintf(text, sizeof(text), "The current setpoint was changed to %s A at the supply itself.", a);
+        }
+        if (text[0] != '\0') {
+            // Manual mode: the UI just follows (info). An engine owning the output would abort
+            // here with an alarm (PLAN 3); engines come later.
+            add_event_locked(rdc::EventLevel::info, "front_panel_change", text);
+            s.check_limits = true;
+        }
+    }
+    s.wrote_since_read = false;
+
+    // Protection trips.
+    if (st.protection && *st.protection != rdc::Protection::none &&
+        (!prev.protection || *prev.protection == rdc::Protection::none)) {
+        char text[120];
+        snprintf(text, sizeof(text), "The supply's %s protection tripped. The output is off.",
+                 *st.protection == rdc::Protection::other ? "over-temperature or other"
+                                                          : rdc::protection_name(*st.protection));
+        add_event_locked(rdc::EventLevel::alarm, "protection_tripped", text);
+    }
+
+    // Since when CC or CV (or off) holds.
+    if (st.output != prev.output || st.mode != prev.mode) {
+        s.cc_cv_since_ms = t_ms;
+    }
+
+    if (s.check_limits) {
+        s.check_limits = false;
+        enforce_limits_locked("checked after a change");
+    }
+
+    // History: one sample per status read, at the time the read was sent.
+    float v[kChannelCount] = {
+        st.v_out.value_or(kNaN),
+        st.i_out.value_or(kNaN),
+        st.p_out.value_or(kNaN),
+        st.v_set.value_or(kNaN),
+        st.i_set.value_or(kNaN),
+        st.output ? (*st.output ? 1.0f : 0.0f) : kNaN,
+        st.v_in.value_or(kNaN),
+        st.temp_int_c.value_or(kNaN),
+        st.temp_ext_c.value_or(kNaN),
+    };
+    HistLock h;
+    if (g_history != nullptr) {
+        g_history->append(t_ms, v);
+    }
+}
+
+// Link supervision events. Holds g_mtx.
+void check_link_locked(int64_t now) {
+    Service &s = *g_svc;
+    const LinkState link = s.sched.link(now);
+    if (link == s.last_link) {
+        return;
+    }
+    if (link == LinkState::lost && s.last_link != LinkState::none) {
+        add_event_locked(rdc::EventLevel::warning, "link_lost", "The supply stopped answering.");
+    } else if (link == LinkState::ok && s.last_link == LinkState::lost) {
+        add_event_locked(rdc::EventLevel::info, "link_restored", "The supply answers again.");
+    }
+    s.last_link = link;
+    s.state_seq++;
+}
+
+Reply run_tx(rdc::ModbusMaster &m, const PollTx &tx) {
+    if (tx.kind == PollKind::read) {
+        return m.read_holding(tx.start, tx.count);
+    }
+    if (tx.single()) {
+        return m.write_single(tx.start, tx.values[0]);
+    }
+    return m.write_multiple(tx.start, tx.values.data(), tx.count);
+}
+
+void psu_task(void *arg) {
+    (void)arg;
+    Service &s = *g_svc;
+    for (;;) {
+        PollTx tx;
+        int64_t wait_ms = kIdleWaitMaxMs;
+        rdc::ModbusMaster *master = nullptr;
+        int64_t t_start = 0;
+        {
+            Lock lock;
+            if (s.switch_pending) {
+                apply_mode_locked();
+            }
+            master = s.master.get();
+            const int64_t now = now_ms();
+            check_link_locked(now);
+            if (master != nullptr) {
+                tx = s.sched.next(now);
+                if (tx.none()) {
+                    const int64_t due = s.sched.next_due_ms(now);
+                    if (due - now < wait_ms) {
+                        wait_ms = due - now;
+                    }
+                }
+            }
+            t_start = now;
+        }
+        if (tx.none()) {
+            // Sleep until due, or until a write, STOP or mode switch wakes us.
+            ulTaskNotifyTake(pdTRUE, rdcapp::ticks_for_us(wait_ms > 0 ? wait_ms * 1000 : 1));
+            continue;
+        }
+
+        const Reply r = run_tx(*master, tx); // bus I/O, no lock held
+
+        Lock lock;
+        const int64_t now = now_ms();
+        if (tx.kind == PollKind::write || tx.kind == PollKind::stop) {
+            if (tx.start <= rdc::reg::kPreset && tx.start + tx.count > rdc::reg::kVSet) {
+                s.wrote_since_read = true; // our own change, not the front panel's
+            }
+        }
+        if (tx.kind == PollKind::read && r.ok()) {
+            const rdc::SupplyState prev = s.state;
+            rdc::decode_block(s.model, tx.start, r.regs.data(), r.count, s.state);
+            if (tx.group == GroupId::identity && s.state.model_id) {
+                update_model_locked();
+            }
+            if (tx.group == GroupId::status) {
+                after_status_locked(prev, t_start);
+            }
+            s.state_seq++;
+        }
+        s.sched.on_result(tx, r.result, now);
+        s.stats = master->stats();
+        check_link_locked(now);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// JSON building from a consistent copy (built outside the lock)
+
+struct Snap {
+    rdc::SupplyState st;
+    const rdc::Model *model = nullptr;
+    LinkState link = LinkState::none;
+    bool sim = false;
+    char sim_model[12] = "";
+    float sim_ohms = kDefaultSimOhms;
+    bool transport_ok = false;
+    bool stop_latched = false;
+    bool local = false;
+    rdc::Source owner = rdc::Source::manual;
+    bool hw_known = false;
+    rdc::Limits limits;
+    rdc::Limits hw;
+    rdc::UserLimits user;
+    uint32_t seq = 0;
+    int64_t cc_cv_since_ms = -1;
+    rdc::MasterStats stats;
+    uint32_t baud = 0;
+    float rate_hz = 0;
+    char names[10][kPresetNameLen] = {};
+};
+
+// Caller holds g_mtx.
+void snap_locked(Snap &o) {
+    Service &s = *g_svc;
+    o.st = s.state;
+    o.model = s.model;
+    o.link = s.sched.link(now_ms());
+    o.sim = s.sim_on;
+    snprintf(o.sim_model, sizeof(o.sim_model), "%s", s.sim_model);
+    o.sim_ohms = s.sim_ohms;
+    o.transport_ok = s.transport_ok;
+    o.stop_latched = s.guard.stop_latched() || g_stop_req.load();
+    o.local = s.guard.local();
+    o.owner = s.guard.owner();
+    o.hw_known = s.guard.hardware_known();
+    o.limits = s.guard.limits();
+    o.hw = s.guard.hardware();
+    o.user = s.guard.user_limits();
+    o.seq = s.state_seq;
+    o.cc_cv_since_ms = s.cc_cv_since_ms;
+    o.stats = s.stats;
+    o.baud = s.sim_on ? kDefaultBaud : s.baud;
+    o.rate_hz = s.sched.effective_status_hz();
+    memcpy(o.names, s.preset_names, sizeof(o.names));
+}
+
+std::unique_ptr<Snap> take_snap() {
+    std::unique_ptr<Snap> s(new Snap());
+    if (g_svc == nullptr) {
+        s->stop_latched = g_stop_req.load();
+        return s;
+    }
+    Lock lock;
+    snap_locked(*s);
+    return s;
+}
+
+void status_members(cJSON *o, const Snap &s) {
+    cJSON *psu = cJSON_AddObjectToObject(o, "psu");
+    cJSON_AddStringToObject(psu, "link", rdc::link_state_name(s.link));
+    if (s.model != nullptr) {
+        cJSON_AddStringToObject(psu, "model", s.model->name);
+    } else {
+        cJSON_AddNullToObject(psu, "model");
+    }
+    if (s.st.firmware_raw) {
+        char fw[12];
+        cJSON_AddStringToObject(psu, "firmware", rdc::format_firmware(*s.st.firmware_raw, fw, sizeof(fw)));
+    } else {
+        cJSON_AddNullToObject(psu, "firmware");
+    }
+    cJSON_AddBoolToObject(psu, "sim", s.sim);
+
+    cJSON *out = cJSON_AddObjectToObject(o, "out");
+    add_bool(out, "on", s.st.output);
+    if (s.st.output && !*s.st.output) {
+        cJSON_AddStringToObject(out, "mode", "OFF");
+    } else if (s.st.output && s.st.mode) {
+        cJSON_AddStringToObject(out, "mode", rdc::mode_name(*s.st.mode));
+    } else {
+        cJSON_AddNullToObject(out, "mode");
+    }
+    add_num(out, "v_set", s.st.v_set, 3);
+    add_num(out, "i_set", s.st.i_set, 4);
+    add_num(out, "v", s.st.v_out, 3);
+    add_num(out, "i", s.st.i_out, 4);
+    add_num(out, "p", s.st.p_out, 3);
+    cJSON_AddStringToObject(o, "owner", rdc::source_name(s.owner));
+    cJSON_AddBoolToObject(o, "stop_latched", s.stop_latched);
+    cJSON_AddBoolToObject(o, "local", s.local);
+}
+
+void add_limits(cJSON *o, const char *key, const rdc::Limits &l, bool known) {
+    cJSON *x = cJSON_AddObjectToObject(o, key);
+    if (known) {
+        cJSON_AddNumberToObject(x, "v_max", round_to(l.v_max, 3));
+        cJSON_AddNumberToObject(x, "i_max", round_to(l.i_max, 4));
+        cJSON_AddNumberToObject(x, "p_max", round_to(l.p_max, 2));
+    } else {
+        cJSON_AddNullToObject(x, "v_max");
+        cJSON_AddNullToObject(x, "i_max");
+        cJSON_AddNullToObject(x, "p_max");
+    }
+}
+
+cJSON *state_object(const Snap &s) {
+    cJSON *o = cJSON_CreateObject();
+    status_members(o, s);
+    add_num(o, "v_in", s.st.v_in, 2);
+    add_num(o, "temp_int", s.st.temp_int_c, 1);
+    add_num(o, "temp_ext", s.st.temp_ext_c, 1);
+    add_num(o, "ah", s.st.ah, 3);
+    add_num(o, "wh", s.st.wh, 3);
+    if (s.st.protection) {
+        cJSON_AddStringToObject(o, "protection", rdc::protection_name(*s.st.protection));
+    } else {
+        cJSON_AddNullToObject(o, "protection");
+    }
+    // OVP/OCP in force: preset M0 holds the active values.
+    std::optional<float> ovp, ocp;
+    if (s.st.presets[0]) {
+        ovp = s.st.presets[0]->ovp;
+        ocp = s.st.presets[0]->ocp;
+    }
+    add_num(o, "ovp", ovp, 2);
+    add_num(o, "ocp", ocp, 3);
+    if (s.cc_cv_since_ms >= 0) {
+        cJSON_AddNumberToObject(o, "cc_cv_since_ms", static_cast<double>(s.cc_cv_since_ms));
+    } else {
+        cJSON_AddNullToObject(o, "cc_cv_since_ms");
+    }
+    add_limits(o, "limits", s.limits, s.hw_known);
+    // Input power budget (D10): null while there is no source (no PD controller yet). Later:
+    // {"source": "manual"|"usb_pd", "source_w", "available_w", "text"}.
+    cJSON_AddNullToObject(o, "budget");
+    if (s.st.battery_mode) {
+        cJSON *b = cJSON_AddObjectToObject(o, "battery");
+        cJSON_AddBoolToObject(b, "mode", *s.st.battery_mode);
+        add_num(b, "v", s.st.v_battery, 3);
+    } else {
+        cJSON_AddNullToObject(o, "battery");
+    }
+    return o;
+}
+
+void event_object(cJSON *o, const rdc::Event &e) {
+    cJSON_AddNumberToObject(o, "id", e.id);
+    cJSON_AddNumberToObject(o, "t_ms", static_cast<double>(e.t_ms));
+    // The ring keeps t_ms only; the wall time follows from the clock now, if it is set.
+    const int64_t unix_now = time_unix_ms();
+    char iso[32];
+    if (unix_now > 0 && time_format_iso(unix_now - (now_ms() - e.t_ms), iso, sizeof(iso))) {
+        cJSON_AddStringToObject(o, "utc", iso);
+    } else {
+        cJSON_AddNullToObject(o, "utc");
+    }
+    cJSON_AddStringToObject(o, "level", rdc::event_level_name(e.level));
+    cJSON_AddStringToObject(o, "name", e.name.data());
+    cJSON_AddStringToObject(o, "text", e.text.data());
+}
+
+int send_json(cJSON *o, psu_write_fn write, void *ctx) {
+    if (o == nullptr) {
+        return -1;
+    }
+    char *text = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (text == nullptr) {
+        return -1;
+    }
+    const int r = write(ctx, text, strlen(text));
+    cJSON_free(text);
+    return r;
+}
+
+// Body helpers.
+cJSON *parse_object(const char *body, char *err, size_t len) {
+    cJSON *o = cJSON_Parse(body != nullptr ? body : "");
+    if (!cJSON_IsObject(o)) {
+        cJSON_Delete(o);
+        snprintf(err, len, "The request body is not a JSON object.");
+        return nullptr;
+    }
+    return o;
+}
+
+// Reads an optional number. Returns false (with err) if present but not a number.
+bool opt_number(const cJSON *o, const char *key, std::optional<float> &out, char *err, size_t len) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    if (v == nullptr || cJSON_IsNull(v)) {
+        return true;
+    }
+    if (!cJSON_IsNumber(v)) {
+        snprintf(err, len, "\"%s\" must be a number.", key);
+        return false;
+    }
+    out = static_cast<float>(v->valuedouble);
+    return true;
+}
+
+}  // namespace
+
+// ================================================================================================
+// Seam implementation
+
+extern "C" {
+
+bool psu_service_start(void) {
+    Service *s = new Service();
+    // Settings from NVS (store.h key table).
+    s->baud = store_get_u32(kNsPsu, "baud", kDefaultBaud);
+    s->want_sim = store_get_u8(kNsPsu, "sim", 0) != 0;
+    store_get_str(kNsPsu, "sim_model", s->want_model, sizeof(s->want_model), kDefaultSimModel);
+    if (rdc::model_by_name(s->want_model) == nullptr) {
+        snprintf(s->want_model, sizeof(s->want_model), "%s", kDefaultSimModel);
+    }
+    const uint32_t mohm = store_get_u32(kNsPsu, "sim_mohm", 0);
+    s->want_ohms = mohm > 0 ? static_cast<float>(mohm) / 1000.0f : kDefaultSimOhms;
+    s->guard.restore_user_limits(load_user_limits());
+    for (int n = 1; n <= 9; n++) {
+        char key[12];
+        preset_key(n, key, sizeof(key));
+        store_get_str(kNsPsu, key, s->preset_names[n], kPresetNameLen, "");
+    }
+
+    // History ring in PSRAM (9 channels x 9000 samples x 4 bytes = 324 KB).
+    const size_t bytes = kChannelCount * kHistoryCapacity * sizeof(float);
+    float *storage = static_cast<float *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    {
+        HistLock h;
+        if (storage != nullptr) {
+            g_history = new rdc::History(kChannelCount, kHistoryCapacity, kHistoryDtMs, storage);
+        } else {
+            ESP_LOGW(TAG, "no PSRAM for the history: keeping 5 min in internal RAM");
+            g_history = new rdc::History(kChannelCount, 1500, kHistoryDtMs);
+        }
+    }
+
+    {
+        Lock lock;
+        g_svc = s;
+        apply_pending_stop_locked(); // a STOP pressed during boot
+    }
+    if (xTaskCreatePinnedToCore(psu_task, "psu", kTaskStack, nullptr, kTaskPriority, &g_task, kTaskCore) !=
+        pdPASS) {
+        ESP_LOGE(TAG, "psu task could not start");
+        psu_service_event(PSU_EV_ALARM, "psu_failed", "The supply service could not start.");
+        return false;
+    }
+    ESP_LOGI(TAG, "started (%s, %lu baud)", s->want_sim ? "simulator" : "UART", static_cast<unsigned long>(s->baud));
+    return true;
+}
+
+void psu_service_brief(psu_brief_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->stop_latched = g_stop_req.load();
+    if (g_svc == nullptr) {
+        return;
+    }
+    Lock lock;
+    const Service &s = *g_svc;
+    switch (s.sched.link(now_ms())) {
+        case LinkState::ok: out->link = PSU_LINK_OK; break;
+        case LinkState::stale: out->link = PSU_LINK_STALE; break;
+        case LinkState::lost: out->link = PSU_LINK_LOST; break;
+        case LinkState::local: out->link = PSU_LINK_LOCAL; break;
+        default: out->link = PSU_LINK_NONE; break;
+    }
+    out->output_on = s.state.output.value_or(false);
+    out->stop_latched = out->stop_latched || s.guard.stop_latched();
+    out->local = s.guard.local();
+    out->engine_active = s.guard.owner() == rdc::Source::charger || s.guard.owner() == rdc::Source::sequence;
+}
+
+int psu_service_status_json(char *buf, size_t len) {
+    std::unique_ptr<Snap> s = take_snap();
+    cJSON *o = cJSON_CreateObject();
+    status_members(o, *s);
+    return print_into(o, buf, len);
+}
+
+int psu_service_state_json(char *buf, size_t len) {
+    std::unique_ptr<Snap> s = take_snap();
+    return print_into(state_object(*s), buf, len);
+}
+
+int psu_service_supply_json(char *buf, size_t len) {
+    std::unique_ptr<Snap> sp = take_snap();
+    const Snap &s = *sp;
+    cJSON *o = cJSON_CreateObject();
+    cJSON *info = cJSON_AddObjectToObject(o, "info");
+    if (s.model != nullptr) {
+        cJSON_AddStringToObject(info, "model", s.model->name);
+    } else {
+        cJSON_AddNullToObject(info, "model");
+    }
+    if (s.st.model_id) {
+        cJSON_AddNumberToObject(info, "model_id", *s.st.model_id);
+    } else {
+        cJSON_AddNullToObject(info, "model_id");
+    }
+    if (s.st.serial) {
+        cJSON_AddNumberToObject(info, "serial", static_cast<double>(*s.st.serial));
+    } else {
+        cJSON_AddNullToObject(info, "serial");
+    }
+    if (s.st.firmware_raw) {
+        char fw[12];
+        cJSON_AddStringToObject(info, "firmware", rdc::format_firmware(*s.st.firmware_raw, fw, sizeof(fw)));
+    } else {
+        cJSON_AddNullToObject(info, "firmware");
+    }
+    cJSON_AddStringToObject(info, "interface", s.sim ? "sim" : "ttl");
+
+    cJSON *set = cJSON_AddObjectToObject(o, "settings");
+    auto flag = [&](const char *key, std::optional<uint16_t> v) {
+        add_bool(set, key, v ? std::optional<bool>(*v != 0) : std::nullopt);
+    };
+    auto num = [&](const char *key, std::optional<uint16_t> v) {
+        if (v) {
+            cJSON_AddNumberToObject(set, key, *v);
+        } else {
+            cJSON_AddNullToObject(set, key);
+        }
+    };
+    const std::optional<rdc::SettingsValue> &sv = s.st.settings;
+    num("backlight", sv ? std::optional<uint16_t>(sv->backlight) : std::nullopt);
+    flag("buzzer", sv ? std::optional<uint16_t>(sv->buzzer) : std::nullopt);
+    flag("boot_power", sv ? std::optional<uint16_t>(sv->boot_power) : std::nullopt);
+    flag("take_ok", sv ? std::optional<uint16_t>(sv->take_ok) : std::nullopt);
+    flag("take_out", sv ? std::optional<uint16_t>(sv->take_out) : std::nullopt);
+    flag("logo", sv ? std::optional<uint16_t>(sv->logo) : std::nullopt);
+    num("language", sv ? std::optional<uint16_t>(sv->language) : std::nullopt);
+
+    cJSON *presets = cJSON_AddArrayToObject(o, "presets");
+    for (int n = 1; n <= 9; n++) {
+        cJSON *p = cJSON_CreateObject();
+        cJSON_AddNumberToObject(p, "n", n);
+        const std::optional<rdc::PresetValue> &pv = s.st.presets[n];
+        add_num(p, "v", pv ? std::optional<float>(pv->v) : std::nullopt, 3);
+        add_num(p, "i", pv ? std::optional<float>(pv->i) : std::nullopt, 4);
+        add_num(p, "ovp", pv ? std::optional<float>(pv->ovp) : std::nullopt, 2);
+        add_num(p, "ocp", pv ? std::optional<float>(pv->ocp) : std::nullopt, 3);
+        if (s.names[n][0] != '\0') {
+            cJSON_AddStringToObject(p, "name", s.names[n]);
+        } else {
+            cJSON_AddNullToObject(p, "name");
+        }
+        cJSON_AddItemToArray(presets, p);
+    }
+    if (s.st.calibration) {
+        cJSON *cal = cJSON_AddObjectToObject(o, "calibration");
+        cJSON *raw = cJSON_AddArrayToObject(cal, "raw");
+        for (uint16_t v : *s.st.calibration) {
+            cJSON_AddItemToArray(raw, cJSON_CreateNumber(v));
+        }
+        cJSON_AddNumberToObject(cal, "first_register", rdc::reg::kCalibrationFirst);
+    } else {
+        cJSON_AddNullToObject(o, "calibration");
+    }
+    cJSON *mb = cJSON_AddObjectToObject(o, "modbus");
+    cJSON_AddNumberToObject(mb, "baud", s.baud);
+    cJSON_AddNumberToObject(mb, "rate_hz", round_to(s.rate_hz, 2));
+    cJSON *errors = cJSON_AddObjectToObject(mb, "errors");
+    cJSON_AddNumberToObject(errors, "timeout", s.stats.count(rdc::modbus::Result::timeout));
+    cJSON_AddNumberToObject(errors, "crc", s.stats.count(rdc::modbus::Result::crc));
+    cJSON_AddNumberToObject(errors, "exception", s.stats.count(rdc::modbus::Result::exception));
+    cJSON_AddNumberToObject(errors, "frame", s.stats.count(rdc::modbus::Result::frame));
+    cJSON_AddNumberToObject(mb, "ok", s.stats.count(rdc::modbus::Result::ok));
+    add_num(mb, "latency_ms_median", s.stats.latency_ms_median(), 1);
+    add_num(mb, "latency_ms_p95", s.stats.latency_ms_p95(), 1);
+    cJSON_AddBoolToObject(mb, "transport_ok", s.transport_ok);
+    return print_into(o, buf, len);
+}
+
+int psu_service_limits_json(char *buf, size_t len) {
+    std::unique_ptr<Snap> sp = take_snap();
+    const Snap &s = *sp;
+    cJSON *o = cJSON_CreateObject();
+    if (s.hw_known) {
+        cJSON_AddNumberToObject(o, "v_max", round_to(s.limits.v_max, 3));
+        cJSON_AddNumberToObject(o, "i_max", round_to(s.limits.i_max, 4));
+        cJSON_AddNumberToObject(o, "p_max", round_to(s.limits.p_max, 2));
+    } else {
+        cJSON_AddNullToObject(o, "v_max");
+        cJSON_AddNullToObject(o, "i_max");
+        cJSON_AddNullToObject(o, "p_max");
+    }
+    add_limits(o, "hardware", s.hw, s.hw_known);
+    cJSON *u = cJSON_AddObjectToObject(o, "user");
+    add_num(u, "v_max", s.user.v_max, 3);
+    add_num(u, "i_max", s.user.i_max, 4);
+    add_num(u, "p_max", s.user.p_max, 2);
+    cJSON_AddNullToObject(o, "budget"); // see state_object()
+    return print_into(o, buf, len);
+}
+
+int psu_service_history(int64_t since_ms, const char *channels, int max_points, psu_write_fn write, void *ctx,
+                        char *err, size_t err_len) {
+    // Which channels.
+    size_t sel[kChannelCount];
+    size_t nsel = 0;
+    if (channels == nullptr || channels[0] == '\0') {
+        for (size_t c = 0; c < kChannelCount; c++) {
+            sel[nsel++] = c;
+        }
+    } else {
+        const char *p = channels;
+        while (*p != '\0') {
+            const char *end = strchr(p, ',');
+            const size_t n = end != nullptr ? static_cast<size_t>(end - p) : strlen(p);
+            bool found = false;
+            for (size_t c = 0; c < kChannelCount; c++) {
+                if (strlen(kChannels[c].name) == n && strncmp(kChannels[c].name, p, n) == 0) {
+                    bool dup = false;
+                    for (size_t k = 0; k < nsel; k++) {
+                        dup = dup || sel[k] == c;
+                    }
+                    if (!dup) {
+                        sel[nsel++] = c;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && n > 0) {
+                snprintf(err, err_len, "Unknown channel \"%.*s\".", static_cast<int>(n > 24 ? 24 : n), p);
+                return 422;
+            }
+            p = end != nullptr ? end + 1 : p + n;
+        }
+    }
+    if (max_points <= 0) {
+        max_points = kDefaultMaxPoints;
+    }
+    if (max_points > kMaxMaxPoints) {
+        max_points = kMaxMaxPoints;
+    }
+
+    // Copy what is needed under the lock (the network may be slow; the psu task must not wait).
+    rdc::History::Span span;
+    rdc::History::Buckets plan;
+    float *data = nullptr; // raw: nsel x count; bucketed: nsel x count x 3 (min, max, mean)
+    {
+        HistLock h;
+        if (g_history != nullptr) {
+            span = g_history->since(since_ms < 0 ? std::numeric_limits<int64_t>::min() : since_ms);
+            plan = rdc::History::plan(span, static_cast<size_t>(max_points));
+            const size_t per = plan.bucketed ? 3 : 1;
+            if (plan.count > 0) {
+                data = static_cast<float *>(mem_alloc_ext(nsel * plan.count * per * sizeof(float)));
+                if (data == nullptr) {
+                    snprintf(err, err_len, "Out of memory.");
+                    return 500;
+                }
+                for (size_t k = 0; k < nsel; k++) {
+                    for (size_t j = 0; j < plan.count; j++) {
+                        float *d = data + (k * plan.count + j) * per;
+                        if (plan.bucketed) {
+                            const rdc::History::Bucket b = g_history->bucket(sel[k], span, plan, j);
+                            d[0] = b.min;
+                            d[1] = b.max;
+                            d[2] = b.mean;
+                        } else {
+                            d[0] = g_history->at(sel[k], span.first + j);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stream it.
+    char *chunk = static_cast<char *>(mem_alloc_ext(2048));
+    if (chunk == nullptr) {
+        free(data);
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    size_t off = 0;
+    bool failed = false;
+    auto put = [&](const char *s) {
+        const size_t n = strlen(s);
+        if (off + n >= 2048) {
+            failed = failed || write(ctx, chunk, off) != 0;
+            off = 0;
+        }
+        memcpy(chunk + off, s, n);
+        off += n;
+    };
+    char num[32];
+    const bool empty = plan.count == 0;
+    if (empty) {
+        put("{\"t0_ms\":null");
+    } else {
+        snprintf(num, sizeof(num), "{\"t0_ms\":%lld", static_cast<long long>(span.t0_ms));
+        put(num);
+    }
+    snprintf(num, sizeof(num), ",\"dt_ms\":%lld,\"ch\":", static_cast<long long>(kHistoryDtMs));
+    put(num);
+    if (!plan.bucketed) {
+        put("{");
+        for (size_t k = 0; k < nsel; k++) {
+            put(k == 0 ? "\"" : ",\"");
+            put(kChannels[sel[k]].name);
+            put("\":[");
+            for (size_t j = 0; j < plan.count; j++) {
+                if (j > 0) {
+                    put(",");
+                }
+                put(fmt_float(data[k * plan.count + j], kChannels[sel[k]].decimals, num, sizeof(num)));
+            }
+            put("]");
+        }
+        put("},\"buckets\":null}");
+    } else {
+        // buckets.t0_ms is the start of the first bucket (clients draw each at its middle).
+        put("null,\"buckets\":{");
+        snprintf(num, sizeof(num), "\"t0_ms\":%lld,", static_cast<long long>(plan.t0_ms));
+        put(num);
+        snprintf(num, sizeof(num), "\"dt_ms\":%lld,\"ch\":{", static_cast<long long>(plan.dt_ms));
+        put(num);
+        static const char *const kParts[3] = {"min", "max", "mean"};
+        for (size_t k = 0; k < nsel; k++) {
+            put(k == 0 ? "\"" : ",\"");
+            put(kChannels[sel[k]].name);
+            put("\":{");
+            for (int part = 0; part < 3; part++) {
+                put(part == 0 ? "\"" : ",\"");
+                put(kParts[part]);
+                put("\":[");
+                for (size_t j = 0; j < plan.count; j++) {
+                    if (j > 0) {
+                        put(",");
+                    }
+                    put(fmt_float(data[(k * plan.count + j) * 3 + static_cast<size_t>(part)],
+                                  kChannels[sel[k]].decimals, num, sizeof(num)));
+                }
+                put("]");
+            }
+            put("}");
+        }
+        put("}}}");
+    }
+    if (off > 0 && !failed) {
+        write(ctx, chunk, off);
+    }
+    free(chunk);
+    free(data);
+    return 200;
+}
+
+int psu_service_events(int limit, psu_write_fn write, void *ctx) {
+    if (limit <= 0) {
+        limit = 100;
+    }
+    if (limit > static_cast<int>(kEventCapacity)) {
+        limit = static_cast<int>(kEventCapacity);
+    }
+    rdc::Event *ev = static_cast<rdc::Event *>(mem_calloc_ext(static_cast<size_t>(limit), sizeof(rdc::Event)));
+    if (ev == nullptr) {
+        write(ctx, "[]", 2);
+        return 500;
+    }
+    size_t n;
+    {
+        xSemaphoreTake(main_mtx(), portMAX_DELAY);
+        n = g_events.newest(ev, static_cast<size_t>(limit));
+        xSemaphoreGive(main_mtx());
+    }
+    if (write(ctx, "[", 1) == 0) {
+        for (size_t k = 0; k < n; k++) {
+            if (k > 0 && write(ctx, ",", 1) != 0) {
+                break;
+            }
+            cJSON *o = cJSON_CreateObject();
+            event_object(o, ev[k]);
+            if (send_json(o, write, ctx) != 0) {
+                break;
+            }
+        }
+        write(ctx, "]", 1);
+    }
+    free(ev);
+    return 200;
+}
+
+int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_t resp_len, char *err,
+                           size_t err_len) {
+    (void)src; // every web/benchlink request is "manual" until ownership by source exists
+    cJSON *o = parse_object(body, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    Setpoints req;
+    bool ok = opt_number(o, "v_set", req.v_set, err, err_len) && opt_number(o, "i_set", req.i_set, err, err_len);
+    const cJSON *on = cJSON_GetObjectItemCaseSensitive(o, "on");
+    if (ok && on != nullptr && !cJSON_IsNull(on)) {
+        if (!cJSON_IsBool(on)) {
+            snprintf(err, err_len, "\"on\" must be true or false.");
+            ok = false;
+        } else {
+            req.on = cJSON_IsTrue(on) != 0;
+        }
+    }
+    cJSON_Delete(o);
+    if (!ok) {
+        return 400;
+    }
+    if (!req.v_set && !req.i_set && !req.on) {
+        snprintf(err, err_len, "Send at least one of v_set, i_set and on.");
+        return 400;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        const bool off_only = !req.v_set && !req.i_set && req.on && !*req.on;
+        int status;
+        if (!off_only && s.model == nullptr && s.state.model_id) {
+            no_model_text_locked(err, err_len); // a known id that is not in the table
+            status = 409;
+        } else {
+            const rdc::Decision d = s.guard.check(rdc::Source::manual, req, current_locked());
+            if (!d.ok()) {
+                snprintf(err, err_len, "%s", d.text());
+                status = d.http();
+            } else {
+                status = queue_setpoints_locked(d.setpoints, err, err_len);
+            }
+        }
+        if (status != 200) {
+            add_event_locked(rdc::EventLevel::warning, "setpoint_refused", err);
+            return status;
+        }
+        s.state_seq++;
+    }
+    std::unique_ptr<Snap> sp = take_snap();
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddItemToObject(r, "state", state_object(*sp));
+    if (print_into(r, resp, resp_len) < 0) {
+        snprintf(resp, resp_len, "{\"ok\":true}");
+    }
+    return 200;
+}
+
+void psu_service_stop(psu_source_t src) {
+    // Lock-free: never blocks the button or the httpd task. Applied at the next lock.
+    g_stop_src.store(src);
+    g_stop_req.store(true);
+    wake_task();
+}
+
+int psu_service_stop_release(psu_source_t src, char *err, size_t err_len) {
+    (void)err;
+    (void)err_len;
+    if (g_svc == nullptr) {
+        g_stop_req.store(false);
+        return 200;
+    }
+    Lock lock; // applies a pending STOP first, so a release never overtakes it
+    Service &s = *g_svc;
+    if (s.guard.stop_latched()) {
+        s.guard.release_stop();
+        s.state_seq++;
+        char text[96];
+        snprintf(text, sizeof(text), "STOP released from %s. The output stays off.", source_phrase(src));
+        add_event_locked(rdc::EventLevel::info, "stop_released", text);
+    }
+    return 200;
+}
+
+int psu_service_set_local(psu_source_t src, bool on, char *err, size_t err_len) {
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    if (s.guard.local() == on) {
+        return 200;
+    }
+    const rdc::Decision d = s.guard.set_local(on);
+    if (!d.ok()) {
+        snprintf(err, err_len, "%s", d.text());
+        return d.http();
+    }
+    s.sched.set_local(on, now_ms());
+    s.state_seq++;
+    wake_task();
+    char text[120];
+    snprintf(text, sizeof(text),
+             on ? "Local mode on from %s: the controller stops talking, the front panel unlocks within 3 s."
+                : "Local mode off from %s: the controller reads the supply again.",
+             source_phrase(src));
+    add_event_locked(rdc::EventLevel::info, on ? "local_on" : "local_off", text);
+    return 200;
+}
+
+int psu_service_protection_reset(psu_source_t src, char *err, size_t err_len) {
+    (void)src;
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    if (s.model == nullptr) {
+        no_model_text_locked(err, err_len);
+        return 409;
+    }
+    // The register map has no documented "clear protection" register; switching the output off
+    // clears the supply's protection state, and the output has to stay off anyway (api.md).
+    const uint16_t off = 0;
+    const int status = queue_locked(rdc::reg::kOutput, &off, 1, err, err_len);
+    if (status == 200) {
+        add_event_locked(rdc::EventLevel::info, "protection_reset", "Protection reset: the output is off.");
+    }
+    return status;
+}
+
+int psu_service_protection_set(psu_source_t src, const char *body, char *err, size_t err_len) {
+    (void)src;
+    cJSON *o = parse_object(body, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    std::optional<float> ovp, ocp;
+    const bool ok = opt_number(o, "ovp", ovp, err, err_len) && opt_number(o, "ocp", ocp, err, err_len);
+    cJSON_Delete(o);
+    if (!ok) {
+        return 422;
+    }
+    if (!ovp && !ocp) {
+        snprintf(err, err_len, "Send at least one of ovp and ocp.");
+        return 422;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    if (s.model == nullptr) {
+        no_model_text_locked(err, err_len);
+        return 409;
+    }
+    if ((ovp && !s.state.v_set) || (ocp && !s.state.i_set)) {
+        snprintf(err, err_len, "The supply's setpoints are not known yet. Wait for the supply to answer, then try again.");
+        return 409;
+    }
+    char a[16], b[16];
+    std::optional<uint16_t> rovp, rocp;
+    if (ovp) {
+        const float ceiling = s.model->v_max * kOvpCeilingFactor;
+        if (!std::isfinite(*ovp) || *ovp < *s.state.v_set) {
+            rdc::format_number(*ovp, a, sizeof(a));
+            rdc::format_number(*s.state.v_set, b, sizeof(b));
+            snprintf(err, err_len, "OVP %s V is below the voltage setpoint of %s V.", a, b);
+            return 422;
+        }
+        if (*ovp > ceiling + 1e-4f) {
+            rdc::format_number(*ovp, a, sizeof(a));
+            rdc::format_number(ceiling, b, sizeof(b));
+            snprintf(err, err_len, "OVP %s V is above the supply's maximum of %s V.", a, b);
+            return 422;
+        }
+        rovp = rdc::encode_voltage(*s.model, *ovp);
+    }
+    if (ocp) {
+        const float ceiling = s.model->i_max * kOcpCeilingFactor;
+        if (!std::isfinite(*ocp) || *ocp < *s.state.i_set) {
+            rdc::format_number(*ocp, a, sizeof(a));
+            rdc::format_number(*s.state.i_set, b, sizeof(b));
+            snprintf(err, err_len, "OCP %s A is below the current setpoint of %s A.", a, b);
+            return 422;
+        }
+        if (*ocp > ceiling + 1e-5f) {
+            rdc::format_number(*ocp, a, sizeof(a));
+            rdc::format_number(ceiling, b, sizeof(b));
+            snprintf(err, err_len, "OCP %s A is above the supply's maximum of %s A.", a, b);
+            return 422;
+        }
+        rocp = rdc::encode_current(*s.model, *ocp, s.state.current_range);
+        if (!rocp) {
+            snprintf(err, err_len, "The current range of the supply is not known yet. Try again in a moment.");
+            return 409;
+        }
+    }
+    // M0 = registers 80..83 (V, I, OVP, OCP): OVP is 82, OCP 83.
+    const uint16_t kOvpReg = rdc::reg::kPresetsFirst + 2;
+    const uint16_t kOcpReg = rdc::reg::kPresetsFirst + 3;
+    int status;
+    if (rovp && rocp) {
+        const uint16_t regs[2] = {*rovp, *rocp};
+        status = queue_locked(kOvpReg, regs, 2, err, err_len);
+    } else if (rovp) {
+        status = queue_locked(kOvpReg, &*rovp, 1, err, err_len);
+    } else if (ovp) {
+        snprintf(err, err_len, "The voltage cannot be encoded for this supply.");
+        return 422;
+    } else {
+        status = queue_locked(kOcpReg, &*rocp, 1, err, err_len);
+    }
+    if (status != 200) {
+        return status;
+    }
+    s.sched.refresh_all(); // read M0 back
+    char text[120];
+    if (ovp && ocp) {
+        rdc::format_number(*ovp, a, sizeof(a));
+        rdc::format_number(*ocp, b, sizeof(b));
+        snprintf(text, sizeof(text), "Protection set: OVP %s V, OCP %s A.", a, b);
+    } else if (ovp) {
+        rdc::format_number(*ovp, a, sizeof(a));
+        snprintf(text, sizeof(text), "Protection set: OVP %s V.", a);
+    } else {
+        rdc::format_number(*ocp, b, sizeof(b));
+        snprintf(text, sizeof(text), "Protection set: OCP %s A.", b);
+    }
+    add_event_locked(rdc::EventLevel::info, "protection_changed", text);
+    return 200;
+}
+
+int psu_service_supply_settings(psu_source_t src, const char *body, char *err, size_t err_len) {
+    (void)src;
+    cJSON *o = parse_object(body, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    struct Field {
+        const char *key;
+        uint16_t reg;
+        uint16_t max; // 1 = boolean
+    };
+    // Registers 66..72 only (api.md); ranges as far as known (RD6006 community map).
+    static const Field kFields[] = {
+        {"take_ok", rdc::reg::kTakeOk, 1},     {"take_out", rdc::reg::kTakeOut, 1},
+        {"boot_power", rdc::reg::kBootPower, 1}, {"buzzer", rdc::reg::kBuzzer, 1},
+        {"logo", rdc::reg::kLogo, 1},          {"language", rdc::reg::kLanguage, 15},
+        {"backlight", rdc::reg::kBacklight, 5},
+    };
+    uint16_t values[7];
+    bool present[7] = {};
+    int count = 0;
+    for (size_t k = 0; k < 7; k++) {
+        const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, kFields[k].key);
+        if (v == nullptr) {
+            continue;
+        }
+        double x;
+        if (cJSON_IsBool(v)) {
+            x = cJSON_IsTrue(v) ? 1 : 0;
+        } else if (cJSON_IsNumber(v)) {
+            x = v->valuedouble;
+        } else {
+            snprintf(err, err_len, "\"%s\" must be a number or true/false.", kFields[k].key);
+            cJSON_Delete(o);
+            return 422;
+        }
+        if (x < 0 || x > kFields[k].max || x != std::floor(x)) {
+            snprintf(err, err_len, "\"%s\" must be a whole number from 0 to %u.", kFields[k].key,
+                     static_cast<unsigned>(kFields[k].max));
+            cJSON_Delete(o);
+            return 422;
+        }
+        values[k] = static_cast<uint16_t>(x);
+        present[k] = true;
+        count++;
+    }
+    cJSON_Delete(o);
+    if (count == 0) {
+        snprintf(err, err_len, "No known setting in the request (registers 66..72 only for now).");
+        return 422;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    Lock lock;
+    if (g_svc->model == nullptr) {
+        no_model_text_locked(err, err_len);
+        return 409;
+    }
+    for (size_t k = 0; k < 7; k++) {
+        if (!present[k]) {
+            continue;
+        }
+        const int status = queue_locked(kFields[k].reg, &values[k], 1, err, err_len);
+        if (status != 200) {
+            return status;
+        }
+    }
+    g_svc->sched.refresh_all(); // read the settings back soon
+    return 200;
+}
+
+int psu_service_preset_put(psu_source_t src, int n, const char *body, char *err, size_t err_len) {
+    (void)src;
+    if (n < 1 || n > 9) {
+        snprintf(err, err_len, "Presets are numbered 1 to 9.");
+        return 404;
+    }
+    cJSON *o = parse_object(body, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    std::optional<float> v, i, ovp, ocp;
+    bool ok = opt_number(o, "v", v, err, err_len) && opt_number(o, "i", i, err, err_len) &&
+              opt_number(o, "ovp", ovp, err, err_len) && opt_number(o, "ocp", ocp, err, err_len);
+    const cJSON *name = cJSON_GetObjectItemCaseSensitive(o, "name");
+    char name_buf[kPresetNameLen] = "";
+    bool has_name = false;
+    if (ok && name != nullptr && !cJSON_IsNull(name)) {
+        if (!cJSON_IsString(name) || strlen(name->valuestring) >= kPresetNameLen) {
+            snprintf(err, err_len, "\"name\" must be text of up to %u characters.",
+                     static_cast<unsigned>(kPresetNameLen - 1));
+            ok = false;
+        } else {
+            snprintf(name_buf, sizeof(name_buf), "%s", name->valuestring);
+            has_name = true;
+        }
+    }
+    cJSON_Delete(o);
+    if (!ok) {
+        return 422;
+    }
+    if (!v || !i || !ovp || !ocp) {
+        snprintf(err, err_len, "A preset needs v, i, ovp and ocp.");
+        return 422;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    int status;
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        if (s.model == nullptr) {
+            no_model_text_locked(err, err_len);
+            return 409;
+        }
+        // Presets can be recalled at the front panel without the guard: they must fit the limits
+        // in force now. OVP/OCP may sit above the setpoints, up to 10 % above the rating.
+        const rdc::Limits &l = s.guard.limits();
+        const rdc::Limits &hw = s.guard.hardware();
+        char a[16], b[16];
+        if (!(*v >= 0) || *v > l.v_max) {
+            rdc::format_number(*v, a, sizeof(a));
+            rdc::format_number(l.v_max, b, sizeof(b));
+            snprintf(err, err_len, "%s V is above the limit of %s V.", a, b);
+            return 422;
+        }
+        if (!(*i >= 0) || *i > l.i_max) {
+            rdc::format_number(*i, a, sizeof(a));
+            rdc::format_number(l.i_max, b, sizeof(b));
+            snprintf(err, err_len, "%s A is above the limit of %s A.", a, b);
+            return 422;
+        }
+        if (!(*ovp >= 0) || *ovp > hw.v_max * 1.1f || !(*ocp >= 0) || *ocp > hw.i_max * 1.1f) {
+            snprintf(err, err_len, "OVP and OCP must be between 0 and 10 %% above the supply's rating.");
+            return 422;
+        }
+        const std::optional<uint16_t> rv = rdc::encode_voltage(*s.model, *v);
+        const std::optional<uint16_t> ri = rdc::encode_current(*s.model, *i, s.state.current_range);
+        const std::optional<uint16_t> rovp = rdc::encode_voltage(*s.model, *ovp);
+        const std::optional<uint16_t> rocp = rdc::encode_current(*s.model, *ocp, s.state.current_range);
+        if (!rv || !ri || !rovp || !rocp) {
+            snprintf(err, err_len, "The values cannot be encoded for this supply (current range not known yet?).");
+            return 409;
+        }
+        const uint16_t regs[4] = {*rv, *ri, *rovp, *rocp};
+        status = queue_locked(static_cast<uint16_t>(rdc::reg::kPresetsFirst + 4 * n), regs, 4, err, err_len);
+        if (status == 200) {
+            s.sched.refresh_all();
+            if (has_name) {
+                snprintf(s.preset_names[n], kPresetNameLen, "%s", name_buf);
+            }
+        }
+    }
+    if (status == 200 && has_name) {
+        char key[12];
+        preset_key(n, key, sizeof(key));
+        store_set_str(kNsPsu, key, name_buf); // NVS write outside the lock (flash is slow)
+    }
+    return status;
+}
+
+int psu_service_preset_recall(psu_source_t src, int n, char *err, size_t err_len) {
+    (void)src;
+    if (n < 1 || n > 9) {
+        snprintf(err, err_len, "Presets are numbered 1 to 9.");
+        return 404;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    if (s.model == nullptr) {
+        no_model_text_locked(err, err_len);
+        return 409;
+    }
+    const std::optional<rdc::PresetValue> &p = s.state.presets[n];
+    if (!p || !s.state.settings) {
+        snprintf(err, err_len, "The presets are not read yet. Try again in a moment.");
+        return 409;
+    }
+    // A recall sets V and I (and OVP/OCP). With "Take Out" on, it also switches the output on:
+    // the guard checks that too.
+    Setpoints req;
+    req.v_set = p->v;
+    req.i_set = p->i;
+    if (s.state.settings->take_out != 0) {
+        req.on = true;
+    }
+    const rdc::Decision d = s.guard.check(rdc::Source::manual, req, current_locked());
+    if (!d.ok()) {
+        snprintf(err, err_len, "%s", d.text());
+        add_event_locked(rdc::EventLevel::warning, "setpoint_refused", err);
+        return d.http();
+    }
+    const uint16_t value = static_cast<uint16_t>(n);
+    const int status = queue_locked(rdc::reg::kPreset, &value, 1, err, err_len);
+    if (status == 200) {
+        s.sched.refresh_all(); // M0 (OVP/OCP in force) changes too
+    }
+    return status;
+}
+
+int psu_service_clock_sync(psu_source_t src, char *err, size_t err_len) {
+    (void)src;
+    if (!time_is_valid()) {
+        snprintf(err, err_len, "The controller's clock is not set yet (no internet time and no browser time).");
+        return 409;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    // Local time per TZ (UTC until a time zone setting exists).
+    const time_t t = time(nullptr);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    rdc::ClockValue c;
+    c.year = static_cast<uint16_t>(tm.tm_year + 1900);
+    c.month = static_cast<uint16_t>(tm.tm_mon + 1);
+    c.day = static_cast<uint16_t>(tm.tm_mday);
+    c.hour = static_cast<uint16_t>(tm.tm_hour);
+    c.minute = static_cast<uint16_t>(tm.tm_min);
+    c.second = static_cast<uint16_t>(tm.tm_sec);
+    const std::array<uint16_t, 6> regs = rdc::clock_registers(c);
+    Lock lock;
+    if (g_svc->model == nullptr) {
+        no_model_text_locked(err, err_len);
+        return 409;
+    }
+    const int status = queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, err_len);
+    if (status == 200) {
+        g_svc->sched.refresh_all();
+    }
+    return status;
+}
+
+int psu_service_limits_put(psu_source_t src, const char *body, char *err, size_t err_len) {
+    (void)src;
+    cJSON *o = parse_object(body, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    std::optional<float> v, i, p;
+    const bool ok = opt_number(o, "v_max", v, err, err_len) && opt_number(o, "i_max", i, err, err_len) &&
+                    opt_number(o, "p_max", p, err, err_len);
+    // An explicit null removes the owner's own limit: the supply's rating applies again
+    // (docs/spec/api.md). A missing key leaves the limit as it is.
+    auto is_null = [o](const char *key) { return cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(o, key)) != 0; };
+    const bool clear_v = is_null("v_max"), clear_i = is_null("i_max"), clear_p = is_null("p_max");
+    cJSON_Delete(o);
+    if (!ok) {
+        return 422;
+    }
+    if (!v && !i && !p && !clear_v && !clear_i && !clear_p) {
+        snprintf(err, err_len, "Send at least one of v_max, i_max and p_max (a number, or null to remove that limit).");
+        return 422;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    rdc::UserLimits saved;
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        const rdc::Decision d = s.guard.set_limits(v, i, p, current_locked());
+        if (!d.ok()) {
+            snprintf(err, err_len, "%s", d.text());
+            return d.http();
+        }
+        if (clear_v || clear_i || clear_p) {
+            // Removing a limit only raises the limit in force, so no setpoint has to be lowered.
+            rdc::UserLimits u = s.guard.user_limits();
+            if (clear_v) u.v_max.reset();
+            if (clear_i) u.i_max.reset();
+            if (clear_p) u.p_max.reset();
+            s.guard.restore_user_limits(u);
+        }
+        saved = s.guard.user_limits();
+        const rdc::Limits &l = s.guard.limits();
+        char a[16], b[16], c[16], text[160];
+        rdc::format_number(l.v_max, a, sizeof(a));
+        rdc::format_number(l.i_max, b, sizeof(b));
+        rdc::format_number(l.p_max, c, sizeof(c));
+        snprintf(text, sizeof(text), "Limits changed: %s V, %s A, %s W.", a, b, c);
+        add_event_locked(rdc::EventLevel::info, "limits_changed", text);
+        if (d.setpoints.v_set || d.setpoints.i_set) {
+            char qerr[96];
+            if (queue_setpoints_locked(d.setpoints, qerr, sizeof(qerr)) == 200) {
+                add_event_locked(rdc::EventLevel::warning, "setpoint_lowered",
+                                 "Setpoints above the new limits were lowered.");
+            }
+        }
+        s.state_seq++;
+    }
+    save_user_limits(saved); // NVS outside the lock
+    return 200;
+}
+
+int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_len) {
+    (void)src;
+    cJSON *o = parse_object(body, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    const cJSON *en = cJSON_GetObjectItemCaseSensitive(o, "enabled");
+    const cJSON *model = cJSON_GetObjectItemCaseSensitive(o, "model");
+    const cJSON *ohms = cJSON_GetObjectItemCaseSensitive(o, "load_ohms");
+    if (!cJSON_IsBool(en)) {
+        cJSON_Delete(o);
+        snprintf(err, err_len, "Send {\"enabled\": true} or {\"enabled\": false}.");
+        return 400;
+    }
+    const bool enabled = cJSON_IsTrue(en) != 0;
+    char model_name[12];
+    float load = kDefaultSimOhms;
+    if (g_svc != nullptr) {
+        Lock lock;
+        snprintf(model_name, sizeof(model_name), "%s", g_svc->want_model);
+        load = g_svc->want_ohms;
+    } else {
+        snprintf(model_name, sizeof(model_name), "%s", kDefaultSimModel);
+    }
+    if (model != nullptr && !cJSON_IsNull(model)) {
+        const rdc::Model *m = cJSON_IsString(model) ? rdc::model_by_name(model->valuestring) : nullptr;
+        if (m == nullptr) {
+            cJSON_Delete(o);
+            snprintf(err, err_len, "Unknown model. Known: RD6006, RD6006P, RD6012, RD6012P, RD6018, RD6018P, RD6024, RD6030.");
+            return 422;
+        }
+        snprintf(model_name, sizeof(model_name), "%s", m->name);
+    }
+    if (ohms != nullptr && !cJSON_IsNull(ohms)) {
+        if (!cJSON_IsNumber(ohms) || !(ohms->valuedouble >= 0.01) || ohms->valuedouble > 1e6) {
+            cJSON_Delete(o);
+            snprintf(err, err_len, "\"load_ohms\" must be a number from 0.01 to 1000000.");
+            return 422;
+        }
+        load = static_cast<float>(ohms->valuedouble);
+    }
+    cJSON_Delete(o);
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        // Leaving a real supply with its output on would leave it unsupervised.
+        if (enabled && !s.sim_on && s.state.output.value_or(false) &&
+            s.sched.link(now_ms()) != LinkState::none) {
+            snprintf(err, err_len, "The real supply's output is on. Switch it off before switching to the simulator.");
+            return 409;
+        }
+        s.want_sim = enabled;
+        snprintf(s.want_model, sizeof(s.want_model), "%s", model_name);
+        s.want_ohms = load;
+        s.switch_pending = true;
+        char text[120];
+        if (enabled) {
+            char r[16];
+            rdc::format_number(load, r, sizeof(r));
+            snprintf(text, sizeof(text), "Simulated %s with a %s ohm load on. No traffic on the real line.",
+                     model_name, r);
+        } else {
+            snprintf(text, sizeof(text), "Simulator off: talking to the real supply again.");
+        }
+        add_event_locked(rdc::EventLevel::info, enabled ? "sim_on" : "sim_off", text);
+    }
+    wake_task();
+    store_set_u8(kNsPsu, "sim", enabled ? 1 : 0);
+    store_set_str(kNsPsu, "sim_model", model_name);
+    store_set_u32(kNsPsu, "sim_mohm", static_cast<uint32_t>(std::lround(static_cast<double>(load) * 1000.0)));
+    return 200;
+}
+
+int psu_service_config_json(char *buf, size_t len) {
+    std::unique_ptr<Snap> sp = take_snap();
+    const Snap &s = *sp;
+    cJSON *o = cJSON_CreateObject();
+    cJSON *l = cJSON_AddObjectToObject(o, "limits"); // the user's limits (null = the hardware's)
+    add_num(l, "v_max", s.user.v_max, 3);
+    add_num(l, "i_max", s.user.i_max, 4);
+    add_num(l, "p_max", s.user.p_max, 2);
+    cJSON *sim = cJSON_AddObjectToObject(o, "sim");
+    {
+        bool want_sim = s.sim;
+        char model[12];
+        float ohms = s.sim_ohms;
+        snprintf(model, sizeof(model), "%s", s.sim_model);
+        if (g_svc != nullptr) {
+            Lock lock;
+            want_sim = g_svc->want_sim;
+            snprintf(model, sizeof(model), "%s", g_svc->want_model);
+            ohms = g_svc->want_ohms;
+        }
+        cJSON_AddBoolToObject(sim, "enabled", want_sim);
+        cJSON_AddStringToObject(sim, "model", model);
+        cJSON_AddNumberToObject(sim, "load_ohms", round_to(ohms, 3));
+    }
+    cJSON_AddNumberToObject(o, "baud", g_svc != nullptr ? g_svc->baud : kDefaultBaud);
+    cJSON *names = cJSON_AddObjectToObject(o, "preset_names");
+    for (int n = 1; n <= 9; n++) {
+        if (s.names[n][0] != '\0') {
+            char key[4];
+            snprintf(key, sizeof(key), "%d", n);
+            cJSON_AddStringToObject(names, key, s.names[n]);
+        }
+    }
+    return print_into(o, buf, len);
+}
+
+int psu_service_config_apply(const char *json, char *err, size_t err_len) {
+    cJSON *o = parse_object(json, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    if (g_svc == nullptr) {
+        cJSON_Delete(o);
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    int status = 200;
+    // Limits: through the guard when the model is known, else stored as they are (the guard
+    // takes min(user, hardware) once the model is known).
+    const cJSON *l = cJSON_GetObjectItemCaseSensitive(o, "limits");
+    if (cJSON_IsObject(l)) {
+        rdc::UserLimits u;
+        if (!opt_number(l, "v_max", u.v_max, err, err_len) || !opt_number(l, "i_max", u.i_max, err, err_len) ||
+            !opt_number(l, "p_max", u.p_max, err, err_len)) {
+            cJSON_Delete(o);
+            return 422;
+        }
+        rdc::UserLimits saved;
+        {
+            Lock lock;
+            Service &s = *g_svc;
+            if (s.guard.hardware_known()) {
+                const rdc::Decision d = s.guard.set_limits(u.v_max, u.i_max, u.p_max, current_locked());
+                if (!d.ok()) {
+                    snprintf(err, err_len, "%s", d.text());
+                    cJSON_Delete(o);
+                    return d.http();
+                }
+                if (d.setpoints.v_set || d.setpoints.i_set) {
+                    char qerr[96];
+                    queue_setpoints_locked(d.setpoints, qerr, sizeof(qerr));
+                }
+            } else {
+                s.guard.restore_user_limits(u);
+            }
+            saved = s.guard.user_limits();
+            add_event_locked(rdc::EventLevel::info, "limits_changed", "Limits restored from a configuration backup.");
+            s.state_seq++;
+        }
+        save_user_limits(saved);
+    }
+    const cJSON *names = cJSON_GetObjectItemCaseSensitive(o, "preset_names");
+    if (cJSON_IsObject(names)) {
+        for (int n = 1; n <= 9; n++) {
+            char key[4];
+            snprintf(key, sizeof(key), "%d", n);
+            const cJSON *nm = cJSON_GetObjectItemCaseSensitive(names, key);
+            char value[kPresetNameLen] = "";
+            if (cJSON_IsString(nm) && strlen(nm->valuestring) < kPresetNameLen) {
+                snprintf(value, sizeof(value), "%s", nm->valuestring);
+            }
+            {
+                Lock lock;
+                snprintf(g_svc->preset_names[n], kPresetNameLen, "%s", value);
+            }
+            char nkey[12];
+            preset_key(n, nkey, sizeof(nkey));
+            if (value[0] != '\0') {
+                store_set_str(kNsPsu, nkey, value);
+            } else {
+                store_erase(kNsPsu, nkey);
+            }
+        }
+    }
+    const cJSON *baud = cJSON_GetObjectItemCaseSensitive(o, "baud");
+    if (cJSON_IsNumber(baud)) {
+        const uint32_t b = static_cast<uint32_t>(baud->valuedouble);
+        if (b >= 1200 && b <= 921600) {
+            store_set_u32(kNsPsu, "baud", b);
+            Lock lock;
+            g_svc->baud = b;
+            g_svc->switch_pending = true; // re-open the UART at the new rate
+            wake_task();
+        }
+    }
+    const cJSON *sim = cJSON_GetObjectItemCaseSensitive(o, "sim");
+    if (cJSON_IsObject(sim)) {
+        char *text = cJSON_PrintUnformatted(sim);
+        if (text != nullptr) {
+            status = psu_service_sim(PSU_SRC_WEB, text, err, err_len);
+            cJSON_free(text);
+        }
+    }
+    cJSON_Delete(o);
+    return status;
+}
+
+bool psu_service_owns_output_engine(char *why, size_t why_len) {
+    if (why != nullptr && why_len > 0) {
+        why[0] = '\0';
+    }
+    if (g_svc == nullptr) {
+        return false;
+    }
+    Lock lock;
+    const rdc::Source owner = g_svc->guard.owner();
+    if (owner == rdc::Source::charger || owner == rdc::Source::sequence) {
+        if (why != nullptr) {
+            snprintf(why, why_len, "%s is running. Stop it first.",
+                     owner == rdc::Source::charger ? "A charge" : "A sequence");
+        }
+        return true;
+    }
+    return false;
+}
+
+void psu_service_event(psu_event_level_t level, const char *name, const char *text) {
+    xSemaphoreTake(main_mtx(), portMAX_DELAY);
+    add_event_locked(to_level(level), name, text);
+    xSemaphoreGive(main_mtx());
+}
+
+int psu_service_ws_snapshot(char *buf, size_t len) {
+    std::unique_ptr<Snap> s = take_snap();
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "snapshot");
+    cJSON_AddItemToObject(o, "state", state_object(*s));
+    cJSON *ch = cJSON_AddArrayToObject(o, "channels");
+    for (const ChannelInfo &c : kChannels) {
+        cJSON *x = cJSON_CreateObject();
+        cJSON_AddStringToObject(x, "name", c.name);
+        cJSON_AddStringToObject(x, "unit", c.unit);
+        cJSON_AddStringToObject(x, "label", c.label);
+        cJSON_AddItemToArray(ch, x);
+    }
+    rdc::Event *ev = static_cast<rdc::Event *>(mem_calloc_ext(kSnapshotEvents, sizeof(rdc::Event)));
+    cJSON *events = cJSON_AddArrayToObject(o, "events");
+    if (ev != nullptr) {
+        xSemaphoreTake(main_mtx(), portMAX_DELAY);
+        const size_t n = g_events.newest(ev, kSnapshotEvents);
+        xSemaphoreGive(main_mtx());
+        for (size_t k = 0; k < n; k++) {
+            cJSON *e = cJSON_CreateObject();
+            event_object(e, ev[k]);
+            cJSON_AddItemToArray(events, e);
+        }
+        free(ev);
+    }
+    return print_into(o, buf, len);
+}
+
+int psu_service_ws_next(psu_ws_cursor_t *cursor, char *buf, size_t len) {
+    if (!cursor->primed) {
+        // Start at "now": what happened before is in the snapshot a client gets on connect.
+        cursor->primed = true;
+        xSemaphoreTake(main_mtx(), portMAX_DELAY);
+        cursor->event_id = g_events.last_id();
+        xSemaphoreGive(main_mtx());
+        cursor->state_seq = 0;
+        HistLock h;
+        cursor->samples_t_ms = g_history != nullptr && !g_history->empty()
+                                   ? g_history->time_of(g_history->end_index())
+                                   : 0;
+    }
+
+    // 1. Events, oldest unsent first, one per message.
+    {
+        rdc::Event e;
+        size_t n;
+        xSemaphoreTake(main_mtx(), portMAX_DELAY);
+        if (cursor->event_id < g_events.oldest_id() && g_events.oldest_id() > 0) {
+            cursor->event_id = g_events.oldest_id() - 1; // missed some: skip to what is held
+        }
+        n = g_events.since(cursor->event_id, &e, 1);
+        xSemaphoreGive(main_mtx());
+        if (n == 1) {
+            cursor->event_id = e.id;
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "type", "event");
+            cJSON *x = cJSON_AddObjectToObject(o, "event");
+            event_object(x, e);
+            return print_into(o, buf, len);
+        }
+    }
+
+    // 2. State, when it changed (at most once per call, i.e. at most 5 per second).
+    uint32_t seq = 0;
+    if (g_svc != nullptr) {
+        Lock lock;
+        seq = g_svc->state_seq;
+    }
+    if (seq != cursor->state_seq) {
+        std::unique_ptr<Snap> s = take_snap();
+        cursor->state_seq = s->seq;
+        cursor->state_t_ms = now_ms();
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "type", "state");
+        cJSON_AddItemToObject(o, "state", state_object(*s));
+        return print_into(o, buf, len);
+    }
+
+    // 3. Samples since the last message (normally one per 200 ms).
+    HistLock h;
+    if (g_history == nullptr || g_history->empty()) {
+        return 0;
+    }
+    const rdc::History::Span span = g_history->since(cursor->samples_t_ms);
+    if (span.count == 0) {
+        return 0;
+    }
+    const size_t count = span.count > 50 ? 50 : span.count; // after a long pause: the newest only
+    const uint64_t first = span.first + (span.count - count);
+    Out out{buf, len};
+    out.put("{\"type\":\"samples\",\"t0_ms\":%lld,\"dt_ms\":%lld,\"ch\":{",
+            static_cast<long long>(g_history->time_of(first)), static_cast<long long>(span.dt_ms));
+    char num[32];
+    for (size_t c = 0; c < kChannelCount; c++) {
+        out.put("%s\"%s\":[", c == 0 ? "" : ",", kChannels[c].name);
+        for (size_t j = 0; j < count; j++) {
+            out.put("%s%s", j == 0 ? "" : ",",
+                    fmt_float(g_history->at(c, first + j), kChannels[c].decimals, num, sizeof(num)));
+        }
+        out.put("]");
+    }
+    out.put("}}");
+    cursor->samples_t_ms = g_history->time_of(g_history->end_index());
+    return out.result();
+}
+
+}  // extern "C"
