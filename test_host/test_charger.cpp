@@ -1160,6 +1160,31 @@ TEST(codex_a_stage_ends_by_current_only_in_cv) {
   CHECK(!ch.active());
 }
 
+TEST(codex_resume_in_check_validates_the_first_phase) {
+  // 4S NMC at 10.4 V starts with a precharge; saved still in check. The profile loses its
+  // precharge before the reboot: the resume must refuse (it would enter a precharge that no
+  // longer exists).
+  Syn s;
+  REQUIRE(s.start(10.4f));
+  REQUIRE(s.r.first_phase == ChargePhase::precharge);
+  REQUIRE(s.ch.phase() == ChargePhase::check);
+  const SessionState st = s.ch.save(s.t);
+  Profile edited = s.p;
+  edited.cccv.precharge.reset();
+  ProfileProblem pp;
+  REQUIRE(validate_profile(edited, &pp, 1) == 0);
+  Measurement m = rest(10.4f);
+  m.v_set = st.v_set;
+  m.i_set = st.i_set;
+  Charger c;
+  const CheckResult r = c.resume(s.t + 5000, st, edited, m, 5000);
+  CHECK(!r.ok);
+  CHECK(contains(r.message, "no longer valid"));
+  CHECK(c.last_command().setpoints.on == false);
+  // The unchanged profile resumes.
+  CHECK(c.resume(s.t + 5000, st, s.p, m, 5000).ok);
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

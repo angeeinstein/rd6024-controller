@@ -390,7 +390,8 @@ command:
   charger left (within 1.5 steps);
 - the battery voltage fits the cells and is within 5 % (at least 0.2 V) of the last reading;
 - the profile, the battery and the options still pass the pre-check's rules (valid profile, BMS,
-  60 V, storage and equalize allowed), and the stored phase exists in the profile;
+  60 V, storage and equalize allowed), and the stored phase (and, for a session saved in
+  `check`, the phase it was about to enter) exists in the profile;
 - the profile still gives the same final voltage and the same highest session voltage, and the
   same charge current. A "finish by" session is planned again with the current it chose at the
   start, so its timer and the nickel slow/fast decision stay the same, and that current must still

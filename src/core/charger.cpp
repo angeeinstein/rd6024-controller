@@ -1698,7 +1698,10 @@ CheckResult Charger::resume(int64_t now_ms, const SessionState& st, const Profil
   }
   if (!make_plan(now_ms, st.battery, p, o, finite(st.soc_start) ? std::optional<float>(st.soc_start) : std::nullopt,
                  scratch, plan) ||
-      !phase_fits(p, o, st.phase, st.stage)) {
+      !phase_fits(p, o, st.phase, st.stage) ||
+      // A session saved in check has yet to enter its first phase: that one must exist, too.
+      (st.phase == ChargePhase::check &&
+       (st.first_phase == ChargePhase::check || !phase_fits(p, o, st.first_phase, st.stage)))) {
     msg.s("the profile is no longer valid for this battery.");
     return refuse();
   }
