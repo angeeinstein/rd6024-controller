@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -143,6 +144,45 @@ class WithSimulator(unittest.TestCase):
         self.assertEqual(self.sim.refused_writes, [])
         self.assertNotEqual(self.sim.regs[48], 2026 - 1)
 
+    def test_write_test_without_a_person_writes_nothing(self):
+        # No --yes and stdin closed (e.g. redirected from an empty file): that is not consent.
+        import builtins
+
+        def eof(_prompt=""):
+            raise EOFError
+
+        original_input = builtins.input
+        builtins.input = eof
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = rd_probe.main(["--port", self.server.url, "--baud", "115200",
+                                      "--results", self.results, "write-test"])
+        finally:
+            builtins.input = original_input
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sim.writes, [])
+        self.assertEqual(self.last_run()["data"]["error"], "cancelled")
+
+    def test_write_test_restores_setpoints_when_readback_fails(self):
+        before = list(self.sim.regs[8:10])
+        original = rd_probe.time_until
+
+        def failing_readback(*_a, **_k):
+            raise rdlib.ModbusTimeout("simulated lost answer")
+
+        rd_probe.time_until = failing_readback
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = rd_probe.main(["--port", self.server.url, "--baud", "115200", "--yes",
+                                      "--results", self.results, "write-test"])
+        finally:
+            rd_probe.time_until = original
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sim.regs[8:10], before)
+        self.assertTrue(self.last_run()["data"]["setpoints_restored"])
+
     def test_write_test_refuses_when_output_is_on(self):
         self.sim.regs[18] = 1
         buf = io.StringIO()
@@ -246,6 +286,30 @@ class WithSimulator(unittest.TestCase):
             text = f.read()
         self.assertIn("**RD6024**", text)
         self.assertIn("| status block 8-18 |", text)
+
+
+class RangeModelWatch(unittest.TestCase):
+    """RD6012P: the current divisor depends on register 20, so watch must read it."""
+
+    def test_watch_decodes_current_with_the_range(self):
+        sim = rd_sim.SimRiden("RD6012P", latency_ms=1)
+        sim.regs[20] = 0          # 6 A range: 0.1 mA per unit
+        sim.regs[9] = 10000       # 1.0 A in that range (10 A if decoded with the wrong divisor)
+        server = rd_sim.SimServer(sim, port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "w.csv")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rd_probe.main(["--port", server.url, "--baud", "115200", "--yes",
+                               "--results", os.path.join(tmp, "r.json"),
+                               "watch", "--rate", "20", "--seconds", "0.2", "--csv", csv_path])
+            server.shutdown()
+            server.server_close()
+            with open(csv_path, encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+        self.assertTrue(rows)
+        self.assertAlmostEqual(float(rows[0]["i_set"]), 1.0)
 
 
 if __name__ == "__main__":

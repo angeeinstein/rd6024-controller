@@ -80,12 +80,14 @@ def connect(args: argparse.Namespace) -> RtuClient:
 
 
 def ask(question: str, args: argparse.Namespace, default: str = "") -> str:
+    """Ask a person. `default` is used only with --yes; closed input is an empty answer."""
     if args.yes:  # unattended (tests): take the default answer
         return default
     try:
         return input(question).strip()
-    except EOFError:
-        return default
+    except EOFError:  # no person there (stdin closed or empty): never counts as consent
+        print()
+        return ""
 
 
 def confirm(question: str, args: argparse.Namespace) -> bool:
@@ -100,6 +102,12 @@ def identify_model(client: RtuClient) -> tuple:
 
 def read_registers(client: RtuClient, start: int, count: int) -> Dict[int, int]:
     return dict(zip(range(start, start + count), client.read_holding(start, count)))
+
+
+def status_block(model: Optional[rdlib.Model]) -> tuple:
+    """(start, count) of the status block. Range-switching models (RD6012P) also need register 20,
+    or their current is decoded with the wrong divisor."""
+    return (8, 13) if model is not None and model.i_div_by_range else (8, 11)
 
 
 def fmt(value: object) -> str:
@@ -331,7 +339,7 @@ def cmd_watch(args: argparse.Namespace) -> Dict:
         while args.seconds <= 0 or time.perf_counter() - t_start < args.seconds:
             t_cycle = time.perf_counter()
             try:
-                regs = read_registers(client, 8, 11)
+                regs = read_registers(client, *status_block(model))
             except ModbusError as e:
                 errors[e.kind] = errors.get(e.kind, 0) + 1
                 print(f"{t_cycle - t_start:7.2f} error: {e}")
@@ -427,13 +435,27 @@ def time_until(predicate: Callable[[], bool], timeout_s: float = 3.0) -> Optiona
     return None
 
 
+def restore_setpoints(client: RtuClient, writer: "SafeWriter", values: List[int], attempts: int = 3) -> bool:
+    """Write v_set and i_set back and confirm it by reading; retried, because a write whose
+    answer was lost may or may not have been applied."""
+    for _ in range(attempts):
+        try:
+            writer.write_multiple(8, values)
+            if client.read_holding(8, 2) == list(values):
+                return True
+        except ModbusError:
+            time.sleep(0.2)
+    return False
+
+
 def cmd_write_test(args: argparse.Namespace) -> Dict:
     client = connect(args)
     writer = SafeWriter(client)
-    out: Dict = {"tests": []}
+    out: Dict = {"ok": True, "tests": []}
+    originals: Optional[List[int]] = None  # set once a temporary write may have happened
     try:
         _, model = identify_model(client)
-        status = read_registers(client, 8, 11)
+        status = read_registers(client, *status_block(model))
         if status[18]:
             print("The output is ON. Switch it off on the supply first; this test does not touch the output.")
             return {"ok": False, "error": "output on"}
@@ -448,36 +470,54 @@ def cmd_write_test(args: argparse.Namespace) -> Dict:
 
         for reg, name, original in ((8, "v_set", v0), (9, "i_set", i0)):
             target = original + 1 if original < 0xFFFE else original - 1
-            writer.write_single(reg, target)
-            write_ms = client.last.latency_s * 1000
-            seen = time_until(lambda: read_reg(reg) == target)
-            writer.write_single(reg, original)
-            restored = read_reg(reg) == original
+            originals = [v0, i0]
+            try:
+                writer.write_single(reg, target)
+                write_ms = client.last.latency_s * 1000
+                seen = time_until(lambda: read_reg(reg) == target)
+            finally:
+                restored = restore_setpoints(client, writer, [v0, i0])
             out["tests"].append({"test": f"write single {name}", "write_ms": write_ms,
                                  "readback_s": seen, "restored": restored})
             print(f"  {name}: write answered in {write_ms:.1f} ms, read back after "
                   f"{'%.0f ms' % (seen * 1000) if seen is not None else 'NOT SEEN'}, restored: {restored}")
 
-        writer.write_multiple(8, [v0 + 1, i0 + 1])
-        write_ms = client.last.latency_s * 1000
-        both = client.read_holding(8, 2)
-        writer.write_multiple(8, [v0, i0])
-        ok = both == [v0 + 1, i0 + 1]
+        try:
+            writer.write_multiple(8, [v0 + 1, i0 + 1])
+            write_ms = client.last.latency_s * 1000
+            ok = client.read_holding(8, 2) == [v0 + 1, i0 + 1]
+        finally:
+            restored = restore_setpoints(client, writer, [v0, i0])
         out["tests"].append({"test": "write multiple 8-9", "write_ms": write_ms, "applied": ok,
-                             "restored": client.read_holding(8, 2) == [v0, i0]})
-        print(f"  write multiple v_set+i_set: {write_ms:.1f} ms, applied: {ok}")
+                             "restored": restored})
+        print(f"  write multiple v_set+i_set: {write_ms:.1f} ms, applied: {ok}, restored: {restored}")
 
         now = rdlib.clock_registers()
         writer.write_multiple(48, now)
         clock = client.read_holding(48, 6)
         out["tests"].append({"test": "set clock", "sent": now, "read_back": clock})
         print(f"  clock set to {now}, reads back {clock}")
-        if model:
-            print(f"\nSetpoints unchanged: {rdlib.decode(read_registers(client, 8, 2), model)}")
     except ModbusError as e:
         print(f"Failed: {e}")
-        out["error"] = str(e)
+        out.update({"ok": False, "error": str(e)})
     finally:
+        # Last line of defence (also after Ctrl+C): the setpoints must be the original ones.
+        if originals is not None:
+            try:
+                back = client.read_holding(8, 2) == originals or restore_setpoints(client, writer, originals)
+            except ModbusError:
+                back = restore_setpoints(client, writer, originals)
+            out["setpoints_restored"] = back
+            if back:
+                if model:
+                    shown = {8: originals[0], 9: originals[1]}
+                    if 20 in status:
+                        shown[20] = status[20]  # current range of RD6012P
+                    print(f"\nSetpoints are the original ones again: {rdlib.decode(shown, model)}")
+            else:
+                print(f"\n!!! Could not confirm that the setpoints are back to the original raw values "
+                      f"{originals} (v_set, i_set). Check them on the supply.")
+                out["ok"] = False
         client.close()
     return out
 
