@@ -1,0 +1,38 @@
+name: CI
+
+# A draft pull request runs nothing while it is worked on; marking it ready runs the checks
+# once, and so does every push after that, and every push to main. The repository is public, so
+# minutes are free, but the habit keeps runs meaningful. "Run workflow" runs it by hand.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    name: tools (Python ${{ matrix.python }}, ${{ matrix.os }})
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.9" }
+          - { os: ubuntu-24.04, python: "3.13" }
+          - { os: windows-2022, python: "3.13" }   # the owner runs the probe on Windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r tools/requirements.txt
+      - run: python -m unittest discover -s tools/tests -v
