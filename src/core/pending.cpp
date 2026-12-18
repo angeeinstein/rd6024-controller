@@ -22,15 +22,18 @@ Setpoints PendingSetpoints::effective(const Setpoints& read) const {
 bool PendingSetpoints::on_status(const Setpoints& read, float v_tol, float i_tol, int max_reads,
                                  bool writes_outstanding) {
   if (empty()) return false;
+  if (writes_outstanding) {
+    // Not even a match counts yet: queued writes may still change the value and come back to it
+    // (1 A, 60 V, ..., 30 V, 3 A), so the read may show a state that is not the final one. The
+    // overlay holds the last queued value of each field, which is what will apply.
+    reads_ = 0;
+    return false;
+  }
   if (p_.v_set && read.v_set && std::fabs(*p_.v_set - *read.v_set) <= v_tol) p_.v_set.reset();
   if (p_.i_set && read.i_set && std::fabs(*p_.i_set - *read.i_set) <= i_tol) p_.i_set.reset();
   if (p_.on && read.on && *p_.on == *read.on) p_.on.reset();
   if (empty()) {
     reads_ = 0;
-    return false;
-  }
-  if (writes_outstanding) {
-    reads_ = 0;  // count only reads taken after every write went out
     return false;
   }
   if (++reads_ >= max_reads) {

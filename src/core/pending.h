@@ -25,9 +25,10 @@ class PendingSetpoints {
   // missing after `max_reads` reads; then everything pending is forgotten (the write was lost or
   // refused) and the caller should check the limits on the read values.
   //
-  // writes_outstanding: writes are still queued or on the wire. Then nothing expires: the values
-  // may simply not have been sent yet (slow answers, a backlog), and forgetting them would let new
-  // requests be checked against read values that do not include them.
+  // writes_outstanding: writes are still queued or on the wire. Then the read changes nothing:
+  // nothing is confirmed (later writes may still change a value and come back to it) and nothing
+  // expires (the values may not have been sent yet). The overlay holds the last queued value of
+  // each field, which is what will apply; it is settled by the first read after all went out.
   bool on_status(const Setpoints& read, float v_tol, float i_tol, int max_reads,
                  bool writes_outstanding = false);
 

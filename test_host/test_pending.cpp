@@ -87,3 +87,29 @@ TEST(nothing_expires_while_writes_are_outstanding) {
   CHECK(!pending.on_status(sp(30.0f, 3.0f), 0.006f, 0.006f, 3, false));
   CHECK(pending.on_status(sp(30.0f, 3.0f), 0.006f, 0.006f, 3, false));
 }
+
+// Review finding: queued changes that lead back to the read values (1 A, 60 V, ..., 30 V, 3 A)
+// were "confirmed" by an early read, so a later read in between (60 V / 1 A) let another 60 V
+// request pass against 1 A while the final current is 3 A.
+TEST(nothing_is_confirmed_while_writes_are_outstanding) {
+  Guard g(hardware_limits(*model_by_name("RD6024")), 0.01f, 0.01f);
+  CHECK(g.set_limits(std::nullopt, std::nullopt, 100.0f, sp(30.0f, 3.0f, true)).ok());
+  PendingSetpoints pending;
+  pending.accept(sp(std::nullopt, 1.0f));
+  pending.accept(sp(60.0f, std::nullopt));
+  pending.accept(sp(30.0f, std::nullopt));
+  pending.accept(sp(std::nullopt, 3.0f));  // the last queued values: 30 V, 3 A
+  // An early read still shows 30 V / 3 A while the writes are queued: no confirmation.
+  CHECK(!pending.on_status(sp(30.0f, 3.0f, true), 0.006f, 0.006f, 3, true));
+  // A read in between the queued changes shows 60 V / 1 A.
+  const Setpoints between = sp(60.0f, 1.0f, true);
+  CHECK(!pending.on_status(between, 0.006f, 0.006f, 3, true));
+  const Setpoints eff = pending.effective(between);
+  CHECK(*eff.v_set == 30.0f);
+  CHECK(*eff.i_set == 3.0f);
+  // So another 60 V request is checked against the final 3 A: 180 W, refused.
+  CHECK(!g.check(Source::manual, sp(60.0f, std::nullopt), eff).ok());
+  // Once all writes went out, the read confirms the final values.
+  CHECK(!pending.on_status(sp(30.0f, 3.0f, true), 0.006f, 0.006f, 3, false));
+  CHECK(pending.empty());
+}
