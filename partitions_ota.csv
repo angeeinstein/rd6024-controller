@@ -1,0 +1,19 @@
+# rd6024-controller, 8 MB flash, dual OTA.
+#
+# RULE (CLAUDE.md): nvs stays at 0x9000 with size 0x6000 forever. Moving it loses every saved
+# setting (Wi-Fi networks, admin PIN, limits) on the next update.
+#
+# - ota_0 / ota_1: 3 MB each, the two app slots (the image with the embedded web UI is far smaller).
+# - littlefs: ~1.8 MB for profiles, the battery library, sessions and history buckets (PLAN 9.1).
+# - coredump: 64 KB at the very end; /api/health reads the last crash from it.
+# A 16 MB board uses this same layout (the rest of the flash stays empty) until a 16 MB table
+# with a larger littlefs is added; nvs, otadata and the app slots must keep these offsets then too.
+#
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x6000,
+otadata,    data, ota,      0xf000,   0x2000,
+phy_init,   data, phy,      0x11000,  0x1000,
+ota_0,      app,  ota_0,    0x20000,  0x300000,
+ota_1,      app,  ota_1,    0x320000, 0x300000,
+littlefs,   data, littlefs, 0x620000, 0x1D0000,
+coredump,   data, coredump, 0x7F0000, 0x10000,

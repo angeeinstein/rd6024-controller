@@ -8,3 +8,9 @@ node_modules/
 rd-probe-results.json
 rd-probe-results.md
 watch.csv
+build/
+sdkconfig.esp32s3
+managed_components/
+src/generated/
+web/test-results/
+web/playwright-report/

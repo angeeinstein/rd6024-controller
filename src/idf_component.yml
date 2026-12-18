@@ -1,0 +1,9 @@
+# Managed components (ESP-IDF component manager). Pinned to exact versions so a build is the same
+# build next month; bump on purpose and commit the updated dependencies.lock.
+dependencies:
+  idf: ">=5.2.1"
+  # mDNS: per-device rd6024-xxxxxx.local, the shared rd6024.local delegate, _http._tcp.
+  # 1.11.3 is what VibraShock resolves on the same platform (IDF 5.2.1).
+  espressif/mdns: "==1.11.3"
+  # WS2812 status LED over RMT. 2.5.x keeps the led_pixel_format API (3.x changed the config).
+  espressif/led_strip: "==2.5.5"

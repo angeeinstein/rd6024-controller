@@ -1,0 +1,177 @@
+# `src/core`: the pure logic
+
+Plain C++17 with no ESP-IDF or Arduino calls, so it builds and is tested on a PC (PLAN section
+3: "pure logic is separate and tested on a PC"). The firmware in `src/app` (later) uses it for
+everything that talks to the supply or decides about the output.
+
+Rules for code in here:
+
+- **C++17, no exceptions, no RTTI, no iostream, no threads.** The host tests build with
+  `-fno-exceptions -fno-rtti` to prove it. `std::optional::value()` is not used (it would throw).
+- **No clock reads.** Time is passed in: `now_ms` (`int64_t` milliseconds) or a `Clock` object
+  (microseconds, for the Modbus gap).
+- **No heap in the hot paths.** Frames, replies and queues are fixed-size `std::array`s. Only
+  `History` and `EventLog` allocate, once, in their constructors (or use the caller's memory).
+- **Missing data is never 0.** Values that may be unknown are `std::optional`; missing samples
+  in the history are NaN (the API sends `null`).
+- **Not thread-safe.** The firmware owns each object in one task or guards it with a mutex.
+- Everything is in `namespace rdc`.
+
+The Python twin is `tools/rdlib.py` and `tools/rd_sim.py`: the same model table, register map,
+decoding, framing and simulator. Change both together; the host tests use the same test vectors
+as `tools/tests/test_rd_tools.py`.
+
+## Tests
+
+```bash
+cmake -S test_host -B build/host && cmake --build build/host -j && ctest --test-dir build/host --output-on-failure
+```
+
+`test_host/` builds this directory with `-Wall -Wextra -Werror -pedantic -Wshadow`, AddressSanitizer
+and UndefinedBehaviorSanitizer (`-DRDC_SANITIZE=OFF` turns those off), and a small test framework
+of its own (`test_host/testing.h`, nothing is downloaded). `test_integration.cpp` shows how the
+pieces fit together, as the firmware's `psu` task will use them.
+
+## Modules
+
+| Module | What it is for |
+|---|---|
+| `modbus_rtu` | Modbus RTU bytes: CRC-16, request frames, a parser for the answers |
+| `rd_models` | Riden models (scaling by register 0), register map, groups, decoding into `SupplyState`, encoding setpoints |
+| `sim_rd60xx` | A simulated RD60xx at register level, with a pluggable load |
+| `transport` | `Transport` (byte pipe) and `Clock` interfaces, `ManualClock`, `SimTransport` (master ↔ simulator in-process) |
+| `modbus_master` | One synchronous Modbus transaction at a time, with statistics |
+| `poll_scheduler` | Which transaction comes next: STOP, writes, status, slow groups; Local mode; link state |
+| `guard` | Limits, power budget, STOP latch, Local, output owner: accept or refuse a setpoint, with a sentence |
+| `history` | Ring buffer of samples per channel, `since` queries and min/max/mean buckets |
+| `events` | Ring of events with increasing ids |
+
+### `modbus_rtu.h` (`rdc::modbus`)
+
+- `uint16_t crc16(const uint8_t*, size_t)`, `bool crc_ok(const uint8_t* frame, size_t len)`
+- `Frame` (fixed 256-byte buffer, `len == 0` = no frame)
+- `Frame build_read(addr, start, count)`, `build_write_single(addr, reg, value)`,
+  `build_write_multiple(addr, start, const uint16_t* values, count)`; an empty frame for counts
+  out of the Modbus limits (1..125 read, 1..123 write).
+- `size_t request_length(buf, len)`: length of the first complete request (for a device side).
+- `enum class Result { ok, timeout, crc, exception, frame, refused }`, `result_name()`,
+  `exception_name()`.
+- `ResponseParser`: `begin(request)`, `feed(byte)` / `feed(data, len)`, `done()`,
+  `bytes_wanted()`, `result()`, `exception_code()`, `register_count()`, `register_at(i)`.
+  Checks in rdlib's order: unknown function → `frame` at once; CRC → `crc`; address, function,
+  byte count, write echo → `frame`; exception answers → `exception`. Incomplete → `timeout`.
+
+### `rd_models.h`
+
+- `struct Model { name, id_first, id_last, v_div, i_div, p_div, v_max, i_max, v_in_div,
+  i_div_by_range, range_count; has_ranges(); p_max() }`. `p_max()` is `v_max × i_max` (1440 W for
+  the RD6024) until the table gets rated powers.
+- `const Model* model_for_id(uint16_t)` (nullptr for an unknown id: never guessed),
+  `model_by_name(const char*)`, `models()`, `model_count()`, `sim_id(model)`.
+- `std::optional<uint16_t> current_divisor(model, std::optional<uint16_t> range)`: register 20 on the
+  RD6012P; nullopt when the range is unknown.
+- `namespace reg`: register addresses (`kVSet = 8`, `kOutput = 18`, `kPreset = 19`, ...).
+- `bool never_write(reg)`, `bool touches_never_write(start, count)`: calibration 55–62 and 256.
+- `enum class GroupId { identity, temperature, status, battery, clock, calibration, settings, presets }`,
+  `Group group(GroupId, const Model* = nullptr)`: status is 8–18, or 8–20 for range models.
+- `struct SupplyState`: every field optional (V/A/W as float, flags as bool, `Protection`,
+  `OutputMode`, `ClockValue`, `SettingsValue`, `presets[10]`, raw `calibration`).
+- `void decode_block(const Model*, uint16_t start, const uint16_t* regs, size_t count, SupplyState&)`:
+  fills only what the block contains. Without a model only unscaled values are set. Range models
+  without a known range leave the currents empty.
+- `std::optional<uint16_t> encode_voltage(model, volts)`, `encode_current(model, amps, range)`,
+  `encode_scaled(value, divisor)`: rounded to the nearest step, nullopt outside 0..65535 or for NaN.
+- `clock_registers(ClockValue)`, `format_firmware(raw, buf, size)` ("1.36"), `protection_name()`,
+  `mode_name()`.
+
+### `sim_rd60xx.h`
+
+- `SimRd60xx(const Model&, uint16_t firmware = 136, uint8_t address = 1)`: the start values of
+  `rd_sim.SimRiden` (RD6024: id 60241, 5 V / 1 A, V in 65 V, ...).
+- `std::optional<modbus::Frame> handle(const uint8_t* frame, size_t len, int64_t now_ms)`:
+  nullopt = no answer (wrong address, bad CRC).
+- Behaviour: CV/CC with the load, keypad lock (register 15) while accessed within the last 2 s,
+  preset recall via register 19 (copies Mn into the setpoints and M0), exception 4 for writes to
+  55–62 and 256, exception 2 for reads past register 299, exception 1 for unknown functions and,
+  with `refuse_write_multiple = true`, for function 16.
+- `LoadModel` interface (`OperatingPoint solve(v_set, i_set, now_ms)`), `ResistiveLoad`;
+  `set_load(LoadModel*)` (not owned; a battery model comes later).
+- `reg(r)`, `set_reg(r, v)` (front-panel changes in tests), `update(now_ms)`, counters.
+
+### `transport.h`
+
+- `class Clock { virtual int64_t now_us(); virtual void sleep_us(int64_t); now_ms(); }` and
+  `ManualClock` (time moves only by `sleep_us` / `advance_ms`).
+- `class Transport { write(data, len); read(buf, max, timeout_us); flush_input(); baud(); }`:
+  the firmware implements it for UART1 (D7).
+- `SimTransport(SimRd60xx&, Clock&, int64_t latency_us = 40000, uint32_t baud = 115200)`: the
+  answer is readable after latency plus wire time. Fault injection: `drop_next(n)`,
+  `corrupt_next(n)`, `inject_noise()`.
+- `int64_t wire_time_us(n_bytes, baud)`.
+
+### `modbus_master.h`
+
+- `ModbusMaster(Transport&, Clock&, MasterConfig{address = 1, timeout_us = 500000, min_gap_us = 0})`
+- `Reply read_holding(start, count)`, `write_single(reg, value)`,
+  `write_multiple(start, values, count)`, `transact(frame)`.
+- `struct Reply { Result result; exception_code; latency_us; count; regs[125]; ok(); answered(); }`
+- One transaction: wait out the gap (3.5 characters, 1.75 ms above 19200 baud, or `min_gap_us`),
+  flush input, send, read until complete or the timeout. **No retries.** Writes to never-write
+  registers return `Result::refused` and send nothing.
+- `MasterStats`: `count(Result)`, `total()`, `latency_ms_median()`, `latency_ms_p95()` over the
+  last 64 good transactions.
+
+### `poll_scheduler.h`
+
+- `PollScheduler(SchedulerConfig{status_hz = 5, stale_after_ms = 1000, lost_after_ms = 5000, ...})`
+- `PollTx next(int64_t now_ms)` → `{kind: none/read/write/stop, group, start, count, values, seq}`;
+  `TxOutcome on_result(const PollTx&, Result, int64_t now_ms)` → `done / retry / failed`;
+  `int64_t next_due_ms(now_ms)` for sleeping.
+- `QueueResult queue_write(start, values, count)` / `queue_write(reg, value)` →
+  `queued / coalesced / full / refused`; `request_stop()`; `set_local(bool, now_ms)`;
+  `refresh_all()`; `set_model(const Model*)`; `set_status_hz(float)`.
+- `LinkState link(now_ms)` → `none / ok / stale / lost / local`; `last_answer_ms()`,
+  `identity_known()`, `backoff()`, `effective_status_hz()`.
+- Order: STOP (retried until confirmed, also in Local mode, which it ends) > writes (FIFO; only
+  the newest queued write is merged with a new one to the same registers, so the order of writes
+  never changes) > status (identity until the model is known) > one slow group per cycle (a
+  start-up/Remote refresh of every group including calibration, then temperature, battery,
+  clock, settings, presets, and the identity every 10th rotation). At most 2 writes in a row
+  while the status is overdue. Errors halve the rate (down to 1/8); 10 good transactions undo
+  one step. A failed write is retried up to 3 times; an exception drops it. A lost link that comes
+  back re-reads the identity and everything else.
+
+### `guard.h`
+
+- `Guard()` (model unknown: everything but "output off" is a 409) or `Guard(Limits hardware, float i_step)`;
+  `set_hardware(Limits, i_step)` when the model is known; `Limits hardware_limits(const Model&)`.
+- `Decision check(Source, const Setpoints& request, const Setpoints& current)`;
+  `Setpoints { optional v_set, i_set, on }`; `Source { manual, charger, sequence, remote }`.
+- `Decision { Verdict verdict (accept/conflict/refused); Setpoints setpoints; message; ok(); text(); http() }`:
+  409 for "not now" (Local, STOP latched, another owner, model or setpoints not known), 422 for
+  values (limits, V × I above min(P max, budget), not a number). Example text:
+  "12.5 V is above the limit of 12.0 V."
+- `set_limits(v?, i?, p?, current)` and `set_budget(w?, current)` return the setpoints that must be
+  lowered (voltage keeps priority; currents are rounded down to `i_step`); `enforce(current)` does
+  the same at any time (e.g. after a front-panel change). `UserLimits`, `user_limits()`,
+  `restore_user_limits()` for NVS.
+- `stop()` (always; latches, owner back to manual, ends Local), `release_stop()`,
+  `set_local(bool)` (409 while an engine owns the output), `take_ownership(Source)`,
+  `release_ownership(Source)`.
+- `format_number(value, buf, size)`: "12.0", "0.125" without float printf.
+
+### `history.h`
+
+- `History(channels, capacity, dt_ms)` or with caller storage (e.g. PSRAM).
+- `append(t_ms, const float* values)`: nearest slot; skipped slots become NaN.
+- `Span since(since_ms)` (samples with t ≥ since_ms), `float at(channel, index)`.
+- `static Buckets plan(span, max_points)`; `Bucket bucket(channel, span, plan, b)` → min, max,
+  mean of the finite values (all NaN for an empty bucket). For `GET /api/history`.
+
+### `events.h`
+
+- `EventLog(capacity = 64)`; `uint32_t add(t_ms, EventLevel, name, text)` (ids 1, 2, 3, ...).
+- `since(after_id, Event* out, max)` (oldest first), `newest(out, max)` (newest first),
+  `last_id()`, `oldest_id()`.
+- `Event { id, t_ms, level (info/warning/alarm), name[32], text[160] }`; texts are cut at a
+  UTF-8 character boundary.

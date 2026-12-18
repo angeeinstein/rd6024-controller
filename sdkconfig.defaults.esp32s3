@@ -1,0 +1,32 @@
+# sdkconfig defaults for the ESP32-S3 (PLAN D1: ESP32-S3-DevKitC-1 N8R8 or N16R8).
+# ESP-IDF adds this file to sdkconfig.defaults when the target is esp32s3.
+
+# --- Console on the native USB (USB-Serial-JTAG) --------------------------------------------------
+# The first flash and the log go over the S3's own USB port. UART0 stays free, UART1 talks to the
+# supply.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y
+
+# --- Flash: 8 MB quad SPI (N8R8; an N16R8 runs the same 8 MB layout) ------------------------------
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# --- PSRAM: 8 MB octal PSRAM on the -R8 modules ---------------------------------------------------
+# Used for TLS buffers, JSON buffers, the event and history rings, and the stacks of tasks that
+# never write flash (CLAUDE.md: internal RAM is the real limit).
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+# Task stacks in PSRAM (xTaskCreateWithCaps), only for tasks that never write flash.
+CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
+# Large static buffers (EXT_RAM_BSS_ATTR: event ring, later the history ring) go to PSRAM.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+# Deliberately NOT CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: Wi-Fi/LWIP buffers stay internal, so the
+# network path never waits on the PSRAM bus.
+
+# --- CPU at full speed ----------------------------------------------------------------------------
+# TLS handshakes (OTA, benchlink) and JSON building are CPU-bound; the supply poll is not.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

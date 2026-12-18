@@ -1,0 +1,298 @@
+#include "poll_scheduler.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+
+namespace rdc {
+
+using modbus::Result;
+
+namespace {
+
+// The slow rotation. Identity is added every config.identity_every rotations; calibration
+// only through refresh_all() (it never changes by itself).
+constexpr GroupId kRotation[] = {GroupId::temperature, GroupId::battery, GroupId::clock,
+                                 GroupId::settings, GroupId::presets};
+constexpr size_t kRotationLength = sizeof(kRotation) / sizeof(kRotation[0]);
+
+// Order in which groups marked by refresh_all() are read.
+constexpr GroupId kRefreshOrder[] = {GroupId::identity, GroupId::settings, GroupId::presets,
+                                     GroupId::temperature, GroupId::battery, GroupId::clock,
+                                     GroupId::calibration};
+
+constexpr uint32_t bit(GroupId g) { return 1u << static_cast<unsigned>(g); }
+
+constexpr uint32_t kAllSlow = bit(GroupId::identity) | bit(GroupId::temperature) |
+                              bit(GroupId::battery) | bit(GroupId::clock) |
+                              bit(GroupId::calibration) | bit(GroupId::settings) |
+                              bit(GroupId::presets);
+
+}  // namespace
+
+const char* link_state_name(LinkState s) {
+  switch (s) {
+    case LinkState::none: return "none";
+    case LinkState::ok: return "ok";
+    case LinkState::stale: return "stale";
+    case LinkState::lost: return "lost";
+    case LinkState::local: return "local";
+  }
+  return "none";
+}
+
+PollScheduler::PollScheduler(const SchedulerConfig& config)
+    : config_(config), status_hz_(config.status_hz) {
+  set_status_hz(config.status_hz);
+  due_mask_ = kAllSlow;  // after start, read everything once
+}
+
+void PollScheduler::set_status_hz(float hz) {
+  if (!(hz >= 0.1f)) hz = 0.1f;  // also catches NaN
+  if (hz > 50.0f) hz = 50.0f;
+  status_hz_ = hz;
+}
+
+int64_t PollScheduler::status_period_ms() const {
+  const int64_t base = static_cast<int64_t>(1000.0f / status_hz_ + 0.5f);
+  return std::max<int64_t>(1, base) << backoff_;
+}
+
+// ------------------------------------------------------------------------------------------
+// Writes and STOP
+// ------------------------------------------------------------------------------------------
+
+QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, size_t count) {
+  if (values == nullptr || count == 0 || count > kMaxWriteRegs) return QueueResult::refused;
+  if (touches_never_write(start, count)) return QueueResult::refused;
+  if (local_) return QueueResult::refused;
+  if (size_ > 0) {
+    Entry& tail = at(size_ - 1);
+    if (tail.start == start && tail.count == count) {
+      for (size_t k = 0; k < count; ++k) tail.values[k] = values[k];
+      tail.attempts = 0;
+      return QueueResult::coalesced;
+    }
+  }
+  // A write on the wire has left the queue but may need its slot back for a retry: count it, so
+  // new writes can never fill the queue and push a retry out.
+  if (size_ + (in_flight_ ? 1u : 0u) >= kWriteQueueSize) return QueueResult::full;
+  Entry& e = at(size_);
+  e.start = start;
+  e.count = static_cast<uint16_t>(count);
+  for (size_t k = 0; k < count; ++k) e.values[k] = values[k];
+  e.attempts = 0;
+  ++size_;
+  return QueueResult::queued;
+}
+
+void PollScheduler::clear_queue() {
+  head_ = 0;
+  size_ = 0;
+  ++generation_;  // a write in flight is not put back after a failure
+}
+
+bool PollScheduler::push_front(const Entry& e) {
+  if (size_ >= kWriteQueueSize) return false;  // cannot happen: its slot stays reserved
+  head_ = (head_ + kWriteQueueSize - 1) % kWriteQueueSize;
+  queue_[head_] = e;
+  ++size_;
+  return true;
+}
+
+void PollScheduler::cancel_writes() { clear_queue(); }
+
+void PollScheduler::request_stop() {
+  stop_pending_ = true;
+  clear_queue();
+}
+
+void PollScheduler::set_local(bool on, int64_t now_ms) {
+  if (on == local_) return;
+  local_ = on;
+  if (on) {
+    clear_queue();
+    return;
+  }
+  // Back to Remote: the front panel may have changed anything, so read everything fresh, and
+  // give the supply a full stale period before the link counts as stale again.
+  remote_since_set_ = true;
+  remote_since_ms_ = now_ms;
+  next_status_ms_ = now_ms;
+  refresh_all();
+}
+
+void PollScheduler::refresh_all() { due_mask_ |= kAllSlow; }
+
+// ------------------------------------------------------------------------------------------
+// Choosing the next transaction
+// ------------------------------------------------------------------------------------------
+
+PollTx PollScheduler::read_tx(GroupId g) const {
+  const Group grp = group(g, model_);
+  PollTx tx;
+  tx.kind = PollKind::read;
+  tx.group = g;
+  tx.start = grp.start;
+  tx.count = grp.count;
+  return tx;
+}
+
+GroupId PollScheduler::pick_slow() {
+  for (GroupId g : kRefreshOrder)
+    if (due_mask_ & bit(g)) return g;  // its bit is cleared when the read succeeds
+  const GroupId g = kRotation[rotation_pos_];
+  rotation_pos_ = (rotation_pos_ + 1) % kRotationLength;
+  if (rotation_pos_ == 0) {
+    ++rotations_;
+    if (config_.identity_every > 0 && rotations_ % config_.identity_every == 0)
+      due_mask_ |= bit(GroupId::identity);
+  }
+  return g;
+}
+
+PollTx PollScheduler::next(int64_t now_ms) {
+  if (stop_pending_) {
+    if (local_) set_local(false, now_ms);  // a STOP ends Local mode
+    PollTx tx;
+    tx.kind = PollKind::stop;
+    tx.start = reg::kOutput;
+    tx.count = 1;
+    tx.values[0] = 0;
+    return tx;
+  }
+  if (local_) return PollTx();
+
+  const bool status_due = !status_started_ || now_ms >= next_status_ms_;
+
+  if (size_ > 0 && !(status_due && writes_in_a_row_ >= config_.writes_before_status)) {
+    in_flight_entry_ = at(0);
+    head_ = (head_ + 1) % kWriteQueueSize;
+    --size_;
+    in_flight_ = true;
+    in_flight_seq_ = ++seq_;
+    in_flight_generation_ = generation_;
+    ++writes_in_a_row_;
+    PollTx tx;
+    tx.kind = PollKind::write;
+    tx.start = in_flight_entry_.start;
+    tx.count = in_flight_entry_.count;
+    tx.values = in_flight_entry_.values;
+    tx.seq = in_flight_seq_;
+    return tx;
+  }
+
+  if (status_due) {
+    writes_in_a_row_ = 0;
+    const int64_t period = status_period_ms();
+    if (!status_started_) {
+      status_started_ = true;
+      next_status_ms_ = now_ms + period;
+    } else {
+      next_status_ms_ += period;  // keep the rhythm, but do not try to catch up
+      if (next_status_ms_ <= now_ms) next_status_ms_ = now_ms + period;
+    }
+    slow_allowed_ = true;
+    // Without the model the status block cannot be decoded: read the identity instead.
+    return read_tx(identity_ok_ ? GroupId::status : GroupId::identity);
+  }
+
+  if (slow_allowed_ && link(now_ms) == LinkState::ok) {
+    slow_allowed_ = false;
+    return read_tx(pick_slow());
+  }
+  return PollTx();
+}
+
+int64_t PollScheduler::next_due_ms(int64_t now_ms) const {
+  if (stop_pending_) return now_ms;
+  if (local_) return std::numeric_limits<int64_t>::max();
+  if (size_ > 0 || !status_started_) return now_ms;
+  if (slow_allowed_ && link(now_ms) == LinkState::ok) return now_ms;
+  return std::max(now_ms, next_status_ms_);
+}
+
+// ------------------------------------------------------------------------------------------
+// Results
+// ------------------------------------------------------------------------------------------
+
+TxOutcome PollScheduler::on_result(const PollTx& tx, Result result, int64_t now_ms) {
+  const bool answered = result == Result::ok || result == Result::exception;
+  const bool bus_error = result == Result::timeout || result == Result::crc || result == Result::frame;
+
+  if (answered) {
+    // Back after a lost link: the supply may have restarted or been swapped. Read the identity
+    // and everything else again.
+    if (ever_answered_ && link(now_ms) == LinkState::lost) {
+      identity_ok_ = false;
+      refresh_all();
+    }
+    ever_answered_ = true;
+    last_answer_ms_ = now_ms;
+  }
+
+  if (bus_error) {
+    if (backoff_ < config_.max_backoff) ++backoff_;
+    ok_streak_ = 0;
+  } else if (result == Result::ok) {
+    if (++ok_streak_ >= config_.ok_to_recover && backoff_ > 0) {
+      --backoff_;
+      ok_streak_ = 0;
+    }
+  }
+
+  switch (tx.kind) {
+    case PollKind::none:
+      return TxOutcome::done;
+
+    case PollKind::stop:
+      if (result == Result::ok) {
+        stop_pending_ = false;
+        return TxOutcome::done;
+      }
+      return TxOutcome::retry;  // STOP is sent until the supply confirms it
+
+    case PollKind::write: {
+      const bool ours = in_flight_ && tx.seq == in_flight_seq_;
+      const bool still_wanted = ours && in_flight_generation_ == generation_;
+      if (ours) in_flight_ = false;
+      if (result == Result::ok) return TxOutcome::done;
+      if (bus_error && still_wanted) {
+        Entry e = in_flight_entry_;
+        // A retry that cannot be queued counts as failed, so the caller cancels what depends on it.
+        if (++e.attempts < config_.write_attempts && push_front(e)) {
+          return TxOutcome::retry;
+        }
+      }
+      return TxOutcome::failed;  // refused by the device, dropped by STOP/Local, or too many tries
+    }
+
+    case PollKind::read:
+      if (result != Result::ok) return TxOutcome::failed;
+      due_mask_ &= ~bit(tx.group);
+      if (tx.group == GroupId::identity && !identity_ok_) {
+        identity_ok_ = true;
+        next_status_ms_ = now_ms;  // the model is known now: read the status at once
+      }
+      return TxOutcome::done;
+  }
+  return TxOutcome::done;
+}
+
+LinkState PollScheduler::link(int64_t now_ms) const {
+  if (local_) return LinkState::local;
+  if (!ever_answered_) return LinkState::none;
+  int64_t ref = last_answer_ms_;
+  if (remote_since_set_ && remote_since_ms_ > ref) ref = remote_since_ms_;
+  const int64_t age = now_ms - ref;
+  if (age > config_.lost_after_ms) return LinkState::lost;
+  if (age > config_.stale_after_ms) return LinkState::stale;
+  return LinkState::ok;
+}
+
+std::optional<int64_t> PollScheduler::last_answer_ms() const {
+  if (!ever_answered_) return std::nullopt;
+  return last_answer_ms_;
+}
+
+}  // namespace rdc
