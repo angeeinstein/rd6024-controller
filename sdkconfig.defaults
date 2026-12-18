@@ -58,3 +58,10 @@ CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
 # wastes bus time (the gap at 115200 baud is only 1.75 ms). can-tool uses 1000 Hz for the same
 # reason. The extra tick interrupts cost well under 1 % CPU.
 CONFIG_FREERTOS_HZ=1000
+
+# --- LittleFS (battery library, session history) ---------------------------------------------------
+# No asserts: a corrupted file system must not abort at boot (a boot loop on a valid image, or a
+# rollback of a good update). lfs_bd_read bounds-checks and returns LFS_ERR_CORRUPT on its own.
+CONFIG_LITTLEFS_ASSERTS=n
+# The caches (about 2 KB) go to PSRAM when it is there: internal RAM is the real limit (CLAUDE.md).
+CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM_PREFER=y

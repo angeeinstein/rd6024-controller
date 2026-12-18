@@ -1,14 +1,15 @@
 /* Settings › Device and firmware: version, firmware update (upload a file or install the latest
    release), health, restart, configuration backup and restore, and the simulated supply. */
-import { useRef, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { api, ApiError, errorMessage, uploadFirmware } from '../../api/client';
-import type { OtaCheck } from '../../api/types';
+import type { OtaCheck, Profile, SimRequest } from '../../api/types';
 import { download } from '../../chart/ChartPanel';
 import { fmtBytes, fmtDuration, fmtLocal } from '../../lib/format';
 import { useLoad } from '../../lib/hooks';
 import { MODEL_NAMES } from '../../lib/models';
 import { useApp } from '../../store/app';
-import { Card, LoadState, Row } from '../../ui/Card';
+import { Card, LoadState, Row, Toggle } from '../../ui/Card';
+import { groupProfiles } from '../../lib/profiles';
 import { adminAction, confirmDialog } from '../../ui/dialogs';
 import { toast } from '../../ui/overlay-store';
 import { waitForReboot } from '../../ui/reboot';
@@ -305,16 +306,29 @@ function SimCard() {
   const sim = useApp((s) => s.status?.psu.sim ?? s.supply?.psu.sim ?? false);
   const model = useApp((s) => s.status?.psu.model ?? null);
   const [m, setM] = useState('RD6024');
+  const [kind, setKind] = useState<'resistor' | 'battery'>('resistor');
   const [load, setLoad] = useState('10');
+  const [profiles, setProfiles] = useState<Profile[] | null>(null);
+  const [bat, setBat] = useState({ profile_id: 'li-ion-nmc-4v20', cells: '4', capacity_ah: '5', soc: '30', temp_probe: false });
+  useEffect(() => {
+    if (kind !== 'battery' || profiles) return;
+    api.chargeProfiles().then(
+      (r) => setProfiles(r.profiles),
+      (e: unknown) => toast(errorMessage(e), 'err'),
+    );
+  }, [kind, profiles]);
   const apply = (enabled: boolean) => {
     const ohms = Number(load);
-    if (enabled && !(ohms > 0)) {
+    if (enabled && kind === 'resistor' && !(ohms > 0)) {
       toast('Enter a load above 0 Ω.', 'warn');
       return;
     }
+    const battery = { profile_id: bat.profile_id, cells: Number(bat.cells), capacity_ah: Number(bat.capacity_ah), soc: Number(bat.soc) / 100, temp_probe: bat.temp_probe };
+    const req: SimRequest = !enabled ? { enabled } : kind === 'resistor' ? { enabled, model: m, load: 'resistor', load_ohms: ohms } : { enabled, model: m, load: 'battery', battery };
+    const what = kind === 'resistor' ? `${ohms} Ω load` : `a battery (${battery.cells} cells, ${battery.capacity_ah} Ah, ${bat.soc} %)`;
     const go = () =>
       adminAction(
-        () => api.sim(enabled ? { enabled, model: m, load_ohms: ohms } : { enabled }).then(() => toast(enabled ? `Simulated ${m} with ${ohms} Ω load.` : 'Back to the real supply.', 'ok')),
+        () => api.sim(req).then(() => toast(enabled ? `Simulated ${m} with ${what}.` : 'Back to the real supply.', 'ok')),
         'Switching the supply needs the admin PIN.',
       );
     if (enabled && !sim) confirmDialog('Use the simulated supply?', <p>The controller stops talking to the real supply and simulates one instead. The real supply keeps its last setpoints and output state.</p>, 'Simulate', go);
@@ -322,7 +336,15 @@ function SimCard() {
   };
   return (
     <Card title="Simulated supply" sub={sim ? `on (${model ?? '?'})` : 'off'} testId="sim">
-      <p>For trying things out without a supply: the controller simulates one, with a resistor as the load.</p>
+      <p>For trying things out without a supply: the controller simulates one, with a resistor or a battery as the load. With a battery, the Battery screen can check and charge it (the simulated battery charges faster than a real one).</p>
+      <div className="seg wide" role="group" aria-label="Load">
+        <button className={kind === 'resistor' ? 'on' : ''} aria-pressed={kind === 'resistor'} onClick={() => setKind('resistor')}>
+          Resistor
+        </button>
+        <button className={kind === 'battery' ? 'on' : ''} aria-pressed={kind === 'battery'} onClick={() => setKind('battery')} data-testid="sim-battery">
+          Battery
+        </button>
+      </div>
       <div className="formgrid">
         <label className="field">
           <span className="label">Model</span>
@@ -332,11 +354,50 @@ function SimCard() {
             ))}
           </select>
         </label>
-        <label className="field">
-          <span className="label">Load (Ω)</span>
-          <input type="number" inputMode="decimal" min={0.1} step={0.1} value={load} onChange={(e) => setLoad(e.target.value)} />
-        </label>
+        {kind === 'resistor' ? (
+          <label className="field">
+            <span className="label">Load (Ω)</span>
+            <input type="number" inputMode="decimal" min={0.1} step={0.1} value={load} onChange={(e) => setLoad(e.target.value)} />
+          </label>
+        ) : (
+          <>
+            <label className="field">
+              <span className="label">Battery profile</span>
+              <select value={bat.profile_id} onChange={(e) => setBat({ ...bat, profile_id: e.target.value })}>
+                {groupProfiles(profiles ?? []).map((g) => (
+                  <optgroup key={g.family} label={g.label}>
+                    {g.profiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span className="label">Cells in series</span>
+              <input type="number" inputMode="numeric" min={1} max={64} value={bat.cells} onChange={(e) => setBat({ ...bat, cells: e.target.value })} />
+            </label>
+            <label className="field">
+              <span className="label">Capacity (Ah)</span>
+              <input type="number" inputMode="decimal" min={0} step="any" value={bat.capacity_ah} onChange={(e) => setBat({ ...bat, capacity_ah: e.target.value })} />
+            </label>
+            <label className="field">
+              <span className="label">Charged (%)</span>
+              <input type="number" inputMode="numeric" min={0} max={100} value={bat.soc} onChange={(e) => setBat({ ...bat, soc: e.target.value })} />
+            </label>
+          </>
+        )}
       </div>
+      {kind === 'battery' ? (
+        <div className="row">
+          <span className="k">The supply’s temperature probe is on the battery</span>
+          <span className="v">
+            <Toggle label="The supply’s temperature probe is on the battery" on={bat.temp_probe} onChange={(v) => setBat({ ...bat, temp_probe: v })} />
+          </span>
+        </div>
+      ) : null}
       <div className="btnrow">
         <button className="btn pri" onClick={() => apply(true)}>
           {sim ? 'Apply' : 'Simulate'}

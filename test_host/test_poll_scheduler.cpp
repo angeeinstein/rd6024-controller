@@ -1,4 +1,6 @@
 // The poll scheduler: priorities, coalescing, rate, back-off, Local mode and link states.
+#include <algorithm>
+#include <limits>
 #include <vector>
 
 #include "poll_scheduler.h"
@@ -428,4 +430,211 @@ TEST(a_write_in_flight_keeps_its_slot_for_a_retry) {
   CHECK_EQ(t.s.free_slots(), 0u);
   CHECK_EQ(t.s.on_result(tx, Result::timeout, t.now), TxOutcome::retry);
   CHECK_EQ(next_write(t).start, 9);  // the retry comes first, nothing was lost
+}
+
+// ---- battery fast mode (while a charge runs) ------------------------------------------------
+
+namespace {
+
+// Times of the battery-group reads in txs, which `run` answered at start + cost each.
+std::vector<int64_t> battery_read_times(Started& t, int64_t until, int64_t cost = 30) {
+  std::vector<int64_t> times;
+  while (t.now < until) {
+    PollTx tx = t.s.next(t.now);
+    if (tx.none()) {
+      const int64_t due = t.s.next_due_ms(t.now);
+      t.now = due > t.now ? (due < until ? due : until) : t.now + 1;
+      continue;
+    }
+    if (tx.kind == PollKind::read && tx.group == GroupId::battery) times.push_back(t.now);
+    t.now += cost;
+    t.s.on_result(tx, Result::ok, t.now);
+  }
+  return times;
+}
+
+int64_t max_gap(const std::vector<int64_t>& times) {
+  int64_t g = 0;
+  for (size_t k = 1; k < times.size(); ++k) g = std::max(g, times[k] - times[k - 1]);
+  return g;
+}
+
+}  // namespace
+
+TEST(battery_group_is_slow_without_fast_mode) {
+  Started t;
+  t.run(2000);  // past the start-up refresh
+  const std::vector<int64_t> times = battery_read_times(t, 62000);
+  // One slow slot per status cycle (5 Hz), five groups in rotation: once a second at best is
+  // not what a charge needs; here it comes about once per 1.0-1.2 s only because nothing else
+  // competes. With writes or a back-off it gets much rarer (next test).
+  CHECK(!t.s.battery_fast());
+  CHECK(times.size() >= 45 && times.size() <= 61);
+}
+
+TEST(battery_fast_mode_reads_the_battery_group_every_second) {
+  Started t;
+  t.run(2000);
+  t.s.set_battery_fast(true, t.now);
+  CHECK(t.s.battery_fast());
+  CHECK_EQ(t.s.battery_period_ms(), 1000);
+  const int64_t from = t.now;
+  const std::vector<int64_t> times = battery_read_times(t, from + 60000);
+  REQUIRE(!times.empty());
+  CHECK(times.front() - from <= 30);  // at once when switched on
+  CHECK(times.size() >= 60 && times.size() <= 61);
+  // Keeps the rhythm: each read at most one bus transaction late.
+  CHECK(max_gap(times) <= 1000 + 30);
+  // The status rate is not reduced by it.
+  Started u;
+  u.run(2000);
+  u.s.set_battery_fast(true, u.now);
+  const auto txs = u.run(u.now + 10000);
+  CHECK(count_group(txs, GroupId::status) >= 49);
+  CHECK(count_group(txs, GroupId::battery) >= 10);
+}
+
+TEST(battery_fast_mode_skips_the_battery_rotation_slot) {
+  Started t;
+  t.run(2000);
+  t.s.set_battery_fast(true, t.now);
+  const auto txs = t.run(t.now + 30000);
+  // 30 s: 30 timed battery reads, none extra from the rotation (which then covers the other
+  // four groups more often).
+  const size_t battery = count_group(txs, GroupId::battery);
+  CHECK(battery >= 30 && battery <= 31);
+  CHECK(count_group(txs, GroupId::clock) >= 30);
+  t.s.set_battery_fast(false, t.now);
+  CHECK(!t.s.battery_fast());
+  const auto later = t.run(t.now + 10000);
+  CHECK(count_group(later, GroupId::battery) >= 8);  // back in the rotation
+}
+
+TEST(battery_fast_mode_holds_on_a_saturated_bus) {
+  // Status reads that take longer than the status period (e.g. 1200 baud, 350 ms each) leave
+  // no spare time between them; the battery reads must still come (found by Codex).
+  Started t;
+  t.run(2000, Result::ok, 350);
+  t.s.set_battery_fast(true, t.now);
+  const auto txs = t.run(t.now + 30000, Result::ok, 350);
+  const size_t battery = count_group(txs, GroupId::battery);
+  const size_t status = count_group(txs, GroupId::status);
+  CHECK(battery >= 25);  // about one per second
+  CHECK(status >= 50);   // the status reads keep most of the bus
+}
+
+TEST(battery_fast_mode_holds_against_a_stream_of_writes) {
+  Started t;
+  t.run(2000);
+  t.s.set_battery_fast(true, t.now);
+  std::vector<int64_t> times;
+  const int64_t until = t.now + 20000;
+  uint16_t v = 100;
+  while (t.now < until) {
+    // A write queued before every transaction (a slider): writes are first, but at most two in
+    // a row while a status or battery read is due.
+    t.s.queue_write(9, v++);
+    PollTx tx = t.s.next(t.now);
+    REQUIRE(!tx.none());
+    if (tx.kind == PollKind::read && tx.group == GroupId::battery) times.push_back(t.now);
+    t.now += 30;
+    t.s.on_result(tx, Result::ok, t.now);
+  }
+  CHECK(times.size() >= 19);
+  CHECK(max_gap(times) <= 1000 + 3 * 30);
+}
+
+TEST(stop_goes_before_a_due_battery_read) {
+  Started t;
+  t.run(2000);
+  t.s.set_battery_fast(true, t.now);
+  t.s.request_stop();
+  PollTx tx = t.s.next(t.now);
+  CHECK_EQ(tx.kind, PollKind::stop);
+  t.now += 30;
+  t.s.on_result(tx, Result::ok, t.now);
+  const uint16_t v = 500;
+  t.s.queue_write(8, &v, 1);
+  tx = t.s.next(t.now);
+  CHECK_EQ(tx.kind, PollKind::write);  // a queued write also goes first
+  t.now += 30;
+  t.s.on_result(tx, Result::ok, t.now);
+  tx = t.s.next(t.now);
+  if (tx.group == GroupId::status) {  // a due status read goes before the battery read
+    t.now += 30;
+    t.s.on_result(tx, Result::ok, t.now);
+    tx = t.s.next(t.now);
+  }
+  CHECK_EQ(tx.kind, PollKind::read);
+  CHECK_EQ(tx.group, GroupId::battery);
+}
+
+TEST(battery_fast_mode_follows_the_back_off_and_the_link) {
+  Started t;
+  t.run(2000);
+  t.s.set_battery_fast(true, t.now);
+  // Errors slow the status down to 1.6 s: the battery read then comes with the status, no more
+  // often (a struggling bus gets no extra traffic).
+  for (int k = 0; k < 3; ++k) {
+    PollTx tx = t.s.next(t.now);
+    while (tx.none()) {
+      t.now = t.s.next_due_ms(t.now);
+      tx = t.s.next(t.now);
+    }
+    t.now += 30;
+    t.s.on_result(tx, Result::crc, t.now);
+  }
+  CHECK_EQ(t.s.backoff(), 3);
+  CHECK_EQ(t.s.battery_period_ms(), 1600);
+  // No battery reads while the link is not ok: only the status keeps probing.
+  PollScheduler dead;
+  dead.set_model(rd6024());
+  PollTx id = dead.next(0);
+  dead.on_result(id, Result::ok, 30);
+  dead.set_battery_fast(true, 30);
+  int64_t now = 30;
+  size_t battery = 0;
+  for (int k = 0; k < 40; ++k) {
+    PollTx tx = dead.next(now);
+    if (tx.none()) {
+      now = dead.next_due_ms(now);
+      continue;
+    }
+    if (tx.group == GroupId::battery) ++battery;
+    now += 500;
+    dead.on_result(tx, Result::timeout, now);
+  }
+  CHECK(dead.link(now) != LinkState::ok);
+  CHECK(battery <= 1);  // at most the one sent while the link was still ok
+}
+
+TEST(battery_fast_mode_needs_the_identity_and_stops_in_local_mode) {
+  PollScheduler s;
+  s.set_battery_fast(true, 0);
+  PollTx tx = s.next(0);
+  CHECK_EQ(tx.group, GroupId::identity);  // the model first
+  s.on_result(tx, Result::ok, 30);
+  s.set_model(rd6024());
+  s.set_local(true, 30);
+  CHECK(s.next(1000).none());
+  CHECK_EQ(s.next_due_ms(1000), std::numeric_limits<int64_t>::max());
+}
+
+TEST(refresh_reads_one_group_ahead_of_the_rotation) {
+  Started t;
+  t.run(3000);
+  t.s.refresh(GroupId::battery);
+  for (int k = 0; k < 4; ++k) {
+    PollTx tx = t.s.next(t.now);
+    if (tx.none()) {
+      t.now = t.s.next_due_ms(t.now);
+      continue;
+    }
+    if (tx.group != GroupId::status) {
+      CHECK_EQ(tx.group, GroupId::battery);
+      break;
+    }
+    t.now += 30;
+    t.s.on_result(tx, Result::ok, t.now);
+  }
 }

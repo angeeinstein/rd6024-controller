@@ -2,11 +2,16 @@
    (`npm run dev:mock`) and the browser tests. A simulated supply with a resistive load (10 Ω):
    CV/CC, setpoint limits and the input power budget with the same kind of sentences as the
    firmware, STOP latch, Local mode, protection, events, a history ring, presets, Wi-Fi with a
-   scan list, OTA upload/install with a "reboot", and the admin PIN 1234.
+   scan list, OTA upload/install with a "reboot", and the admin PIN 1234. Battery charging
+   (charge.ts): the profiles, a battery library with its history, the pre-check and a charge
+   that runs faster than real time (chargeSpeed), and a battery model as the simulated load.
 
    Pure TypeScript without Node or browser APIs, so the unit tests can drive it directly; the
    Vite plugin (plugin.ts) puts it behind HTTP and a WebSocket. */
 import type {
+  Battery,
+  ChargeOptions,
+  ChargeSession,
   Channel,
   DevEvent,
   EventLevel,
@@ -21,6 +26,8 @@ import type {
   WifiInfo,
   WsServerMsg,
 } from '../src/api/types';
+import { BatteryModel, fillProfile, MockCharger, precheck, sortProfiles, type Meas, type Rest } from './charge.ts';
+import type { Profile } from '../src/api/types';
 
 export const ADMIN_PIN = '1234';
 export const UI_HASH = 'mock00000000';
@@ -52,6 +59,8 @@ export function hostAllowed(host: string): boolean {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(name)) return true;
   return name === 'localhost' || name.endsWith('.local') || name === 'rd6024-1a2b3c';
 }
+
+export const LIBRARY_DOWN = 'The battery library cannot be read: the controller’s storage is not available.';
 
 export const CSRF_SENTENCE = "This request must come from the controller's own web page (header X-RD6024 missing).";
 
@@ -124,6 +133,8 @@ export class MockDevice {
   local = false;
   ccCvSince: number | null = null;
   mode: 'CV' | 'CC' | 'OFF' = 'OFF';
+  /** the mode of the last simulation step (the charger reads it between steps) */
+  private liveMode: 'CV' | 'CC' | 'OFF' = 'OFF';
   /** the owner's own limits (null: the hardware value applies) */
   userLimits: { v_max: number | null; i_max: number | null; p_max: number | null } = { v_max: null, i_max: null, p_max: null };
   /** the limits in force: per field the lower of the owner's and the hardware's */
@@ -161,6 +172,28 @@ export class MockDevice {
     name: ['3.3 V logic', '5 V USB', '12 V', '13.8 V car', '24 V', 'LiFePO4 4S', null, '48 V', null][k],
   }));
 
+  // battery charging
+  profiles: Profile[] = [];
+  batteries: Battery[] = [];
+  private nextBatteryId = 1;
+  sessions: Record<string, ChargeSession[]> = {};
+  /** the simulated load is a battery (POST /api/sim with "load": "battery"), else the resistor */
+  simBattery: BatteryModel | null = null;
+  /** the running session, or the last one since boot */
+  charger: MockCharger | null = null;
+  /** battery time runs this much faster than real time (test hook: charge_speed) */
+  chargeSpeed = 60;
+  /** test hook: the supply link as reported ("lost": nothing is measured) */
+  linkOverride: 'ok' | 'stale' | 'lost' = 'ok';
+  /** test hook: the supply's battery mode (register 32) with a simulated battery */
+  batteryMode = true;
+  /** test hook: false as if the file system could not be mounted (battery endpoints: 503) */
+  libraryOk = true;
+  /** the last state message with the session shows it ended; the next ones have null */
+  private showEnded = false;
+  /** M0's OVP and OCP before the session, put back when it ends */
+  private savedProtection: { ovp: number; ocp: number } | null = null;
+
   // controller
   private events: DevEvent[] = [];
   private nextEventId = 1;
@@ -182,8 +215,12 @@ export class MockDevice {
   private hV: Record<string, (number | null)[]> = {};
   private lastStateJson = '';
 
-  constructor(opts: { now?: () => number } = {}) {
+  constructor(opts: { now?: () => number; profiles?: unknown[]; chargeSpeed?: number } = {}) {
     this.now = opts.now ?? (() => Date.now());
+    this.profiles = sortProfiles((opts.profiles ?? []).map(fillProfile));
+    if (opts.chargeSpeed) this.chargeSpeed = opts.chargeSpeed;
+    if (this.profiles.some((p) => p.id === 'li-ion-nmc-4v20'))
+      this.batteries.push({ id: `b${this.nextBatteryId++}`, name: 'Drone pack 1', profile_id: 'li-ion-nmc-4v20', cells: 4, capacity_ah: 5, max_charge_a: null, has_bms: true, temp_probe: false, notes: '', created_utc: null });
     this.bootAt = this.now();
     this.lastTick = this.now();
     this.lastSampleT = 0;
@@ -213,6 +250,10 @@ export class MockDevice {
     this.hT = [];
     for (const c of CHANNELS) this.hV[c.name] = [];
     this.events = [];
+    if (this.charger?.active) {
+      this.charger.abort('resume_refused', 'The charge was not resumed: the controller restarted (the mock does not resume sessions).');
+      this.endCharge();
+    }
     this.adminTokens.clear();
     this.ota = { state: 'idle', progress: 0, startedAt: 0 };
     this.lastStateJson = '';
@@ -230,8 +271,15 @@ export class MockDevice {
   }
 
   // ------------------------------------------------------------------ state
-  private link(): 'ok' | 'local' {
-    return this.local ? 'local' : 'ok';
+  private link(): 'ok' | 'local' | 'stale' | 'lost' {
+    return this.local ? 'local' : this.linkOverride;
+  }
+  private budgetNow(): number | null {
+    return this.budgetW;
+  }
+  /** The probe on the battery (the supply's external temperature), when the sim battery has one. */
+  private probeTemp(): number | null {
+    return this.simBattery?.probe ? Math.round(this.simBattery.tempC * 10) / 10 : null;
   }
 
   state(): SupplyState {
@@ -244,7 +292,7 @@ export class MockDevice {
       local: this.local,
       v_in: r2(this.vIn),
       temp_int: Math.round(this.tempInt),
-      temp_ext: null,
+      temp_ext: this.probeTemp(),
       ah: r3(this.ah),
       wh: r3(this.wh),
       protection: this.protection,
@@ -253,8 +301,14 @@ export class MockDevice {
       cc_cv_since_ms: this.ccCvSince,
       limits: { ...this.limits, p_max: Math.min(this.limits.p_max, r.p) },
       budget: this.budget(),
-      battery: { mode: false, v: null },
+      battery: this.simBattery && this.batteryMode ? { mode: true, v: r2(this.simBattery.emf()) } : { mode: false, v: null },
+      charge: this.liveCharge(),
     };
+  }
+
+  /** The running session for state.charge, or null. */
+  private liveCharge() {
+    return this.charger && (this.charger.active || this.showEnded) ? this.charger.toCharge(this.budgetNow()) : null;
   }
 
   status(admin: boolean): Status {
@@ -274,6 +328,7 @@ export class MockDevice {
       security: { default_pin: this.adminPin === ADMIN_PIN, default_ap_password: !this.apPasswordChanged },
       sd: null,
       heap: { internal_free: 182_344, psram_free: 7_912_448 },
+      charge: s.charge ?? null,
     };
   }
 
@@ -290,6 +345,8 @@ export class MockDevice {
       this.lastStateJson = js;
       out.unshift({ type: 'state', state: this.state() });
     }
+    // the ended session went out in this state message; from the next one on: null
+    if (this.showEnded) this.showEnded = false;
     return out;
   }
 
@@ -336,7 +393,7 @@ export class MockDevice {
   }
 
   private frame(): Record<string, number | null> {
-    if (this.local) {
+    if (this.local || this.linkOverride === 'lost') {
       // Local mode: no traffic to the supply, so nothing is measured (missing, never 0)
       return { 'out1.v': null, 'out1.i': null, 'out1.p': null, 'out1.v_set': null, 'out1.i_set': null, 'out1.on': null, 'in.v': null, 'temp.int': null, 'temp.ext': null };
     }
@@ -349,12 +406,16 @@ export class MockDevice {
       'out1.on': this.out.on ? 1 : 0,
       'in.v': r2(this.vIn),
       'temp.int': Math.round(this.tempInt * 10) / 10,
-      'temp.ext': null,
+      'temp.ext': this.probeTemp(),
     };
   }
 
   private simulate(dt: number): void {
     if (this.local) return;
+    if (this.simBattery || this.charger?.active) {
+      this.simulateBattery(dt);
+      return;
+    }
     const R = this.loadOhms;
     let mode: 'CV' | 'CC' | 'OFF' = 'OFF';
     if (this.out.on) {
@@ -380,20 +441,136 @@ export class MockDevice {
       this.out.i = 0;
       this.out.p = 0;
     }
+    this.afterPhysics(mode, dt);
+  }
+
+  private afterPhysics(mode: 'CV' | 'CC' | 'OFF', dt: number): void {
     if (mode !== this.mode) {
       this.mode = mode;
       this.ccCvSince = mode === 'OFF' ? null : this.tMs();
-      if (mode === 'CC') this.event('info', 'cc', `Constant current: the load takes the full ${num(this.out.i_set)} A, so the voltage is lower than set.`);
+      if (mode === 'CC' && this.owner !== 'charger') this.event('info', 'cc', `Constant current: the load takes the full ${num(this.out.i_set)} A, so the voltage is lower than set.`);
     }
     this.vIn = 48 - this.out.p * 0.004 + noise(this.seed) * 0.02;
     const target = 25 + this.out.p * 0.04;
     this.tempInt += (target - this.tempInt) * Math.min(1, dt / 60);
   }
 
+  // ------------------------------------------------------------------ battery and charger
+  /** What the charger reads: nothing while the link is lost (missing, never 0). */
+  private measure(): Meas {
+    if (this.linkOverride === 'lost') return { v: null, i: null, mode: null, on: null, temp: null };
+    return { v: r2(this.out.v), i: r3(this.out.i), mode: this.out.on ? this.liveMode : 'OFF', on: this.out.on, temp: this.probeTemp() };
+  }
+
+  /** The supply on a battery (or, during a charge, on the resistor): battery time runs
+      chargeSpeed× faster, in steps of at most 2 s, with the charger deciding before each. */
+  private simulateBattery(dt: number): void {
+    const total = dt * this.chargeSpeed;
+    const steps = Math.max(1, Math.ceil(total / 2));
+    const h = total / steps;
+    let mode: 'CV' | 'CC' | 'OFF' = this.liveMode;
+    for (let k = 0; k < steps; k++) {
+      const ch = this.charger;
+      if (ch?.active) {
+        const sp = ch.step(h, this.measure());
+        this.out.v_set = r2(sp.v_set);
+        this.out.i_set = r3(sp.i_set);
+        if (this.out.on !== sp.on) this.out.on = sp.on;
+        this.flushChargeEvents();
+        if (!ch.active) this.endCharge();
+      }
+      mode = this.physics(h);
+      this.liveMode = mode;
+      if (this.protection !== 'none') break;
+    }
+    this.afterPhysics(mode, dt);
+  }
+
+  /** One step of the supply and its load; returns CV, CC or OFF. */
+  private physics(h: number): 'CV' | 'CC' | 'OFF' {
+    const bat = this.simBattery;
+    let mode: 'CV' | 'CC' | 'OFF' = 'OFF';
+    if (this.out.on) {
+      if (bat) {
+        const emf = bat.emf();
+        const R = bat.rPack;
+        const iCv = (this.out.v_set - emf) / R;
+        if (iCv <= this.out.i_set) {
+          mode = 'CV';
+          // a battery above the setpoint: no current flows back into the supply
+          this.out.i = Math.max(0, iCv + noise(this.seed) * 0.002);
+          this.out.v = iCv > 0 ? this.out.v_set + noise(this.seed) * 0.004 : emf;
+        } else {
+          mode = 'CC';
+          this.out.i = this.out.i_set + noise(this.seed) * 0.002;
+          this.out.v = emf + this.out.i * R;
+        }
+        bat.advance(this.out.i, h);
+      } else {
+        const R = this.loadOhms;
+        if (this.out.v_set / R <= this.out.i_set) {
+          mode = 'CV';
+          this.out.v = this.out.v_set;
+          this.out.i = this.out.v / R;
+        } else {
+          mode = 'CC';
+          this.out.i = this.out.i_set;
+          this.out.v = this.out.i * R;
+        }
+      }
+      this.out.v = Math.max(0, this.out.v);
+      this.out.i = Math.max(0, this.out.i);
+      this.out.p = this.out.v * this.out.i;
+      this.ah += (this.out.i * h) / 3600;
+      this.wh += (this.out.p * h) / 3600;
+      if (this.out.v > this.ovp) this.trip('OVP');
+      else if (this.out.i > this.ocp) this.trip('OCP');
+    } else {
+      // output off: the battery's own voltage is still on the terminals
+      this.out.v = bat ? bat.emf() + noise(this.seed) * 0.004 : 0;
+      this.out.i = 0;
+      this.out.p = 0;
+      bat?.advance(0, h);
+    }
+    return mode;
+  }
+
+  private flushChargeEvents(): void {
+    const ch = this.charger;
+    if (!ch) return;
+    for (const e of ch.events) this.event(e.level, e.name, e.text);
+    ch.events = [];
+  }
+
+  /** A session ended: the output is off, the history gets its summary. */
+  private endCharge(): void {
+    const ch = this.charger;
+    if (!ch) return;
+    this.flushChargeEvents();
+    this.out.on = false;
+    if (this.owner === 'charger') this.owner = 'manual';
+    ch.endedUtc = this.utc();
+    this.showEnded = true;
+    if (this.savedProtection) {
+      this.ovp = this.savedProtection.ovp;
+      this.ocp = this.savedProtection.ocp;
+      this.savedProtection = null;
+    }
+    // an inline battery (library unavailable) has no history
+    if (!ch.battery.id || !this.batteries.some((b) => b.id === ch.battery.id)) return;
+    const list = this.sessions[ch.battery.id] ?? [];
+    list.unshift(ch.summary());
+    this.sessions[ch.battery.id] = list.slice(0, 50);
+  }
+
   private trip(p: 'OVP' | 'OCP'): void {
     this.protection = p;
     this.out.on = false;
     this.event('alarm', 'protection', p === 'OVP' ? `Over-voltage protection: the output went above ${num(this.ovp)} V and the supply switched it off.` : `Over-current protection: the output went above ${num(this.ocp)} A and the supply switched it off.`);
+    if (this.charger?.active) {
+      this.charger.abort('protection', "The supply's protection tripped (OVP, OCP or over-temperature); the charge stopped.");
+      this.endCharge();
+    }
   }
 
   // ------------------------------------------------------------------ guard
@@ -423,8 +600,19 @@ export class MockDevice {
   }
 
   private setOutput(b: { v_set?: unknown; i_set?: unknown; on?: unknown }): MockResponse {
+    // switching the output off always passes (spec), also while the charger owns it: the
+    // charger then stops with "output_off"
+    const offOnly = b.on === false && b.v_set === undefined && b.i_set === undefined;
+    if (offOnly && !this.local && this.owner === 'charger') {
+      // switching off always passes; it ends the charge (abort_reason "stop")
+      this.charger?.abort('stop', 'The output was switched off from the web interface; the charge is stopped.');
+      this.endCharge();
+      this.out.on = false;
+      this.simulate(0);
+      return ok({ state: this.state() });
+    }
     const busy = this.busy();
-    if (busy) return err(409, busy);
+    if (busy && !(offOnly && !this.local)) return err(409, busy);
     if (b.v_set !== undefined && typeof b.v_set !== 'number') return err(422, 'The voltage must be a number.');
     if (b.i_set !== undefined && typeof b.i_set !== 'number') return err(422, 'The current must be a number.');
     if (b.on !== undefined && typeof b.on !== 'boolean') return err(422, '"on" must be true or false.');
@@ -457,6 +645,10 @@ export class MockDevice {
     // STOP from two paths at once (WebSocket and REST) is one STOP
     if (this.stopLatched && !this.out.on) return;
     this.out.on = false;
+    if (this.charger?.active) {
+      this.charger.abort('stop', 'Stopped by STOP; the output is off.');
+      this.endCharge();
+    }
     this.owner = 'manual';
     this.stopLatched = true;
     this.simulate(0);
@@ -639,6 +831,20 @@ export class MockDevice {
         // test hooks of the mock only (not in the spec)
         if (typeof b.refuse_ota === 'boolean') this.refuseOta = b.refuse_ota;
         if (typeof b.ota_check_fails === 'boolean') this.otaCheckFails = b.ota_check_fails;
+        if (b.orphan_battery === true && this.batteries.length < 32)
+          // a battery stored by an older firmware whose profile is no longer built in
+          this.batteries.push({ id: `b${this.nextBatteryId++}`, name: 'Old pack', profile_id: 'li-ion-old-4v15', cells: 3, capacity_ah: 2.2, max_charge_a: null, has_bms: true, temp_probe: false, notes: '', created_utc: null });
+        if (typeof b.charge_speed === 'number' && b.charge_speed > 0) this.chargeSpeed = b.charge_speed;
+        if (b.link === 'ok' || b.link === 'stale' || b.link === 'lost') this.linkOverride = b.link;
+        if (b.clear_batteries === true) {
+          if (this.charger?.active) return err(409, 'A charge is running; stop it first.');
+          this.batteries = [];
+          this.sessions = {};
+          this.charger = null;
+        }
+        if (b.sim_resistor === true && !this.charger?.active) this.simBattery = null;
+        if (typeof b.battery_mode === 'boolean') this.batteryMode = b.battery_mode;
+        if (typeof b.library_ok === 'boolean') this.libraryOk = b.library_ok;
         return ok();
       }
       case 'POST /api/admin/lock': {
@@ -722,7 +928,19 @@ export class MockDevice {
         this.rebootAt = this.now() + 1500;
         return ok();
       case 'GET /api/config':
-        return ok({ version: 1, limits: this.limits, presets: this.presets.map((p) => ({ n: p.n, name: p.name })), wifi: this.wifiSaved.map((n) => ({ ssid: n.ssid, enterprise: n.enterprise })), budget: this.budgetW });
+        return ok({
+          psu: {
+            sim: {
+              enabled: this.sim,
+              model: this.model,
+              load_ohms: this.loadOhms,
+              load: this.simBattery ? 'battery' : 'resistor',
+              battery: this.simBattery
+                ? { profile_id: this.simBattery.profile.id, cells: this.simBattery.cells, capacity_ah: this.simBattery.capacityAh, soc: Math.round(this.simBattery.soc * 1000) / 1000, temp_probe: this.simBattery.probe }
+                : null,
+            },
+          },
+          version: 1, limits: this.limits, presets: this.presets.map((p) => ({ n: p.n, name: p.name })), wifi: this.wifiSaved.map((n) => ({ ssid: n.ssid, enterprise: n.enterprise })), budget: this.budgetW });
       case 'PUT /api/config':
         if (!admin) return needAdmin();
         if (!b || typeof b !== 'object' || (b as { version?: unknown }).version !== 1) return err(422, 'This is not a configuration backup of this controller.');
@@ -738,14 +956,36 @@ export class MockDevice {
         if (!b.enabled) return err(409, 'There is no real supply connected to this mock.');
         if (b.model !== undefined && !(typeof b.model === 'string' && MODEL_RATINGS[b.model])) return err(422, `Unknown model "${String(b.model)}".`);
         if (b.load_ohms !== undefined && !(typeof b.load_ohms === 'number' && b.load_ohms > 0)) return err(422, 'The load must be above 0 Ω.');
+        if (b.load !== undefined && b.load !== 'resistor' && b.load !== 'battery') return err(422, 'The load must be "resistor" or "battery".');
+        if (this.charger?.active) return err(409, 'A charge owns the output. Stop it before switching the supply.');
+        let model: BatteryModel | null = null;
+        if (b.load === 'battery') {
+          const sb = (b.battery ?? {}) as Record<string, unknown>;
+          const prof = this.profiles.find((x) => x.id === sb.profile_id);
+          if (!prof) return err(422, `The profile "${String(sb.profile_id)}" is not built in.`);
+          if (!(typeof sb.cells === 'number' && Number.isInteger(sb.cells) && sb.cells >= 1 && sb.cells <= 64)) return err(422, 'The number of cells in series must be a whole number from 1 to 64.');
+          if (!(typeof sb.capacity_ah === 'number' && sb.capacity_ah > 0 && sb.capacity_ah <= 10000)) return err(422, 'The capacity must be above 0 Ah and at most 10000 Ah.');
+          if (!(typeof sb.soc === 'number' && sb.soc >= 0 && sb.soc <= 1)) return err(422, 'The state of charge must be from 0 to 1.');
+          model = new BatteryModel(prof, sb.cells, sb.capacity_ah, sb.soc, sb.temp_probe === true);
+        }
         if (typeof b.model === 'string') this.model = b.model;
         if (typeof b.load_ohms === 'number') this.loadOhms = b.load_ohms;
-        this.event('info', 'sim', `Simulated supply ${this.model} with a ${num(this.loadOhms)} Ω load.`);
+        if (b.load !== undefined) this.simBattery = model;
+        this.simulate(0);
+        this.event(
+          'info',
+          'sim',
+          this.simBattery
+            ? `Simulated supply ${this.model} with a battery: ${this.simBattery.cells} cells of ${this.simBattery.profile.chemistry}, ${num(this.simBattery.capacityAh)} Ah, ${Math.round(this.simBattery.soc * 100)} % charged.`
+            : `Simulated supply ${this.model} with a ${num(this.loadOhms)} Ω load.`,
+        );
         return ok();
       }
       default:
         break;
     }
+    const charging = this.routeCharging(method, path, b);
+    if (charging) return charging;
     if ((m = /^\/api\/supply\/presets\/(\d+)$/.exec(path)) && method === 'PUT') {
       const n = Number(m[1]);
       if (n < 1 || n > 9) return err(404, 'Presets are M1 to M9.');
@@ -790,6 +1030,170 @@ export class MockDevice {
     return err(404, 'Not found.');
   }
 
+  // ------------------------------------------------------------------ battery charging (HTTP)
+  /** The library's rules, with the same sentences as the controller. */
+  private batteryFields(b: Record<string, unknown>, base: Battery | null): { error: MockResponse } | { value: Omit<Battery, 'id' | 'created_utc'> } {
+    const known = ['name', 'profile_id', 'cells', 'capacity_ah', 'max_charge_a', 'has_bms', 'temp_probe', 'notes'];
+    for (const k of Object.keys(b)) if (!known.includes(k)) return { error: err(422, `The field "${k}" is not known.`) };
+    const v = { ...(base ?? { name: '', profile_id: '', cells: 0, capacity_ah: 0, max_charge_a: null, has_bms: false, temp_probe: false, notes: '' }), ...b } as Record<string, unknown>;
+    const len = (x: string) => new TextEncoder().encode(x).length;
+    if (typeof v.name !== 'string' || v.name.trim().length < 1 || len(v.name.trim()) > 31) return { error: err(422, 'The name must have 1 to 31 characters (fewer with accents or symbols).') };
+    if (typeof v.profile_id !== 'string' || !this.profiles.some((p) => p.id === v.profile_id)) return { error: err(422, `The profile “${String(v.profile_id)}” is not built into this firmware; choose another.`) };
+    if (!(typeof v.cells === 'number' && Number.isInteger(v.cells) && v.cells >= 1 && v.cells <= 64)) return { error: err(422, 'The number of cells in series must be a whole number from 1 to 64.') };
+    if (!(typeof v.capacity_ah === 'number' && v.capacity_ah >= 0.001 && v.capacity_ah <= 10000)) return { error: err(422, 'The capacity must be from 0.001 Ah to 10000 Ah.') };
+    if (!(v.max_charge_a === null || (typeof v.max_charge_a === 'number' && v.max_charge_a >= 0.001))) return { error: err(422, 'The maximum charge current must be at least 0.001 A (or let the profile decide).') };
+    if (typeof v.has_bms !== 'boolean' || typeof v.temp_probe !== 'boolean') return { error: err(422, '"has_bms" and "temp_probe" must be true or false.') };
+    if (typeof v.notes !== 'string' || len(v.notes) > 200) return { error: err(422, 'The notes can have at most 200 characters (fewer with accents or symbols).') };
+    return {
+      value: { name: v.name.trim(), profile_id: v.profile_id, cells: v.cells, capacity_ah: v.capacity_ah, max_charge_a: v.max_charge_a as number | null, has_bms: v.has_bms, temp_probe: v.temp_probe, notes: v.notes },
+    };
+  }
+
+  private chargingNow(id: string): boolean {
+    return !!this.charger?.active && this.charger.battery.id === id;
+  }
+
+  /** Why the supply cannot be checked or charged now (409), or null. */
+  private chargeBusy(): string | null {
+    if (this.charger?.active) return 'A charge is running; stop it before starting another.';
+    if (this.link() !== 'ok') return this.local ? 'Local mode is on: the front panel has the supply. Switch back to remote first.' : 'The supply does not answer, so the battery cannot be measured.';
+    if (this.stopLatched) return 'STOP is latched. Release it first.';
+    if (this.owner !== 'manual') return this.busy();
+    if (this.out.on) return 'The output is on: switch it off first; the check needs the battery at rest.';
+    return null;
+  }
+
+  /** A charge request: the battery, the profile and the options, or the refusal. */
+  private chargeRequest(b: Record<string, unknown>): { error: MockResponse } | { bat: Battery; prof: Profile; opts: ChargeOptions } {
+    let bat: Battery | undefined;
+    if (b.battery_id !== undefined && b.battery_id !== null) {
+      if (!this.libraryOk) return { error: err(503, LIBRARY_DOWN) };
+      bat = this.batteries.find((x) => x.id === b.battery_id);
+      if (!bat) return { error: err(422, `There is no battery "${String(b.battery_id)}".`) };
+    } else if (b.battery && typeof b.battery === 'object') {
+      // an inline battery, for when the library is unavailable
+      const r = this.batteryFields(b.battery as Record<string, unknown>, null);
+      if ('error' in r) return r;
+      bat = { id: '', ...r.value, created_utc: null };
+    } else return { error: err(422, 'Give the battery: "battery_id" (or an inline "battery").') };
+    const pid = b.profile_id === null || b.profile_id === undefined ? bat.profile_id : b.profile_id;
+    const prof = this.profiles.find((p) => p.id === pid);
+    if (!prof)
+      return {
+        error: err(422, b.profile_id ? `The profile “${String(pid)}” is not built into this firmware.` : `The profile “${String(pid)}” of ${bat.name} is no longer built into this firmware. Edit the battery and choose another profile.`),
+      };
+    const o = (b.options ?? {}) as Record<string, unknown>;
+    if (o.terminal !== 'battery' && o.terminal !== 'output') return { error: err(422, 'Choose the terminal: "battery" (the green battery terminal) or "output" (the red output terminal).') };
+    const cur = o.current_a ?? null;
+    if (cur !== null && typeof cur !== 'number') return { error: err(422, 'The charge current must be a number.') };
+    const fb = o.finish_by_utc ?? null;
+    if (fb !== null && (typeof fb !== 'string' || !Number.isFinite(Date.parse(fb)))) return { error: err(422, '"finish_by_utc" must be a time (ISO 8601).') };
+    if (fb !== null && cur !== null) return { error: err(422, 'Give a charge current or a "finish by" time, not both.') };
+    if (fb !== null && !this.clockSet) return { error: err(422, 'The controller’s clock is not set, so “finish by” cannot be used.') };
+    for (const k of ['storage', 'equalize', 'maintain']) if (o[k] !== undefined && typeof o[k] !== 'boolean') return { error: err(422, `"${k}" must be true or false.`) };
+    const opts: ChargeOptions = { terminal: o.terminal, current_a: cur, finish_by_utc: fb, storage: o.storage === true, equalize: o.equalize === true, maintain: o.maintain !== false };
+    return { bat, prof, opts };
+  }
+
+  private runCheck(bat: Battery, prof: Profile, opts: ChargeOptions) {
+    const bm = this.simBattery;
+    const v = this.linkOverride === 'lost' ? null : bm ? r2(bm.emf() + noise(this.seed) * 0.004) : opts.terminal === 'output' ? r2(this.out.v) : null;
+    const rest: Rest = { linkOk: this.link() === 'ok', v, outputOn: this.out.on, temp: this.probeTemp() };
+    if (opts.terminal === 'battery' && (!bm || !this.batteryMode)) {
+      // the green terminal needs the supply's battery mode (register 32)
+      const message = 'The supply does not see a battery on the green battery terminal (its battery mode is off). Check the connection and the polarity, or choose the red output terminal for a pack with a BMS.';
+      return { check: { ok: false, message, notes: [], plausible_cells: null, soc: null, first_phase: null, i_charge: null, v_final: null, term_a: null, term_raised: false, v_measured: null }, plan: null };
+    }
+    const r = MODEL_RATINGS[this.model] ?? MODEL_RATINGS.RD6024;
+    const lim = this.limits;
+    const caps = { vMax: Math.min(lim.v_max, r.v), iMax: Math.min(lim.i_max, r.i), pAvailable: Math.min(this.budgetW ?? Infinity, lim.p_max, r.p) };
+    const wall = this.clockSet ? this.now() + this.clockOffset : null;
+    return precheck(wall, bat, prof, opts, caps, rest);
+  }
+
+  private routeCharging(method: string, path: string, b: Record<string, unknown>): MockResponse | null {
+    let m: RegExpExecArray | null;
+    const key = `${method} ${path}`;
+    if (!this.libraryOk && path.startsWith('/api/batteries')) return err(503, LIBRARY_DOWN);
+    switch (key) {
+      case 'GET /api/charge/profiles':
+        return ok({ profiles: this.profiles });
+      case 'GET /api/batteries':
+        return ok({ batteries: this.batteries });
+      case 'POST /api/batteries': {
+        if (this.batteries.length >= 32) return err(409, 'There are already 32 batteries. Delete one first.');
+        const r = this.batteryFields(b, null);
+        if ('error' in r) return r.error;
+        const bat: Battery = { id: `b${this.nextBatteryId++}`, ...r.value, created_utc: this.utc() };
+        this.batteries.push(bat);
+        return ok({ battery: bat });
+      }
+      case 'GET /api/charge':
+        return ok({ charge: this.charger ? this.charger.toCharge(this.budgetNow()) : null });
+      case 'POST /api/charge/check':
+      case 'POST /api/charge/start': {
+        const q = this.chargeRequest(b);
+        if ('error' in q) return q.error;
+        const busy = this.chargeBusy();
+        if (busy) return err(409, busy);
+        const { check, plan } = this.runCheck(q.bat, q.prof, q.opts);
+        if (key === 'POST /api/charge/check') return ok({ check });
+        if (!check.ok || !plan) return { status: 422, body: { error: check.message, check } };
+        const opts = { ...q.opts };
+        if (opts.finish_by_utc) opts.finish_by_utc = new Date(Date.parse(opts.finish_by_utc)).toISOString().replace(/\.\d+Z$/, 'Z');
+        this.savedProtection = { ovp: this.ovp, ocp: this.ocp };
+        const ch = new MockCharger(q.bat, q.prof, opts, plan, this.utc());
+        // the current step sees the ohmic part of the battery's resistance only
+        ch.rProvider = () => (this.simBattery ? this.simBattery.rPack * 0.35 : this.loadOhms);
+        this.charger = ch;
+        this.owner = 'charger';
+        // the backstop: the supply's own OVP and OCP (M0) before the setpoints
+        const bs = ch.backstop(this.budgetNow());
+        if (bs?.ovp) this.ovp = bs.ovp;
+        if (bs?.ocp) this.ocp = bs.ocp;
+        const sp = ch.setpoints();
+        this.out.v_set = r2(sp.v_set);
+        this.out.i_set = r3(sp.i_set);
+        this.out.on = true;
+        this.flushChargeEvents();
+        this.simulate(0);
+        return ok({ charge: ch.toCharge(this.budgetNow()) });
+      }
+      case 'POST /api/charge/stop': {
+        const ch = this.charger;
+        if (ch?.active) {
+          ch.abort('stop', 'Charge stopped from the web interface. The output is off.');
+          this.endCharge();
+          this.simulate(0);
+        }
+        return ok({ charge: ch ? ch.toCharge(this.budgetNow()) : null });
+      }
+      default:
+        break;
+    }
+    if ((m = /^\/api\/batteries\/([^/]+)\/sessions$/.exec(path)) && method === 'GET') {
+      const id = decodeURIComponent(m[1]);
+      if (!this.batteries.some((x) => x.id === id)) return err(404, `There is no battery "${id}".`);
+      return ok({ sessions: this.sessions[id] ?? [] });
+    }
+    if ((m = /^\/api\/batteries\/([^/]+)$/.exec(path)) && (method === 'PUT' || method === 'DELETE')) {
+      const id = decodeURIComponent(m[1]);
+      const ix = this.batteries.findIndex((x) => x.id === id);
+      if (ix < 0) return err(404, `There is no battery "${id}".`);
+      if (this.chargingNow(id)) return err(409, `${this.batteries[ix].name} is charging. Stop the charge first.`);
+      if (method === 'DELETE') {
+        this.batteries.splice(ix, 1);
+        delete this.sessions[id];
+        return ok();
+      }
+      const r = this.batteryFields(b, this.batteries[ix]);
+      if ('error' in r) return r.error;
+      this.batteries[ix] = { ...this.batteries[ix], ...r.value };
+      return ok({ battery: this.batteries[ix] });
+    }
+    return null;
+  }
+
   /** The checks of an upload that come before the body is read (spec: at once). */
   otaPrecheck(cookie: string | undefined): MockResponse | null {
     if (!this.adminOf(cookie)) return err(401, 'This needs the admin PIN.');
@@ -799,6 +1203,7 @@ export class MockDevice {
   }
 
   private putProtection(b: Record<string, unknown>): MockResponse {
+    if (this.owner === 'charger') return err(409, 'A charge owns the output and sets the supply’s protection itself. Stop the charge first.');
     const r = MODEL_RATINGS[this.model] ?? MODEL_RATINGS.RD6024;
     const ovpMax = r.v + 2;
     const ocpMax = Math.round(r.i * 1.05 * 100) / 100;

@@ -22,6 +22,10 @@ extern const httpd_uri_t API_SYSTEM_ROUTES[API_SYSTEM_ROUTE_COUNT];
 #define API_PSU_ROUTE_COUNT 15
 extern const httpd_uri_t API_PSU_ROUTES[API_PSU_ROUTE_COUNT];
 
+// Battery charging: profiles, the battery library, the session (api_charge.cpp).
+#define API_CHARGE_ROUTE_COUNT 10
+extern const httpd_uri_t API_CHARGE_ROUTES[API_CHARGE_ROUTE_COUNT];
+
 #ifdef __cplusplus
 }
 #endif

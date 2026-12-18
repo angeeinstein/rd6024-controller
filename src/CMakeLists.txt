@@ -44,6 +44,7 @@ idf_component_register(
         wpa_supplicant  # WPA2/WPA3-Enterprise (esp_eap_client.h); only a PRIV_REQUIRES of esp_wifi
         mdns            # managed component (idf_component.yml)
         led_strip       # managed component (idf_component.yml)
+        littlefs        # managed component (idf_component.yml): /data (app/fs.c)
 )
 
 # C++ (core/ and the psu service) builds as gnu++2b, ESP-IDF 5.2's default. C++ exceptions and

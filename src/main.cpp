@@ -4,21 +4,26 @@
 //   1. nvs_flash_init      the only step allowed to stop the boot (CLAUDE.md)
 //   2. health              boot counter, reset reason, last crash from the core dump
 //   3. LED                 shows the state from here on
-//   4. psu service         the supply side; never touches the output at boot (PLAN 9.1: a reboot
+//   4. file system      /data (LittleFS): the battery library and charge sessions; the charge
+//                          store's worker (NVS saves of a running charge, session histories)
+//   5. psu service         the supply side; never touches the output at boot (PLAN 9.1: a reboot
 //                          never switches a running supply on or off)
-//   5. buttons             STOP works from here on
-//   6. admin               PIN
-//   7. Wi-Fi               AP always on, saved networks, mDNS, SNTP
-//   8. web server          UI, REST API, /ws
-//   9. ota_mark_valid()    LAST: reaching it is the "this firmware works" signal for rollback.
+//   6. buttons             STOP works from here on
+//   7. admin               PIN
+//   8. Wi-Fi               AP always on, saved networks, mDNS, SNTP
+//   9. web server          UI, REST API, /ws
+//  10. ota_mark_valid()    LAST: reaching it is the "this firmware works" signal for rollback.
 // Every step from 2 on warns and continues when its hardware is missing (no supply, no LED, no
 // Wi-Fi): a missing peripheral must never look like a bad update and roll a good image back.
 
 #include <stdio.h>
 
 #include "app/admin.h"
+#include "app/battery_lib.h"
 #include "app/button.h"
+#include "app/charge_store.h"
 #include "app/device_id.h"
+#include "app/fs.h"
 #include "app/health.h"
 #include "app/led.h"
 #include "app/mem.h"
@@ -111,24 +116,38 @@ extern "C" void app_main(void) {
     }
     health_mark("led");
 
-    // 4. Supply side
+    // 4. File system: without it charging still works, only the battery library is off.
+    if (!fs_start()) {
+        printf("main: /data not mounted -- continuing without the battery library\n");
+        psu_service_event(PSU_EV_WARNING, "fs_failed",
+                          "The file system could not be mounted: the battery library is not available.");
+    }
+    if (!battery_lib_start()) {
+        printf("main: battery library not available -- continuing\n");
+    }
+    if (!charge_store_start()) {
+        printf("main: charge store not available -- a charge is not kept over a reboot\n");
+    }
+    health_mark("fs");
+
+    // 5. Supply side
     if (!psu_service_start()) {
         printf("main: supply not set up -- continuing without it\n");
     }
     ota_set_blocker(psu_service_owns_output_engine);
     health_mark("psu");
 
-    // 5. STOP buttons
+    // 6. STOP buttons
     if (!button_start()) {
         printf("main: buttons not available -- continuing\n");
     }
     health_mark("buttons");
 
-    // 6. Admin PIN
+    // 7. Admin PIN
     admin_init();
     health_mark("admin");
 
-    // 7. Wi-Fi
+    // 8. Wi-Fi
     wifi_manager_set_event_cb(on_wifi_event);
     wifi_manager_set_busy_fn(device_busy);
     if (!wifi_manager_start()) {
@@ -137,7 +156,7 @@ extern "C" void app_main(void) {
     }
     health_mark("wifi");
 
-    // 8. Web server
+    // 9. Web server
     if (!web_server_start()) {
         printf("main: web server failed to start -- continuing\n");
     }
@@ -154,7 +173,7 @@ extern "C" void app_main(void) {
     led_event(LED_EV_READY);
     health_mark("ready");
 
-    // 9. LAST LINE: boot ran to completion, so this image is good. Keep every init above
+    // 10. LAST LINE: boot ran to completion, so this image is good. Keep every init above
     //    warn-and-continue, or a missing peripheral rolls back a good update.
     ota_mark_valid();
 }

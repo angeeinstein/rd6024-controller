@@ -124,6 +124,29 @@ void PollScheduler::set_local(bool on, int64_t now_ms) {
 
 void PollScheduler::refresh_all() { due_mask_ |= kAllSlow; }
 
+void PollScheduler::refresh(GroupId g) { due_mask_ |= bit(g); }
+
+void PollScheduler::set_battery_fast(bool on, int64_t now_ms) {
+  if (on == battery_fast_) return;
+  battery_fast_ = on;
+  next_battery_ms_ = now_ms;  // read it at once when switched on
+}
+
+int64_t PollScheduler::battery_period_ms() const {
+  return std::max<int64_t>(std::max<int64_t>(1, config_.battery_fast_ms), status_period_ms());
+}
+
+bool PollScheduler::battery_due(int64_t now_ms) const {
+  return battery_fast_ && identity_ok_ && now_ms >= next_battery_ms_ && link(now_ms) == LinkState::ok;
+}
+
+PollTx PollScheduler::battery_tx(int64_t now_ms) {
+  const int64_t period = battery_period_ms();
+  next_battery_ms_ += period;  // keep the rhythm, but do not try to catch up
+  if (next_battery_ms_ <= now_ms) next_battery_ms_ = now_ms + period;
+  return read_tx(GroupId::battery);
+}
+
 // ------------------------------------------------------------------------------------------
 // Choosing the next transaction
 // ------------------------------------------------------------------------------------------
@@ -141,14 +164,17 @@ PollTx PollScheduler::read_tx(GroupId g) const {
 GroupId PollScheduler::pick_slow() {
   for (GroupId g : kRefreshOrder)
     if (due_mask_ & bit(g)) return g;  // its bit is cleared when the read succeeds
-  const GroupId g = kRotation[rotation_pos_];
-  rotation_pos_ = (rotation_pos_ + 1) % kRotationLength;
-  if (rotation_pos_ == 0) {
-    ++rotations_;
-    if (config_.identity_every > 0 && rotations_ % config_.identity_every == 0)
-      due_mask_ |= bit(GroupId::identity);
+  for (;;) {
+    const GroupId g = kRotation[rotation_pos_];
+    rotation_pos_ = (rotation_pos_ + 1) % kRotationLength;
+    if (rotation_pos_ == 0) {
+      ++rotations_;
+      if (config_.identity_every > 0 && rotations_ % config_.identity_every == 0)
+        due_mask_ |= bit(GroupId::identity);
+    }
+    // In fast mode the battery group has its own timer: its rotation slot goes to the next group.
+    if (!(battery_fast_ && g == GroupId::battery)) return g;
   }
-  return g;
 }
 
 PollTx PollScheduler::next(int64_t now_ms) {
@@ -164,8 +190,9 @@ PollTx PollScheduler::next(int64_t now_ms) {
   if (local_) return PollTx();
 
   const bool status_due = !status_started_ || now_ms >= next_status_ms_;
+  const bool battery_now = battery_due(now_ms);
 
-  if (size_ > 0 && !(status_due && writes_in_a_row_ >= config_.writes_before_status)) {
+  if (size_ > 0 && !((status_due || battery_now) && writes_in_a_row_ >= config_.writes_before_status)) {
     in_flight_entry_ = at(0);
     head_ = (head_ + 1) % kWriteQueueSize;
     --size_;
@@ -182,8 +209,19 @@ PollTx PollScheduler::next(int64_t now_ms) {
     return tx;
   }
 
+  // A saturated but healthy bus (status reads that take longer than their period, no errors) is
+  // always status-due. A due battery read then goes first once after each status read, so it is
+  // never starved; it is due at most once per battery period, so the status reads keep nearly
+  // all of the bus. A bus with errors (back-off) gets no extra traffic.
+  if (battery_now && status_due && last_read_status_ && backoff_ == 0) {
+    writes_in_a_row_ = 0;
+    last_read_status_ = false;
+    return battery_tx(now_ms);
+  }
+
   if (status_due) {
     writes_in_a_row_ = 0;
+    last_read_status_ = true;
     const int64_t period = status_period_ms();
     if (!status_started_) {
       status_started_ = true;
@@ -195,6 +233,12 @@ PollTx PollScheduler::next(int64_t now_ms) {
     slow_allowed_ = true;
     // Without the model the status block cannot be decoded: read the identity instead.
     return read_tx(identity_ok_ ? GroupId::status : GroupId::identity);
+  }
+
+  if (battery_now) {
+    writes_in_a_row_ = 0;
+    last_read_status_ = false;
+    return battery_tx(now_ms);
   }
 
   if (slow_allowed_ && link(now_ms) == LinkState::ok) {
@@ -209,7 +253,9 @@ int64_t PollScheduler::next_due_ms(int64_t now_ms) const {
   if (local_) return std::numeric_limits<int64_t>::max();
   if (size_ > 0 || !status_started_) return now_ms;
   if (slow_allowed_ && link(now_ms) == LinkState::ok) return now_ms;
-  return std::max(now_ms, next_status_ms_);
+  int64_t due = next_status_ms_;
+  if (battery_fast_ && identity_ok_ && link(now_ms) == LinkState::ok) due = std::min(due, next_battery_ms_);
+  return std::max(now_ms, due);
 }
 
 // ------------------------------------------------------------------------------------------

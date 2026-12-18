@@ -712,7 +712,7 @@ changing the core.
 | 1 | Built: core (tested on the PC), web UI (tested against a mock), firmware (builds with 0 warnings, includes a simulated supply). **The firmware has not been started on a board yet.** |
 | 2 | Partly built with phase 1: Control and Supply screens, live chart, presets, settings, limits. Waits for phase 0 for the transport (TTL/RS485), the speed and the new settings registers. |
 | 3–4 | Not started |
-| 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot; hardened after an independent review. Not yet in the firmware or the UI; never run on a real battery. |
+| 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot. In the firmware (supply task, battery library and session history on LittleFS, resume from NVS, simulated battery load) and the web UI (Battery screen), tested against the simulated supply and the mock. Never run on a real supply or battery. Max Power and the supply's battery cut-off are not set yet (registers unknown until phase 0). |
 | 6 | Not started |
 
 ## 11. Decisions so far

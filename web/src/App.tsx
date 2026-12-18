@@ -12,6 +12,7 @@ import { ControlView } from './views/Control';
 
 const SettingsView = lazy(() => import('./views/settings/Settings'));
 const PlaceholderView = lazy(() => import('./views/Placeholder'));
+const BatteryView = lazy(() => import('./views/battery/Battery'));
 
 const TAB_INFO: Record<Tab, { label: string; icon: IconName }> = {
   control: { label: 'Control', icon: 'control' },
@@ -40,6 +41,7 @@ function Screen() {
   const tab = useRoute((s) => s.tab);
   if (tab === 'control') return <ControlView />;
   if (tab === 'settings') return <SettingsView />;
+  if (tab === 'battery') return <BatteryView />;
   return <PlaceholderView tab={tab} />;
 }
 
@@ -51,6 +53,8 @@ export function App() {
   useEffect(
     () =>
       onDeviceEvent((e) => {
+        // a new internal resistance is shown in the running charge; no toast for it
+        if (e.name === 'charge_ir') return;
         toast(e.text, e.level === 'alarm' ? 'alarm' : e.level === 'warning' ? 'warn' : 'info');
       }),
     [],

@@ -30,4 +30,9 @@
 
 ## Simulated supply
 
-For trying things out without a supply: the controller simulates one, with a resistor as the load. The **SIM** badge in the status bar shows it is on.
+For trying things out without a supply: the controller simulates one. The **SIM** badge in the status bar shows it is on.
+
+* **Resistor:** a resistor of the given ohms on the output.
+* **Battery:** a battery of the chosen profile, number of cells, capacity and charge (in %), with or without the temperature probe. The Battery screen can then check and charge it, so a charge can be tried from start to end without a battery. The simulated battery charges much faster than a real one; its voltages follow the profile's resting-voltage table, so the check and the phases behave as they would.
+
+Changing the simulated load is refused while a charge runs. It needs the admin PIN.

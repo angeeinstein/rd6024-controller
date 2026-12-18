@@ -1,12 +1,28 @@
 /* Vite plugin: serves the mock device (device.ts) under /api and /ws, in the dev server
    (`npm run dev:mock`) and in the preview server (`npm run preview:mock`, used by the browser
    tests). While the mock "reboots" it answers nothing, as the real one. */
+import { readdirSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Http2SecureServer } from 'node:http2';
 import type { Duplex } from 'node:stream';
 import type { Connect, Plugin } from 'vite';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { hostAllowed, MockDevice } from './device.ts';
+
+/** The built-in charge profiles: the files in profiles/ at the top of the repository, as the
+    firmware builds them in. */
+function loadProfiles(): unknown[] {
+  const dir = new URL('../../profiles/', import.meta.url);
+  try {
+    return readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .sort()
+      .map((f) => JSON.parse(readFileSync(new URL(f, dir), 'utf8')) as unknown);
+  } catch (e) {
+    console.warn(`mock: the charge profiles could not be read (${String(e)})`);
+    return [];
+  }
+}
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -114,7 +130,7 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
 }
 
 export function mockDevicePlugin(): Plugin {
-  const dev = new MockDevice();
+  const dev = new MockDevice({ profiles: loadProfiles() });
   return {
     name: 'rd6024-mock-device',
     configureServer(server) {

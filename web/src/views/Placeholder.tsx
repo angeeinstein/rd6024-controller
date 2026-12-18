@@ -1,17 +1,10 @@
-/* Battery, Automation and Files: not built yet. Each says in one line what is coming and when. */
+/* Automation and Files: not built yet. Each says in one line what is coming and when. */
 import type { HelpTopic } from '../help/topics';
 import { Icon, type IconName } from '../lib/icons';
 import type { Tab } from '../store/route';
 import { HelpButton } from '../ui/HelpButton';
 
 const TEXT: Partial<Record<Tab, { title: string; icon: IconName; line: string; phase: string; topic: HelpTopic }>> = {
-  battery: {
-    title: 'Battery charging',
-    icon: 'battery',
-    line: 'Charge batteries of every common chemistry with profiles, live curves, time remaining and a history per battery.',
-    phase: 'Coming in phase 5.',
-    topic: 'battery',
-  },
   automation: {
     title: 'Automation',
     icon: 'automation',

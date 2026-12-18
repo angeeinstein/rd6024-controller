@@ -23,11 +23,11 @@ The Control screen sets the supply’s output by hand and shows what it delivers
 | **Local: front panel in use** (yellow bar) | The controller does not talk to the supply. Tap **Back to remote** when you are done at the supply. |
 | **Over-current protection tripped** (red bar) | The supply switched the output off by itself. Find the cause, then tap **Reset protection**. |
 | **Protection tripped (code unknown)** | The supply reported a protection the controller cannot name yet, most likely over-temperature. Let it cool, check the fan and the vents, then reset. |
-| **Charger in control** in the status bar | A charge (or sequence) owns the output. Stop it before changing the output here. |
+| **Charging · …** in the status bar | A charge owns the output; the chip shows its phase and state of charge. Tap it for the Battery screen; stop the charge there before changing the output here. **Sequence in control** is the same for a sequence. |
 
 ## The supply's own protection (OVP and OCP)
 
-Under *Protection of the supply*, **OVP** (over-voltage) and **OCP** (over-current) are the supply's own limits: above them it switches the output off by itself, even if the controller stops. Set them like the voltage: tap the number and type, or use the slider and − / +. OVP cannot be below the voltage setpoint, and OCP not below the current limit; the supply would trip at once.
+Under *Protection of the supply*, **OVP** (over-voltage) and **OCP** (over-current) are the supply's own limits (locked while a charge runs: the charger sets them itself and puts yours back afterwards): above them it switches the output off by itself, even if the controller stops. Set them like the voltage: tap the number and type, or use the slider and − / +. OVP cannot be below the voltage setpoint, and OCP not below the current limit; the supply would trip at once.
 
 ## Local mode
 

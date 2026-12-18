@@ -1293,3 +1293,49 @@ TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(abort_reason_name(AbortReason::battery_removed), "battery_removed");
   CHECK_EQ(done_reason_name(DoneReason::minus_dv), "minus_dv");
 }
+
+// ------------------------------------------------------------------------------------------
+// Status for the API: first_phase, ended_in; battery mode off
+// ------------------------------------------------------------------------------------------
+
+TEST(status_names_the_first_phase_and_where_the_session_ended) {
+  Syn s;
+  REQUIRE(s.start());
+  CHECK_EQ(s.ch.status().first_phase, ChargePhase::cc);
+  CHECK_EQ(s.ch.status().ended_in, ChargePhase::idle);  // while it runs
+  s.tick(on(15.5f, 5.0f));
+  REQUIRE(s.ch.phase() == ChargePhase::cc);
+  CHECK_EQ(s.ch.status().ended_in, ChargePhase::idle);
+  s.ch.stop(s.t + 1000);
+  CHECK_EQ(s.ch.status().phase, ChargePhase::aborted);
+  CHECK_EQ(s.ch.status().ended_in, ChargePhase::cc);
+  CHECK_EQ(s.ch.status().first_phase, ChargePhase::cc);
+  // A deeply discharged battery starts with a precharge.
+  Syn d;
+  REQUIRE(d.start(4 * 2.9f));
+  CHECK_EQ(d.ch.status().first_phase, ChargePhase::precharge);
+  // Done: where it was when it ended.
+  const Profile li = profile("li-ion-nmc-4v20");
+  Bench b(li, battery("li-ion-nmc-4v20", 1, 1.0f, false, false), 0.8f);
+  REQUIRE(b.start().ok);
+  b.run(4 * 3600);
+  REQUIRE(b.ch.outcome() == ChargeOutcome::done);
+  CHECK_EQ(b.ch.status().ended_in, ChargePhase::cv);
+}
+
+TEST(battery_mode_off_ends_with_its_own_sentence) {
+  Syn s(false, Terminal::battery);
+  REQUIRE(s.into_cc());
+  Measurement m = on(15.5f, 5.0f);
+  m.v.reset();
+  m.battery_mode_off = true;
+  for (int k = 0; k < 9; ++k) s.tick(m);
+  CHECK(s.ch.active());  // held, as for any missing value
+  CHECK(contains(s.c.status, "left battery mode"));
+  s.tick(m);
+  s.tick(m);
+  CHECK(aborted_with(s.c, AbortReason::battery_removed));
+  CHECK(contains(s.c.status, "The supply left battery mode"));
+  CHECK(!contains(s.c.status, "No measurements"));
+  CHECK_EQ(s.ch.status().ended_in, ChargePhase::cc);
+}
