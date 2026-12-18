@@ -1,7 +1,7 @@
 /* Wires the data layer together: the 1 s heartbeat, the WebSocket and the chart buffers. */
 import { api } from '../api/client';
 import { backfillHistory, LiveSocket, type WsLike } from '../api/ws';
-import { addEvent, applySnapshot, applyState, applyStatus, checkOnline, setWsOpen, useApp } from './app';
+import { addEvent, applySnapshot, applyState, applyStatus, checkOnline, clearEvents, setWsOpen, useApp } from './app';
 import { devNow, feedClock } from './clock';
 import { seriesStore } from './series';
 
@@ -22,6 +22,7 @@ export function liveSocket(): LiveSocket | null {
 
 function restarted(): void {
   seriesStore.clear();
+  clearEvents(); // event ids start again at 1 after a restart
 }
 
 /** The controller's clock is not set (no internet time yet): give it the browser's, once per

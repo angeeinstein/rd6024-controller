@@ -39,15 +39,17 @@ describe('app store', () => {
     expect(useApp.getState().supply?.stop_latched).toBe(true);
   });
 
-  it('merges events without duplicates, newest first, and tells listeners about new ones', () => {
+  it('keeps events without duplicates, newest first; a snapshot is the device’s own list and replaces the cache', () => {
     const heard: number[] = [];
     const off = onDeviceEvent((e) => heard.push(e.id));
     applySnapshot(dev.state(), [], [ev(1), ev(2)]);
     addEvent(ev(3, 'alarm'));
-    addEvent(ev(3, 'alarm'));
+    addEvent(ev(3, 'alarm')); // the same event twice: kept once, announced once
+    expect(useApp.getState().events.map((e) => e.id)).toEqual([3, 2, 1]);
+    // A new connection's snapshot replaces the list (ids restart after a reboot, see below).
     applySnapshot(dev.state(), [], [ev(2), ev(3)]);
     off();
-    expect(useApp.getState().events.map((e) => e.id)).toEqual([3, 2, 1]);
+    expect(useApp.getState().events.map((e) => e.id)).toEqual([3, 2]);
     expect(heard).toEqual([3]);
   });
 
@@ -89,5 +91,24 @@ describe('device clock', () => {
     feedClock(600_000);
     expect(feedClock(2000)).toBe(true);
     expect(devNow()).toBe(2000);
+  });
+});
+
+describe('events across a controller restart', () => {
+  it('takes new events after a reboot even when their ids were used before', () => {
+    useApp.setState({ events: [] });
+    let toasts = 0;
+    onDeviceEvent(() => {
+      toasts++;
+    });
+    // First boot: events 1..3 were seen.
+    applySnapshot(dev.state(), [], [ev(1), ev(2), ev(3)]);
+    // The controller restarts; its ids start again. The new connection's snapshot holds 1..2 of
+    // the new boot, and then a new alarm with id 3 arrives.
+    applySnapshot(dev.state(), [], [ev(1), ev(2)]);
+    const before = toasts;
+    addEvent({ ...ev(3, 'alarm'), text: 'new boot: protection tripped' });
+    expect(useApp.getState().events[0].text).toBe('new boot: protection tripped');
+    expect(toasts).toBe(before + 1);
   });
 });

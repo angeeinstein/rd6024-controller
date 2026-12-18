@@ -60,11 +60,19 @@ export function checkOnline(now: number): void {
   if (online !== st.online) useApp.setState({ online });
 }
 
+/** A snapshot (sent on every WebSocket connection) is the device's own current list of events,
+    so it replaces the cached list rather than being merged into it. Event ids start again at 1
+    after the controller restarts (and a restart always ends the WebSocket); merging by id would
+    then take new events, alarms included, for old ones and drop them. Older entries of earlier
+    connections were only shown; GET /api/events fetches more. */
 export function applySnapshot(state: SupplyState, channels: Channel[], events: DevEvent[]): void {
-  const known = new Set(useApp.getState().events.map((e) => e.id));
-  const merged = [...events.filter((e) => !known.has(e.id)), ...useApp.getState().events];
-  merged.sort((a, b) => b.id - a.id);
-  useApp.setState({ supply: state, channels, events: merged.slice(0, MAX_EVENTS) });
+  const fresh = [...events].sort((a, b) => b.id - a.id);
+  useApp.setState({ supply: state, channels, events: fresh.slice(0, MAX_EVENTS) });
+}
+
+/** Forget the cached events (the controller restarted: its event ids start again). */
+export function clearEvents(): void {
+  useApp.setState({ events: [] });
 }
 
 export function applyState(state: SupplyState): void {
