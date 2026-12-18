@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "id": "lead-gel",
+  "name": "Lead-acid gel (VRLA)",
+  "family": "lead-acid",
+  "chemistry": "gel",
+  "method": "lead",
+  "notes": "Gel batteries (VRLA with gelled electrolyte, e.g. Victron Gel, Exide Sonnenschein dryfit): bulk at 0.2C, absorption at 2.35 V per cell (14.1 V for 12 V, at 25 °C) until the current falls to C/50 or 8 h pass, then float at 2.25 V per cell (13.5 V). Gel accepts charge slowly near full, so the absorption time is longer than for AGM. The voltages follow the probe temperature by -4 mV per °C per cell (only with the probe on the battery). Never equalize gel batteries. To verify: 2.35 V is the lower end of Victron's 2.35-2.40 V (Sonnenschein: up to 2.40 V at 20 °C); the Sonnenschein values are from search excerpts of a 2003 handbook; the charge current (0.2C, at most 0.25C), the end current (C/50), the absorption time (8 h), the float current limit (C/20), the -10 to 45 °C range and temp_rise_abort_c_per_min are our own choices; the OCV table is a typical VRLA table.",
+  "sources": [
+    "Victron Energy GEL and AGM Deep Cycle battery datasheet (copies read via search): Gel absorption 14.1-14.4 V, float 13.5-13.8 V for 12 V; temperature compensation about -4 mV/°C per cell from 25 °C, needed below 10 °C, above 30 °C or above 0.2C",
+    "Exide Sonnenschein Gel Handbook Part 2, Rev. 5, December 2003 (read via search excerpts): charge up to 2.40 V/cell at 20 °C depending on depth of discharge; float about 2.25 V/cell; temperature correction a must for VRLA",
+    "Trojan Battery Flooded Battery Quick Start Guide: deep-cycle AGM or gel batteries must never be equalized",
+    "Battery University BU-403: Charging Lead Acid (constant current, topping charge until the current is low or a time has passed, float; secondary source)"
+  ],
+  "cell": { "nominal_v": 2.0, "floor_v": 1.5, "full_v": 2.25, "abort_v": 2.5 },
+  "current": { "charge_c": 0.2, "max_c": 0.25, "max_a": null },
+  "limits": {
+    "temp_min_c": -10,
+    "temp_max_c": 45,
+    "temp_rise_abort_c_per_min": 1.0,
+    "max_time_s": 86400,
+    "timer_factor": 3.0,
+    "max_ah_factor": 1.3,
+    "coulomb_eff": 0.9
+  },
+  "ocv": [[0.0, 1.967], [0.25, 2.008], [0.5, 2.05], [0.75, 2.092], [1.0, 2.142]],
+  "lead": {
+    "absorption_v": 2.35,
+    "absorption_end_c": 0.02,
+    "absorption_max_s": 28800,
+    "float_v": 2.25,
+    "float_c": 0.05,
+    "tc_v_per_c": -0.004,
+    "tc_ref_c": 25,
+    "tc_min_c": 0,
+    "tc_max_c": 40,
+    "equalize_allowed": false,
+    "equalize": null
+  }
+}

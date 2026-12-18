@@ -201,6 +201,11 @@ with it.
    output terminal.
 2. **Back-feed:** put an ammeter in series. With the supply switched off at its input, does current
    flow from the battery into the supply? Check on the green terminal and on the red one.
+3. **The supply's own cut-off:** what is the lowest cut-off current the menu allows (10 mA or
+   100 mA; the manual gives both), and can it be switched off? With the cell nearly full on the
+   green terminal, set the output to 4.10 V and 0.5 A: at which current does the output switch off
+   by itself? This decides whether a lead-acid float or a nickel trickle (a few mA) can run on the
+   green terminal, or whether the supply's cut-off would end it.
 
 ## What to send back
 

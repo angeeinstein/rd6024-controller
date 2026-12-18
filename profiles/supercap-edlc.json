@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "id": "supercap-edlc",
+  "name": "Supercapacitor (EDLC), 2.7 V",
+  "family": "capacitor",
+  "chemistry": "EDLC",
+  "method": "cccv",
+  "notes": "Electric double-layer capacitors (supercapacitors, ultracapacitors) rated 2.7 V per cell: constant current, then the rated voltage until the current has fallen. A capacitor can be at 0 V, so there is no deep-discharge floor and no cell count can be read from the voltage. Enter the capacity in Ah as farads of one cell x 2.7 / 3600 (100 F: 0.075 Ah). A series string needs a balancing circuit (enter it as has_bms), because this firmware cannot see single cells. To verify: the charge rate (12C, about 5 min) and the end current (1C) are our own choices; the cell's datasheet gives its maximum current.",
+  "sources": [
+    "Maxwell Technologies (Eaton) K2 ultracapacitor 2.7 V cell datasheet: rated voltage 2.7 V, surge voltage 2.85 V, operating temperature -40 to 65 °C",
+    "Eaton supercapacitor application guide: charging with constant current then constant voltage, cell balancing in series strings (to verify)"
+  ],
+  "cell": { "nominal_v": 2.7, "floor_v": 0.0, "full_v": 2.7, "abort_v": 2.85 },
+  "current": { "charge_c": 12, "max_c": 120, "max_a": null },
+  "limits": {
+    "temp_min_c": -40,
+    "temp_max_c": 65,
+    "temp_rise_abort_c_per_min": null,
+    "max_time_s": 3600,
+    "timer_factor": 3.0,
+    "max_ah_factor": 1.5,
+    "coulomb_eff": 0.99
+  },
+  "ocv": [[0.0, 0.0], [1.0, 2.7]],
+  "cccv": { "v_cell": 2.7, "term_c": 1.0, "precharge": null, "storage_v": null }
+}
