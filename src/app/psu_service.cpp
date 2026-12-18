@@ -196,6 +196,9 @@ struct Service {
     // is checked against the read values overlaid with these, so two requests between two reads
     // (e.g. 30 V, then 10 A) cannot together pass a limit that each passes alone.
     rdc::PendingSetpoints pending;
+    // Bit n: preset n was written and no presets read has confirmed it yet. A recall would apply
+    // the new values while the cache still holds the old ones, so it waits (see preset_recall).
+    uint16_t presets_unconfirmed = 0;
     bool unknown_reported = false;
     int64_t cc_cv_since_ms = -1;
     int64_t last_stop_ms = -1;
@@ -788,6 +791,13 @@ void psu_task(void *arg) {
             rdc::decode_block(s.model, tx.start, r.regs.data(), r.count, s.state);
             if (tx.group == GroupId::identity && s.state.model_id) {
                 update_model_locked();
+            }
+            // With no write queued, this read shows what the supply holds, so every written
+            // preset is confirmed (or, if its write was dropped, the cache shows the old values
+            // the supply still has). The bus task is the only one sending, so a write queued
+            // while this read was on the wire is still pending here and keeps its mark.
+            if (tx.group == GroupId::presets && s.sched.pending_writes() == 0) {
+                s.presets_unconfirmed = 0;
             }
             if (tx.group == GroupId::status) {
                 after_status_locked(prev, t_start);
@@ -1789,7 +1799,8 @@ int psu_service_preset_put(psu_source_t src, int n, const char *body, char *err,
         const uint16_t regs[4] = {*rv, *ri, *rovp, *rocp};
         status = queue_locked(static_cast<uint16_t>(rdc::reg::kPresetsFirst + 4 * n), regs, 4, err, err_len);
         if (status == 200) {
-            s.sched.refresh_all();
+            s.presets_unconfirmed |= static_cast<uint16_t>(1u << n);
+            s.sched.refresh_all(); // read the presets back soon
             if (has_name) {
                 snprintf(s.preset_names[n], kPresetNameLen, "%s", name_buf);
             }
@@ -1824,6 +1835,12 @@ int psu_service_preset_recall(psu_source_t src, int n, char *err, size_t err_len
         snprintf(err, err_len, "The presets are not read yet. Try again in a moment.");
         return 409;
     }
+    if ((s.presets_unconfirmed & (1u << n)) != 0) {
+        // The check below must see the values the supply will recall, not the old cached ones.
+        snprintf(err, err_len, "Preset M%d was just changed. It can be recalled once the supply has confirmed it, "
+                               "usually within a few seconds.", n);
+        return 409;
+    }
     // A recall sets V and I (and OVP/OCP). With "Take Out" on, it also switches the output on:
     // the guard checks that too.
     Setpoints req;
@@ -1841,7 +1858,8 @@ int psu_service_preset_recall(psu_source_t src, int n, char *err, size_t err_len
     const uint16_t value = static_cast<uint16_t>(n);
     const int status = queue_locked(rdc::reg::kPreset, &value, 1, err, err_len);
     if (status == 200) {
-        s.sched.refresh_all(); // M0 (OVP/OCP in force) changes too
+        s.pending.accept(d.setpoints); // later checks see the recalled V and I
+        s.sched.refresh_all();         // M0 (OVP/OCP in force) changes too
     }
     return status;
 }

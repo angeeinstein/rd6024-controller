@@ -15,6 +15,7 @@ const char *http_status_line(int status) {
         case 401: return "401 Unauthorized";
         case 404: return "404 Not Found";
         case 405: return "405 Method Not Allowed";
+        case 408: return "408 Request Timeout";
         case 409: return "409 Conflict";
         case 413: return "413 Payload Too Large";
         case 422: return "422 Unprocessable Entity";
@@ -81,7 +82,14 @@ char *http_read_body(httpd_req_t *req, size_t max) {
     while (got < total) {
         int r = httpd_req_recv(req, buf + got, total - got);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue; // slow client: keep waiting (httpd's own recv timeout still applies)
+            // Give up at once: these bodies are small JSON objects that arrive in one or two
+            // packets, so one receive timeout (httpd's recv_wait_timeout) is already abnormal.
+            // Retrying would let one stalled client block the single httpd task, and with it
+            // every other request and both network STOP paths. (The OTA upload has its own
+            // bounded retry count.)
+            free(buf);
+            http_send_error(req, 408, "The request body did not arrive in time.");
+            return NULL;
         }
         if (r <= 0) {
             free(buf);

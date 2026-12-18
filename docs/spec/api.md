@@ -15,6 +15,8 @@ Conventions:
   - 409 means "not now": owned by someone else, Local mode, STOP latched, model unknown;
   - 422 means the value was refused (limits);
   - 401 means the admin PIN is needed; 429 means too many wrong PINs;
+  - 408 means a request body stalled (the server does not wait for it, so one stalled client
+    cannot block the others);
   - 503 means the supply's write queue is full.
 - Every response carries `Cache-Control: no-store`, except hashed static assets.
 
@@ -128,7 +130,7 @@ click over WS and REST), raises no second event; the answer is still 200.
 | `GET /api/supply` | `{"info": {"model", "model_id", "serial", "firmware", "interface": "ttl"\|"sim"}, "settings": {...}, "presets": [{"n": 1, "v", "i", "ovp", "ocp", "name" (or null)}...], "calibration": {"raw": [8 values], "first_register": 55} or null (read only), "modbus": {"baud", "rate_hz", "ok", "transport_ok", "errors": {"timeout", "crc", "exception", "frame"}, "latency_ms_median", "latency_ms_p95"}}` |
 | `PUT /api/supply/settings` | partial settings object: `backlight` (0–5), `buzzer`, `boot_power`, `take_ok`, `take_out`, `logo` (booleans), `language` (raw number from register 71: 0 = English, 1 = Chinese; others unverified), and later `max_power`, `update_rate`, `cutoff_current`, `cutoff_temp`, `temp_unit` (once the registers are known) |
 | `PUT /api/supply/presets/<n>` | `{"v", "i", "ovp", "ocp", "name"?}`, n = 1..9 |
-| `POST /api/supply/presets/<n>/recall` | applies preset n through the guard |
+| `POST /api/supply/presets/<n>/recall` | applies preset n through the guard. 409 while a changed preset has not been read back from the supply yet (the guard must check the values that will be recalled) |
 | `POST /api/supply/clock/sync` | sets the supply's clock from the controller's |
 
 ## Limits and admin
