@@ -443,6 +443,13 @@ int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
             return 409;
         }
     }
+    // All or nothing: a request must not change the supply in part. Make sure every write it
+    // needs fits before queueing the first (coalescing may need fewer slots; never more).
+    const size_t needed = ((v || i) ? 1u : 0u) + (sp.on ? 1u : 0u);
+    if (s.sched.pending_writes() + needed > rdc::kWriteQueueSize) {
+        snprintf(err, len, "The supply is busy. Try again in a moment.");
+        return 503;
+    }
     int status = 200;
     if (v && i) {
         const uint16_t vi[2] = {*v, *i};
@@ -577,6 +584,14 @@ void apply_mode_locked() {
         s.guard.stop();
     }
     s.sched = rdc::PollScheduler();
+    if (stopped) {
+        // The old scheduler's output-off write is gone with it: a latched STOP (also one pressed
+        // before the first transport setup) must still reach the supply.
+        s.sched.request_stop();
+        Setpoints off;
+        off.on = false;
+        s.pending.accept(off);
+    }
     s.state = rdc::SupplyState();
     s.model = nullptr;
     s.stats = rdc::MasterStats();
