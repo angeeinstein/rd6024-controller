@@ -187,6 +187,56 @@ class WithSimulator(unittest.TestCase):
         finally:
             client.close()
 
+    def test_scan_diff_finds_the_changed_setting(self):
+        original_ask = rd_probe.ask
+
+        def fake_ask(question, args, default=""):
+            if "press Enter" in question:
+                self.sim.regs[150] = 1234  # "the user changed a setting on the front panel"
+            return original_ask(question, args, default)
+
+        rd_probe.ask = fake_ask
+        try:
+            self.probe("scan-diff", "--range", "100-160")
+        finally:
+            rd_probe.ask = original_ask
+        change = self.last_run()["data"]["changes"][0]
+        self.assertEqual(change["changed"], {"150": [0, 1234]})
+
+    def test_sniff_never_sends_and_classifies_chunks(self):
+        import socket
+        import time as _time
+
+        received = []
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+
+        def talker():
+            conn, _ = listener.accept()
+            conn.settimeout(0.5)
+            conn.sendall(b"AT+CWMODE=1\r\n")
+            _time.sleep(0.1)
+            conn.sendall(rdlib.build_read(1, 0, 4))
+            try:
+                received.append(conn.recv(100))
+            except OSError:
+                pass
+            conn.close()
+
+        t = threading.Thread(target=talker, daemon=True)
+        t.start()
+        port = listener.getsockname()[1]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rd_probe.main(["--port", f"socket://127.0.0.1:{port}", "--baud", "115200",
+                           "--results", self.results, "sniff", "--seconds", "0.4"])
+        t.join(2)
+        listener.close()
+        kinds = [c["kind"] for c in self.last_run()["data"]["chunks"]]
+        self.assertEqual(kinds, ["text", "Modbus RTU frame (CRC ok)"])
+        self.assertEqual(received, [b""])  # the sniffer sent nothing
+
     def test_report(self):
         self.probe("identify")
         self.probe("speed", "--count", "3")

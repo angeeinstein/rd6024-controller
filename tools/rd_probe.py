@@ -14,6 +14,8 @@ turns that file into Markdown for docs/hardware/. See docs/hardware/phase0.md fo
     python tools/rd_probe.py --port COM5 --baud 9600 watch
     python tools/rd_probe.py --port COM5 --baud 9600 keypad
     python tools/rd_probe.py --port COM5 --baud 9600 write-test
+    python tools/rd_probe.py --port COM5 --baud 9600 scan-diff
+    python tools/rd_probe.py --port COM5 --baud 9600 sniff
     python tools/rd_probe.py report
 """
 
@@ -78,8 +80,8 @@ def connect(args: argparse.Namespace) -> RtuClient:
 
 
 def ask(question: str, args: argparse.Namespace, default: str = "") -> str:
-    if args.yes:
-        return default or "y"
+    if args.yes:  # unattended (tests): take the default answer
+        return default
     try:
         return input(question).strip()
     except EOFError:
@@ -481,6 +483,131 @@ def cmd_write_test(args: argparse.Namespace) -> Dict:
 
 
 # --------------------------------------------------------------------------------------------
+# scan-diff
+# --------------------------------------------------------------------------------------------
+
+
+def scan_range(client: RtuClient, first: int, last: int) -> Dict[int, object]:
+    """Read registers first..last in blocks of 50; a failing block is read one by one."""
+    out: Dict[int, object] = {}
+    start = first
+    while start <= last:
+        count = min(50, last - start + 1)
+        try:
+            out.update(read_registers(client, start, count))
+        except ModbusError:
+            for reg in range(start, start + count):
+                try:
+                    out[reg] = client.read_holding(reg, 1)[0]
+                except ModbusError as e:
+                    out[reg] = e.kind
+        start += count
+    return out
+
+
+def cmd_scan_diff(args: argparse.Namespace) -> Dict:
+    """Find the register behind a front-panel setting: scan, change the setting, scan again."""
+    first, last = (int(x) for x in args.range.split("-"))
+    client = connect(args)
+    changes: List[Dict] = []
+    try:
+        base = scan_range(client, first, last)
+        print(f"Read registers {first}..{last}. Now change ONE setting at a time on the supply.\n"
+              "The keys unlock about 3 s after the last request; this tool sends nothing while it waits.")
+        rounds = 0
+        while True:
+            label = ask("\nWhat will you change (e.g. 'max power 740 -> 500 W')? Empty to stop: ", args,
+                        "automatic" if rounds == 0 else "")
+            if not label:
+                break
+            rounds += 1
+            ask("  Change it on the supply, leave the menu, then press Enter here. ", args, "")
+            new = scan_range(client, first, last)
+            diff = {reg: [base.get(reg), value] for reg, value in new.items() if base.get(reg) != value}
+            # Measurements move by themselves; show them apart so they do not hide the setting.
+            live = {10, 11, 12, 13, 14, 4, 5, 6, 7, 15, 33, 34, 35, 36, 37, 53, 52}
+            settings = {r: d for r, d in diff.items() if r not in live}
+            print(f"  Changed: {settings or 'nothing (besides live values)'}")
+            moving = {r: d for r, d in diff.items() if r in live}
+            if moving:
+                print(f"  Live values that moved too: {moving}")
+            changes.append({"label": label, "changed": {str(r): d for r, d in settings.items()},
+                            "live": {str(r): d for r, d in moving.items()}})
+            base = new
+    finally:
+        client.close()
+    return {"range": args.range, "changes": changes}
+
+
+# --------------------------------------------------------------------------------------------
+# sniff
+# --------------------------------------------------------------------------------------------
+
+
+def describe_chunk(chunk: bytes) -> str:
+    if rdlib.crc_ok(chunk) and len(chunk) >= 5:
+        return "Modbus RTU frame (CRC ok)"
+    text = chunk.decode("ascii", errors="replace")
+    if text.strip() and all(32 <= b < 127 or b in (9, 10, 13) for b in chunk):
+        return "text"
+    return ""
+
+
+def cmd_sniff(args: argparse.Namespace) -> Dict:
+    """Listen only: print what goes over one line, split at pauses. Never sends a byte."""
+    import serial  # pyserial
+
+    try:
+        ser = serial.serial_for_url(args.port, baudrate=args.baud, timeout=0.002)
+    except Exception as e:
+        sys.exit(f"Could not open {args.port}: {e}")
+    gap = args.gap_ms / 1000.0
+    chunks: List[Dict] = []
+    buf = b""
+    last_byte = 0.0
+    t_start = time.perf_counter()
+    log = open(args.log, "w", encoding="utf-8") if args.log else None
+    print(f"Listening on {args.port} at {args.baud} baud (nothing is sent). Ctrl+C to stop.\n")
+
+    def flush(t: float) -> None:
+        nonlocal buf
+        if not buf:
+            return
+        kind = describe_chunk(buf)
+        text = buf.decode("ascii", errors="replace").replace("\r", "\\r").replace("\n", "\\n")
+        line = f"{t:9.3f}  {len(buf):4d} B  {kind:<26} {buf.hex(' ')}"
+        if kind == "text" or not kind:
+            line += f"  |{text}|"
+        print(line)
+        if log:
+            log.write(line + "\n")
+        if len(chunks) < 2000:
+            chunks.append({"t": round(t, 4), "hex": buf.hex(), "kind": kind})
+        buf = b""
+
+    try:
+        while args.seconds <= 0 or time.perf_counter() - t_start < args.seconds:
+            data = ser.read(256)
+            now = time.perf_counter()
+            if data:
+                if buf and now - last_byte > gap:
+                    flush(last_byte - t_start)
+                buf += data
+                last_byte = now
+            elif buf and now - last_byte > gap:
+                flush(last_byte - t_start)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        flush(last_byte - t_start)
+        ser.close()
+        if log:
+            log.close()
+    print(f"\n{len(chunks)} chunks")
+    return {"baud": args.baud, "chunks": chunks}
+
+
+# --------------------------------------------------------------------------------------------
 # report
 # --------------------------------------------------------------------------------------------
 
@@ -552,13 +679,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--csv", help="also write the samples to this CSV file")
     sub.add_parser("keypad", help="does remote access lock the front panel? (interactive)")
     sub.add_parser("write-test", help="write setpoints by one step and back, set the clock (output must be off)")
+    p = sub.add_parser("scan-diff", help="find the register behind a front-panel setting (interactive)")
+    p.add_argument("--range", default="0-300", help="registers to compare (default 0-300)")
+    p = sub.add_parser("sniff", help="listen only: show what goes over one line (e.g. supply <-> Wi-Fi module)")
+    p.add_argument("--seconds", type=float, default=0, help="stop after this long (default: Ctrl+C)")
+    p.add_argument("--gap-ms", type=float, default=5.0, help="a pause this long starts a new chunk (default 5)")
+    p.add_argument("--log", help="also write the lines to this text file")
     p = sub.add_parser("report", help="turn the results file into Markdown")
     p.add_argument("--md", help="write to this file instead of the screen")
     return ap
 
 
 COMMANDS = {"identify": cmd_identify, "dump": cmd_dump, "speed": cmd_speed, "watch": cmd_watch,
-            "keypad": cmd_keypad, "write-test": cmd_write_test}
+            "keypad": cmd_keypad, "write-test": cmd_write_test, "scan-diff": cmd_scan_diff,
+            "sniff": cmd_sniff}
 
 
 def main(argv: Optional[List[str]] = None) -> int:

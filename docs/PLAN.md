@@ -47,15 +47,33 @@ Non-goals:
 | Supply settings | Menu: *UART Interface* = `TTL` or `TTL+EN` (not `WiFi`), *UART Baudrate*, *Address* = 1 | riden-dongle, rdtech-esphome |
 | Speed, stock firmware | "Less than 10 queries/second", baud rate best at 19200 or below | riden-dongle |
 | Speed, UniSoft firmware | About 65 queries/s at 921600 baud. **Not available for the RD6024.** | riden-dongle, rdtech-esphome |
-| Keypad | Stock firmware locks the front keypad during remote access and releases it a few seconds after the last access | riden-dongle |
+| Keypad | **Locked as soon as communication starts, cannot be unlocked by hand; only the power button works; unlocks 3 s after communication stops** | manual, riden-dongle |
+| Interfaces (newer firmware) | Menu *Communication*: USB (micro USB, CH340, the default), WiFi, TTL, RS485; address 1–255; baud rate. The manual says "TTL is not available now"; the owner's unit offers TTL. | manual, owner |
+| RS485 | Up to 32 supplies of the same model on one bus, one address each | manual |
+| Settings not in the community map | Max Power (limits V set × I set), Update Rate (Low/Mid/High), the battery charger's cut-off current and temperature, temperature unit, display style, interface/address/baud | manual; registers found with `rd_probe scan-diff` |
+| Battery terminal | Separate green terminal with battery detection and the supply's own cut-off (current, probe temperature); packs with a BMS go on the normal output | manual |
 | Presets | Register 19 (active preset) is not updated when a preset is picked on the front panel. Active OVP/OCP cannot be read reliably after a recall. | riden-dongle |
 | Firmware changes | "Recent stock firmware versions may break Modbus" | ShayBox/Riden |
 | Newer dongles | ESP8684-based, encrypted. People have soldered in ESP-12F or an ESP32 module that is almost pin-compatible. | riden-dongle |
 
-**Consequence:** with stock firmware the polling budget is about 5–10 transactions per second, and
-every write takes one of them. The design must make every transaction count (section 4.2). If
-continuous polling keeps the front keypad locked, the UI needs a "hands off" mode that pauses
-polling (verify in phase 0).
+**Consequences:**
+- **Polling budget:** with stock firmware it is about 5–10 transactions per second, and every
+  write takes one of them. The design must make every transaction count (section 4.2).
+- **The front panel is locked while the controller talks** (manual). The output button is locked
+  too, so:
+  - the controller needs a **Local mode** that stops talking, so the keys unlock within 3 s;
+  - a **physical STOP button on the ESP32** is required (section 2.4);
+  - see section 4.2.
+
+**How the ESP32 connects (D7):** a transport layer under the Modbus master, so the rest of the
+firmware does not care which way is used. In order of preference, decided by phase 0 (part B):
+
+| Way | How | Note |
+|---|---|---|
+| 1. Header, TTL mode | UART1 on the header's TX/RX | The goal. Whether newer firmware has it working is the question. |
+| 2. Header, RS485 mode | the same wiring, if the supply drives the plain serial line in this mode | likely, since the RS485 board is only a transceiver (to test) |
+| 3. USB | the ESP32-S3 as USB host on the supply's micro USB (CH34x driver of ESP-IDF) | Works on every firmware, since USB is the default interface. The ESP32 must supply 5 V on its USB port. |
+| 4. Wi-Fi module protocol | the ESP32 plays the original module in WiFi mode | only if 1–3 fail; needs `sniff` traces first |
 
 ### 2.2 Register map (Baldanos/rd6006 `registers.md`; verify on the RD6024)
 
@@ -151,7 +169,7 @@ PSRAM.
 | Power | 5 V from the header, or the board's own USB | depends on how much the header can supply (phase 0) |
 | Console and first flash | native USB of the S3 | UART0 stays free |
 | Status LED | the board's WS2812 (GPIO48 on DevKitC-1 v1.0, GPIO38 on v1.1; set in `pins.h`) | VibraShock's LED module: events, not colours |
-| STOP button | BOOT (GPIO0) as a STOP while running, plus an optional external button | STOP = output off and every engine aborted |
+| STOP button | **an external button on the case (required, D8)**; BOOT (GPIO0) also works as STOP | The supply's own output button is locked while the controller talks. Short press: STOP (output off, every engine aborted). Long press: Local mode. |
 | SD card (optional) | SDMMC 4-bit or SPI on free GPIOs, card-detect optional | pins chosen with the board in hand; `pins.h` is the only place |
 | External temperature probe | the RD6024's own probe input (registers 34–35); optionally a DS18B20 on one GPIO | |
 
@@ -228,9 +246,12 @@ Guiding rules:
 | Protection | OVP and OCP (the supply's own, in M0), plus the firmware's hard limits (V, I, P) |
 | Presets | Read and write M1–M9 and recall them. Named presets are kept in NVS (the supply only stores numbers). |
 | Readings | V, I, P, V in, internal and external temperature, Ah, Wh, battery mode and voltage |
-| Settings | Backlight, buzzer, language, boot power state, take ok / take out, logo |
+| Settings | Backlight, buzzer, language, boot power state, take ok / take out, logo, update rate, max power, temperature unit, the battery charger's cut-off current and temperature, display style (registers from `scan-diff`) |
 | Clock | The supply's clock set from NTP or the browser, automatically |
-| Info | Model, serial, firmware, calibration values (read only) |
+| Info | Model, serial, firmware, calibration values (read, with a backup to a file) |
+| Calibration | The Riden software can fine-tune calibration (zero and scale). Later: an expert page, admin PIN, dashboard only (never Claude or benchlink), always with a backup and a one-click restore. Until then read only. |
+| Curves | Live chart with zoom; export as CSV and PNG (the Riden software exports to picture and Excel) |
+| List mode | The Riden software's 200 steps × 1–9999 s is covered by sequences (section 5) |
 | Available power | Maximum output from V in and the RD6024's rating, shown next to the setpoints |
 
 ### 4.2 Poll scheduler (the budget matters)
@@ -244,8 +265,16 @@ With about 5–10 transactions per second (measured in phase 0):
 - **Writes** go between reads, ahead of slow groups. STOP is first. Repeated writes of the same
   register are merged, so a slider sends only its last value.
 - **Adaptive:** a timeout or CRC error lowers the rate and raises a counter shown under *System*.
-- **"Hands off" mode:** if the keypad stays locked while we poll, the UI offers a button that
-  slows polling down so the front panel can be used (verify in phase 0).
+- **Local mode:** the keypad is locked while the controller talks (manual). **Local** (a button in
+  the UI and a long press on the ESP32 button) stops all traffic, so the front panel unlocks
+  within 3 s. The UI then shows "Local: front panel in use" with the last values greyed out.
+  **Remote** resumes and reads everything fresh, so front-panel changes are picked up.
+  - Local is refused while a charge or sequence owns the output, because it would be
+    unsupervised. Stop it first.
+  - Optional automatic Local after N minutes without a browser, benchlink or engine (default
+    off).
+- **Several supplies, later:** RS485 allows up to 32 supplies on one bus. The `psu` layer is one
+  instance per address, so a second supply is configuration, not a rewrite.
 
 ---
 
@@ -319,6 +348,14 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
   └───────────┴─────────────┴───────────────┴──► Abort (output off, reason, event)
 ```
 
+- **Terminal:** batteries without a BMS go on the **green battery terminal** (battery detection,
+  and the supply's own cut-off). Packs with a BMS go on the **red output terminal** (manual).
+  The UI asks which one and shows a picture.
+- **The supply's own cut-off as an independent backstop:** on the battery terminal, the
+  controller sets the supply's cut-off current to the profile's termination current and the
+  cut-off temperature to the profile's maximum (registers from `scan-diff`). If the ESP32 fails,
+  the supply still ends a CC/CV charge by itself. The supply's **Max Power** is set to the
+  session's power limit as well.
 - **Check** (output off): read the battery voltage through battery mode (verify how registers
   32/33 behave). It must fit the battery's chemistry and cell count. Example: a "4S Li-ion" at
   11.2 V is fine, at 7.4 V or 16.9 V it is refused. A deeply discharged battery leads to
@@ -331,6 +368,13 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
 - **Restart after an ESP32 reboot:** the session state is kept in NVS. When the reboot was short
   and the battery voltage fits, the session continues where it was (the supply kept the safe
   setpoints anyway). Otherwise the output goes off and an alarm is raised. To decide (D-list).
+- **Measurement limits of the RD6024:** current ±(0.5 % + 50 mA) with 10 mA steps. A termination
+  current below about 150 mA is not reliable.
+  - The charger raises the termination current to a reliable value, adds a timer and a
+    voltage-plateau criterion, and says so.
+  - Small cells (below about 3 Ah) get a note that a smaller supply (RD6006, 1 mA steps) suits
+    them better.
+  - Batteries whose voltage can exceed 60 V are refused (manual: it damages the supply).
 - **NiMH/NiCd is the exception to "safe on its own":** constant current does not stop by itself.
   Mitigation: the voltage cap, the supply's own OCP and OVP, timers, and a default rate. Fast
   charging (above C/10) requires the temperature probe. This is stated in the UI.
@@ -353,10 +397,11 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
 ### 6.5 Hardware for charging
 
 - A fuse in the battery line, always.
-- Back-feed: depending on the measurement in phase 0, an ideal diode or a relay, so a battery
-  cannot discharge into the switched-off supply.
-- The RD6024's external temperature probe on the battery (registers 34–35); optionally a DS18B20
-  on the ESP32 as a second probe.
+- Back-feed: the green battery terminal probably has a diode (to confirm in phase 0, part C). On
+  the red terminal, depending on the measurement, an ideal diode or a relay, so a battery cannot
+  discharge into the switched-off supply.
+- The RD6024's external temperature probe (NTC 10 kΩ B3950, ±3 °C) on the battery (registers
+  34–35); optionally a DS18B20 on the ESP32 as a second, more accurate probe.
 
 ---
 
@@ -597,6 +642,8 @@ to LittleFS, with a smaller history.
 | D4 | 2026-12-18 | benchlink: use the library; changes are made in the benchlink repository, not here | Owner: cleaner, and other projects benefit |
 | D5 | 2026-12-18 | Charge profiles for all standard chemistries, as data files on a few charge methods | Owner |
 | D6 | 2026-12-18 | Phase 0 on a PC (Python, USB-TTL adapter); the firmware later gets a debug bridge so the same script runs over Wi-Fi | Fastest start, and no firmware needed; measures the supply, not our code |
+| D7 | 2026-12-18 | A transport layer under the Modbus master: header in TTL mode (goal), header in RS485 mode, USB host on the supply's micro USB, or the Wi-Fi module protocol; phase 0 decides | The manual says TTL is "not available now", but the owner's menu offers it. Every firmware has USB. |
+| D8 | 2026-12-18 | Local mode (no traffic, so the front panel unlocks) and a required physical STOP button on the ESP32 | Manual: the keypad, output button included, is locked during communication |
 
 These move to `docs/decisions.md` with the first code.
 
