@@ -278,6 +278,57 @@ static void ws_async_send(void *arg) {
     free(job);
 }
 
+// Clients that missed a message (still busy when it went out). The next time such a client is
+// free it gets a fresh snapshot instead (state, the last events, the channels): the page
+// replaces its event list with it, announces events it had not seen, and refetches the history it
+// missed, so a skipped alarm or a gap in the chart is never left behind silently. Written only by
+// the ws push task. An fd reused by a new connection just gets one extra snapshot (harmless).
+static int s_ws_resync[MAX_OPEN_SOCKETS];
+static size_t s_ws_resync_n = 0;
+static char *s_ws_snap_buf = NULL;
+
+static bool ws_needs_resync(int fd) {
+    for (size_t i = 0; i < s_ws_resync_n; i++) {
+        if (s_ws_resync[i] == fd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ws_mark_resync(int fd, bool on) {
+    for (size_t i = 0; i < s_ws_resync_n; i++) {
+        if (s_ws_resync[i] == fd) {
+            if (!on) {
+                s_ws_resync[i] = s_ws_resync[--s_ws_resync_n];
+            }
+            return;
+        }
+    }
+    if (on && s_ws_resync_n < MAX_OPEN_SOCKETS) {
+        s_ws_resync[s_ws_resync_n++] = fd;
+    }
+}
+
+// Queues one frame to one client; the caller has reserved its in-flight slot.
+static void ws_queue_frame(int fd, const char *text, size_t len) {
+    ws_job_t *job = mem_alloc_ext(sizeof(ws_job_t) + len);
+    if (job == NULL) {
+        ws_release(fd);
+        ws_mark_resync(fd, true);
+        return;
+    }
+    job->hd = s_server;
+    job->fd = fd;
+    job->len = len;
+    memcpy(job->payload, text, len);
+    if (httpd_queue_work(s_server, ws_async_send, job) != ESP_OK) {
+        ws_release(fd);
+        free(job);
+        ws_mark_resync(fd, true);
+    }
+}
+
 static void ws_broadcast(const char *text, size_t len) {
     int fds[MAX_OPEN_SOCKETS];
     size_t count = MAX_OPEN_SOCKETS;
@@ -289,27 +340,29 @@ static void ws_broadcast(const char *text, size_t len) {
             continue;
         }
         if (!ws_reserve(fds[i])) {
-            continue; // this client is behind: skip it, the others still get the message
-        }
-        ws_job_t *job = mem_alloc_ext(sizeof(ws_job_t) + len);
-        if (job == NULL) {
-            ws_release(fds[i]);
+            // This client is behind: skip it (the others still get the message), and resync it
+            // with a snapshot as soon as it is free again.
+            ws_mark_resync(fds[i], true);
             continue;
         }
-        job->hd = s_server;
-        job->fd = fds[i];
-        job->len = len;
-        memcpy(job->payload, text, len);
-        if (httpd_queue_work(s_server, ws_async_send, job) != ESP_OK) {
-            ws_release(fds[i]);
-            free(job);
+        if (ws_needs_resync(fds[i])) {
+            int n = s_ws_snap_buf != NULL ? psu_service_ws_snapshot(s_ws_snap_buf, WS_BUF_LEN) : -1;
+            if (n > 0) {
+                ws_mark_resync(fds[i], false);
+                ws_queue_frame(fds[i], s_ws_snap_buf, (size_t)n); // includes this message's news
+            } else {
+                ws_release(fds[i]); // try again next time
+            }
+            continue;
         }
+        ws_queue_frame(fds[i], text, len);
     }
 }
 
 static void ws_push_task(void *arg) {
     (void)arg;
     char *buf = mem_alloc_ext(WS_BUF_LEN);
+    s_ws_snap_buf = mem_alloc_ext(WS_BUF_LEN);
     psu_ws_cursor_t cursor;
     memset(&cursor, 0, sizeof(cursor));
     TickType_t last = xTaskGetTickCount();

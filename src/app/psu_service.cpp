@@ -2444,12 +2444,29 @@ bool psu_service_owns_output_engine(char *why, size_t why_len) {
     return false;
 }
 
+// For the blocking OTA upload (network STOP cannot be served while it runs): could the output be
+// on, or come on soon? Cautious: also an unconfirmed "on" (pending, queued or on the wire), an
+// unknown output state, and Local mode (the cache may be stale). Not refused where network STOP
+// could not help anyway: no supply found, a lost link, or the simulator (STOP also goes out on
+// the UART there).
 bool psu_service_output_on(void) {
     if (g_svc == nullptr) {
         return false;
     }
     Lock lock;
-    return g_svc->state.output.value_or(false);
+    const Service &s = *g_svc;
+    if (s.sim_on) {
+        return false;
+    }
+    const LinkState link = s.sched.link(now_ms());
+    if (link == LinkState::none || link == LinkState::lost) {
+        return false;
+    }
+    if (link == LinkState::local) {
+        return true;
+    }
+    const Setpoints eff = current_locked();
+    return !eff.on || *eff.on || !s.pending.empty() || s.sched.pending_writes() > 0 || s.sched.write_in_flight();
 }
 
 void psu_service_event(psu_event_level_t level, const char *name, const char *text) {

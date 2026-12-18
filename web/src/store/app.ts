@@ -67,7 +67,17 @@ export function checkOnline(now: number): void {
     connections were only shown; GET /api/events fetches more. */
 export function applySnapshot(state: SupplyState, channels: Channel[], events: DevEvent[]): void {
   const fresh = [...events].sort((a, b) => b.id - a.id);
+  const cached = useApp.getState().events;
   useApp.setState({ supply: state, channels, events: fresh.slice(0, MAX_EVENTS) });
+  // A snapshot can also be a resync after the device skipped messages to this page (it was
+  // behind): events newer than any it had seen are announced, so a skipped alarm still shows its
+  // toast. Not on the first snapshot (nothing seen yet: no toast flood on page load).
+  if (cached.length > 0) {
+    const seenMax = Math.max(...cached.map((e) => e.id));
+    for (const e of fresh.filter((x) => x.id > seenMax).reverse()) {
+      for (const f of eventListeners) f(e, true);
+    }
+  }
 }
 
 /** Forget the cached events (the controller restarted: its event ids start again). */

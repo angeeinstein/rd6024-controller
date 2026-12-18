@@ -112,3 +112,18 @@ describe('events across a controller restart', () => {
     expect(toasts).toBe(before + 1);
   });
 });
+
+describe('resync snapshot after the device skipped messages', () => {
+  it('announces events the page had not seen, oldest first, but not on the first snapshot', () => {
+    useApp.setState({ events: [] });
+    const heard: number[] = [];
+    const off = onDeviceEvent((e) => heard.push(e.id));
+    applySnapshot(dev.state(), [], [ev(1), ev(2)]); // page load: no toasts
+    expect(heard).toEqual([]);
+    // The page was behind; the device skipped two messages (events 3 and 4) and resyncs it.
+    applySnapshot(dev.state(), [], [ev(1), ev(2), ev(3, 'alarm'), ev(4)]);
+    off();
+    expect(heard).toEqual([3, 4]);
+    expect(useApp.getState().events.map((e) => e.id)).toEqual([4, 3, 2, 1]);
+  });
+});
