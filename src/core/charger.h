@@ -397,6 +397,7 @@ class Charger {
   bool v_filt_init_ = false;  // the voltage filter starts after the voltage has settled
   float i_filt_ = 0, v_filt_ = 0;
   int cv_ticks_ = 0;
+  int64_t cv_since_ = -1;  // in the cv phase: in CV without a break since then
   float v_peak_ = NAN;
   int64_t cap_since_ = -1;
   int64_t floor_reached_ = -1;

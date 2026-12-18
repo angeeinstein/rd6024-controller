@@ -640,6 +640,7 @@ void Charger::enter(int64_t t, ChargePhase phase) {
   phase_ = phase;
   phase_start_ = t;
   cv_ticks_ = 0;
+  cv_since_ = -1;
   cap_since_ = -1;
   filt_init_ = false;
   v_filt_init_ = false;
@@ -1058,6 +1059,12 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
     }
 
     case ChargePhase::cv: {
+      // How long the supply has held CV without a break (the plateau needs it for its window).
+      if (cv_mode) {
+        if (cv_since_ < 0) cv_since_ = t;
+      } else {
+        cv_since_ = -1;
+      }
       // Only while the supply holds the voltage: a current that falls in CC (a power or input
       // limit) says nothing about the battery being full.
       const bool below = ph >= kEndHoldMs && cv_mode && i_filt_ < term_a_ && i < term_a_;
@@ -1121,7 +1128,9 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
         return;
       }
       // Current plateau: no longer falling, near the floor.
-      if (minutes_in_phase() > kPlateauMinutes) {
+      // Only over a window the supply spent entirely in CV: a flat current in CC is a limit.
+      if (cv_mode && cv_since_ >= 0 && t - cv_since_ >= static_cast<int64_t>(kPlateauMinutes + 1) * 60000 &&
+          minutes_in_phase() > kPlateauMinutes) {
         const auto i0 = minute_i(0), ik = minute_i(kPlateauMinutes);
         if (i0 && ik && *i0 < 2.0f * term_a_ && *i0 >= *ik - std::fmax(0.02f * *ik, s.i_step)) {
           tb.s("Charged: the current stopped falling at ").f(*i0, 2).s(" A, near what the supply measures reliably.");

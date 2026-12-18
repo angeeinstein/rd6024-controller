@@ -1223,6 +1223,29 @@ TEST(codex_the_cv_phase_ends_by_current_only_in_cv) {
   CHECK(s.ch.outcome() != ChargeOutcome::done);
 }
 
+TEST(codex_a_current_plateau_counts_only_in_cv) {
+  // NMC 4S 2 Ah (raised end current): into CV at 0.20 A, then the supply falls back to CC at the
+  // same 0.20 A, 15.80 V (an input limit). A flat current in CC is no plateau end.
+  Syn s;
+  s.b = battery("li-ion-nmc-4v20", 4, 2.0f, true, false);
+  REQUIRE(s.start(14.8f));
+  REQUIRE(s.r.term_raised);
+  for (int k = 0; k < 600; ++k) s.tick(on(16.0f, 1.0f));
+  float i_cv = 1.0f;
+  for (int k = 0; k < 120; ++k) {
+    i_cv = std::fmax(0.20f, i_cv * 0.97f);
+    s.tick(on(16.8f, i_cv, OutputMode::cv));
+  }
+  REQUIRE(s.ch.phase() == ChargePhase::cv);
+  for (int k = 0; k < 1800 && s.ch.active(); ++k) s.tick(on(15.8f, 0.20f, OutputMode::cc));
+  CHECK(s.ch.active());
+  CHECK(s.ch.status().done != DoneReason::current_plateau);
+  // The same flat current in CV ends it as a plateau.
+  for (int k = 0; k < 1800 && s.ch.active(); ++k) s.tick(on(16.8f, 0.20f, OutputMode::cv));
+  CHECK(!s.ch.active());
+  CHECK(s.ch.status().done == DoneReason::current_plateau);
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");
