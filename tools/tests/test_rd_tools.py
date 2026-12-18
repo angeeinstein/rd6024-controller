@@ -183,6 +183,19 @@ class WithSimulator(unittest.TestCase):
         self.assertEqual(self.sim.regs[8:10], before)
         self.assertTrue(self.last_run()["data"]["setpoints_restored"])
 
+    def test_write_test_restores_with_single_writes_when_multiple_is_refused(self):
+        self.sim.reject_write_multiple = True  # a firmware with function 6 but without 16
+        before = list(self.sim.regs[8:10])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = rd_probe.main(["--port", self.server.url, "--baud", "115200", "--yes",
+                                  "--results", self.results, "write-test"])
+        self.assertEqual(code, 1)  # the multiple-write test fails, as it should
+        self.assertEqual(self.sim.regs[8:10], before)
+        data = self.last_run()["data"]
+        self.assertTrue(data["setpoints_restored"])
+        self.assertTrue(all(t["restored"] for t in data["tests"]))
+
     def test_write_test_refuses_when_output_is_on(self):
         self.sim.regs[18] = 1
         buf = io.StringIO()

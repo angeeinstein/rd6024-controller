@@ -437,10 +437,19 @@ def time_until(predicate: Callable[[], bool], timeout_s: float = 3.0) -> Optiona
 
 def restore_setpoints(client: RtuClient, writer: "SafeWriter", values: List[int], attempts: int = 3) -> bool:
     """Write v_set and i_set back and confirm it by reading; retried, because a write whose
-    answer was lost may or may not have been applied."""
+    answer was lost may or may not have been applied. Uses one multiple-register write, and
+    falls back to two single-register writes if the supply refuses or does not apply that, since
+    which write functions a firmware supports is what write-test finds out."""
     for _ in range(attempts):
         try:
-            writer.write_multiple(8, values)
+            try:
+                writer.write_multiple(8, values)
+                if client.read_holding(8, 2) == list(values):
+                    return True
+            except rdlib.ModbusException:  # e.g. function 16 not supported
+                pass
+            writer.write_single(8, values[0])
+            writer.write_single(9, values[1])
             if client.read_holding(8, 2) == list(values):
                 return True
         except ModbusError:
@@ -481,6 +490,10 @@ def cmd_write_test(args: argparse.Namespace) -> Dict:
                                  "readback_s": seen, "restored": restored})
             print(f"  {name}: write answered in {write_ms:.1f} ms, read back after "
                   f"{'%.0f ms' % (seen * 1000) if seen is not None else 'NOT SEEN'}, restored: {restored}")
+            if not restored:
+                print("  Stopping: the original setpoints could not be confirmed, so no further writes.")
+                out.update({"ok": False, "error": "setpoints not restored"})
+                return out
 
         try:
             writer.write_multiple(8, [v0 + 1, i0 + 1])

@@ -45,6 +45,7 @@ class SimRiden:
         self.last_access = 0.0
         self.writes: List[tuple] = []  # (register, value) of every accepted write
         self.refused_writes: List[tuple] = []
+        self.reject_write_multiple = False  # pretend function 16 is not supported (tests)
         r = self.regs
         m = self.model
         r[0] = rdlib.first_id(model_name) + (1 if model_name.upper() == "RD6024" else 0)
@@ -118,6 +119,8 @@ class SimRiden:
                 self._update()
                 return frame[:8]
             if function == rdlib.FC_WRITE_MULTIPLE:
+                if self.reject_write_multiple:
+                    return self._exception(function, 1)
                 start, count = struct.unpack(">HH", frame[2:6])
                 values = struct.unpack(f">{count}H", frame[7:7 + 2 * count])
                 if any(start + k in rdlib.NEVER_WRITE for k in range(count)):
