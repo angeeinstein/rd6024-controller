@@ -8,9 +8,13 @@ There are two questions:
 1. **What does the supply do over Modbus?** Registers, scaling, speed, keypad lock, the
    registers of the newer settings. The easiest way to find out is the **micro USB port**: no
    wiring, no adapter.
-2. **How will the ESP32 connect?** The Wi-Fi module header in `TTL` mode is the goal. `RS485`
-   mode on the same pins, USB, or the Wi-Fi module's own protocol are the fallbacks. The manual
-   says "TTL is not available now", but your unit offers it in the menu, so we test it.
+2. **How will the ESP32 connect?** It goes on the **8-pin communication module connector** on the
+   back, in place of the Wi-Fi module. `TTL` mode is the goal. The fallbacks on the same pins are
+   `RS485` mode, or the ESP32 pretending to be the Wi-Fi module. The manual says "TTL is not
+   available now", but your unit offers it in the menu, so we test it. The firmware does not use
+   USB; part A uses it only because it is the easiest way to measure.
+
+**Keep the original Wi-Fi module until B4 is done:** it is the only way to record its protocol.
 
 Everything runs on your PC with `tools/rd_probe.py`. Later, the ESP32 firmware offers a bridge, so
 the same script also runs over Wi-Fi.
@@ -119,26 +123,32 @@ Change everything back afterwards. Leave the interface, address and baud rate al
 
 ## Part B: the Wi-Fi module header (how the ESP32 will connect)
 
-### B1. The header
+### B1. The 8-pin connector
 
 1. Switch the supply off and unplug it. Remove the Wi-Fi module.
-2. Write down the header: number of pins, labels on the board, pitch. Take a photo of the header
-   and of both sides of the module.
+2. Write down the connector: labels on the board, pitch, which side pin 1 is. Take a photo of the
+   connector and of both sides of the module, so the module's traces show which pins it uses.
 3. Switch the supply on. Measure every pin against GND:
 
-| Pin | Label | Voltage, interface = TTL | Voltage, interface = WiFi | Note |
+| Pin | Label | Voltage, interface = TTL | Voltage, interface = WiFi | Used by the module? |
 |---|---|---|---|---|
 | 1 | | | | |
 | 2 | | | | |
 | 3 | | | | |
 | 4 | | | | |
 | 5 | | | | |
+| 6 | | | | |
+| 7 | | | | |
+| 8 | | | | |
 
 Expected:
 - 5 V and GND
 - TX from the supply, idle at about 3.3 V
 - RX into the supply
-- maybe EN
+- maybe EN, and the rest unused or for the RS485 board
+
+If you can, also note how much current the 5 V pin may supply (a regulator marking near the
+connector helps). The ESP32-S3 with Wi-Fi draws peaks of 300–500 mA.
 
 **A TX line idling at 5 V would need a level shifter for the ESP32.**
 

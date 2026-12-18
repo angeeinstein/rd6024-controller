@@ -65,15 +65,18 @@ Non-goals:
   - a **physical STOP button on the ESP32** is required (section 2.4);
   - see section 4.2.
 
-**How the ESP32 connects (D7):** a transport layer under the Modbus master, so the rest of the
-firmware does not care which way is used. In order of preference, decided by phase 0 (part B):
+**How the ESP32 connects (D7, D9):** the ESP32 plugs into the **8-pin communication module
+connector** on the back, in place of the Wi-Fi module, inside the owner's enclosure. Every way
+below uses that connector, except USB. A transport layer under the Modbus master means the rest
+of the firmware does not care which way is used. In order of preference, decided by phase 0
+(part B):
 
 | Way | How | Note |
 |---|---|---|
 | 1. Header, TTL mode | UART1 on the header's TX/RX | The goal. Whether newer firmware has it working is the question. |
 | 2. Header, RS485 mode | the same wiring, if the supply drives the plain serial line in this mode | likely, since the RS485 board is only a transceiver (to test) |
-| 3. USB | the ESP32-S3 as USB host on the supply's micro USB (CH34x driver of ESP-IDF) | Works on every firmware, since USB is the default interface. The ESP32 must supply 5 V on its USB port. |
-| 4. Wi-Fi module protocol | the ESP32 plays the original module in WiFi mode | only if 1–3 fail; needs `sniff` traces first |
+| 3. Wi-Fi module protocol, on the same connector | the ESP32 plays the original module; the supply in WiFi mode | only if 1–2 fail; needs `sniff` traces of the original module first, so it is kept until phase 0 B4 is done |
+| ~~USB~~ | not used by the firmware (front port; owner, D9). Phase 0 part A uses it only to measure the supply from a PC. | |
 
 ### 2.2 Register map (Baldanos/rd6006 `registers.md`; verify on the RD6024)
 
@@ -165,15 +168,18 @@ PSRAM.
 
 | Function | Pins / part | Note |
 |---|---|---|
-| Supply UART (UART1) | two free GPIOs to TX/RX of the module header, GND shared | 3.3 V logic (verify, phase 0) |
-| Power | 5 V from the header, or the board's own USB | depends on how much the header can supply (phase 0) |
+| Supply UART (UART1) | two free GPIOs to TX/RX of the 8-pin module connector, GND shared (plus EN if the supply uses it) | 3.3 V logic (verify, phase 0) |
+| Power | 5 V from the module connector, or from the enclosure's own 5 V | depends on how much the connector can supply (phase 0). The ESP32 runs from the same input as the supply, so it restarts when the source drops out (section 4.3). |
+| I²C expansion bus | two GPIOs, with a connector in the enclosure | for the modules of section 9.3 (PD controller, cell monitor, sensors) |
 | Console and first flash | native USB of the S3 | UART0 stays free |
 | Status LED | the board's WS2812 (GPIO48 on DevKitC-1 v1.0, GPIO38 on v1.1; set in `pins.h`) | VibraShock's LED module: events, not colours |
 | STOP button | **an external button on the case (required, D8)**; BOOT (GPIO0) also works as STOP | The supply's own output button is locked while the controller talks. Short press: STOP (output off, every engine aborted). Long press: Local mode. |
 | SD card (optional) | SDMMC 4-bit or SPI on free GPIOs, card-detect optional | pins chosen with the board in hand; `pins.h` is the only place |
 | External temperature probe | the RD6024's own probe input (registers 34–35); optionally a DS18B20 on one GPIO | |
 
-All pins live in one `pins.h` (VibraShock pattern). It sits in a small case outside the supply.
+All pins live in one `pins.h` (VibraShock pattern). The ESP32 sits in the owner's 3D-printed
+enclosure together with the supply, a step-up converter in front of the supply's input, and a USB-C
+PD input (D9).
 The firmware also builds for the C3, but features are sized for the S3.
 
 ---
@@ -275,6 +281,42 @@ With about 5–10 transactions per second (measured in phase 0):
     off).
 - **Several supplies, later:** RS485 allows up to 32 supplies on one bus. The `psu` layer is one
   instance per address, so a second supply is configuration, not a rewrite.
+
+### 4.3 Input power budget (D10)
+
+The enclosure feeds the RD6024 through a **step-up converter** from any input, e.g. a **USB-C PD
+source** (up to 100 W, or 240 W with EPR) or a laptop or bench supply. If the output asks for
+more than the source can give, the source shuts down, and with it the supply and the ESP32. So
+the output power is limited to what the input can deliver:
+
+```
+P_out max = min( P_source × η_boost × η_supply × margin ,  P_supply rating (1440 W) )
+```
+
+- **Efficiencies:**
+  - `η_boost` and `η_supply` start as settings (e.g. 0.92 and 0.90).
+  - The firmware learns them: V in × I in is not measured, but P out and the source's limit are,
+    and a trip shows where the edge is.
+  - `margin` defaults to 0.9.
+- **Where the limit is applied, twice, independently:**
+  - the supply's own **Max Power** setting (register from `scan-diff`), which lowers the current
+    setpoint by itself (voltage priority);
+  - the firmware's guard, which refuses setpoints whose V × I is above the budget, as a warning
+    event.
+- **Where `P_source` comes from, an "input source" with a driver per kind:**
+  - **manual:** a number in Settings, e.g. "65 W charger";
+  - **USB-C PD controller, later:** a sink controller on the I²C expansion bus reports the
+    negotiated contract (voltage × current; PPS/AVS ranges), and the budget follows it. When the
+    contract changes (cable unplugged, a different charger) the budget changes at once, and a
+    lower budget lowers the setpoints before the source can trip. The controller chip is chosen
+    with the hardware; candidates are the STUSB4500, HUSB238 and AP33772 families, all with I²C.
+  - **none:** the supply's rating.
+- **Early warning:** V in (register 14) is the step-up's output. If it sags, the source or the
+  converter is at its limit. The guard lowers the current and raises an event before the source
+  cuts out.
+- **After an outage:** a source that dropped out restarts the ESP32 too. The boot shows "power
+  was lost". A charge session resumes only under the rules of section 6.3.
+- Shown in the UI next to the setpoints: "available: 58 W of 65 W (USB-C PD 20 V 3.25 A)".
 
 ---
 
@@ -392,7 +434,11 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
   falls below a threshold.
 - **History and comparison:** charge curves of earlier sessions of the same battery overlaid.
 - **Packs:** for multi-cell Li packs the UI requires "has a BMS / balanced charger" to be
-  confirmed. This firmware cannot see single cells.
+  confirmed, unless the **balance input** (section 9.3) is connected. Then the charger sees every
+  cell:
+  - it stops when any cell reaches its maximum voltage, not only when the pack does;
+  - it reports imbalance (the spread between cells) per session and over time;
+  - it refuses to start with a cell below its floor.
 
 ### 6.5 Hardware for charging
 
@@ -606,7 +652,27 @@ to LittleFS, with a smaller history.
   needed (unlike VibraShock's 26 kHz accelerometer data).
 - **Download:** an async worker streams one file at a time and rejects paths with `..`.
 
-### 9.3 Simulated RD6024 and tests
+### 9.3 Expansions (D11)
+
+Hardware that may be added later lives behind one rule: **optional, detected at boot, and never
+blocking.** A missing module warns and continues, so OTA rollback is never triggered by it. Each
+module is a driver in `app/expansions/` with a capability flag. The UI shows only what is
+present, and benchlink lists only the actions that exist.
+
+| Module | Bus | What it adds |
+|---|---|---|
+| SD card | SDMMC or SPI | long recordings, charge sessions (section 9.2) |
+| USB-C PD sink controller | I²C | input power budget from the negotiated contract (section 4.3) |
+| Balance input | I²C (a cell-monitor chip, e.g. TI BQ769x2 or ADI LTC681x families, chosen with the hardware) | voltage of every cell up to the 60 V of the supply; per-cell charge limits and imbalance (section 6.4) |
+| Extra temperature sensors | 1-Wire (DS18B20) or I²C | battery and enclosure temperatures beyond the supply's one probe |
+| Battery relay or ideal diode control | GPIO | disconnects the battery when idle or on STOP (section 6.5) |
+| Enclosure fan | GPIO/PWM | cooling by the supply's temperature and the output power |
+
+The data model already has room for them: telemetry channels such as `cell3.v` or `temp.batt`,
+and charger inputs such as per-cell voltages, are optional. This way a module adds data without
+changing the core.
+
+### 9.4 Simulated RD6024 and tests
 
 - **Simulated supply:** the RD6024 at register level, with a resistive load or a battery model.
   It runs in the firmware (a runtime switch) and in the `core/` tests. The UI, benchlink and the
@@ -644,6 +710,9 @@ to LittleFS, with a smaller history.
 | D6 | 2026-12-18 | Phase 0 on a PC (Python, USB-TTL adapter); the firmware later gets a debug bridge so the same script runs over Wi-Fi | Fastest start, and no firmware needed; measures the supply, not our code |
 | D7 | 2026-12-18 | A transport layer under the Modbus master: header in TTL mode (goal), header in RS485 mode, USB host on the supply's micro USB, or the Wi-Fi module protocol; phase 0 decides | The manual says TTL is "not available now", but the owner's menu offers it. Every firmware has USB. |
 | D8 | 2026-12-18 | Local mode (no traffic, so the front panel unlocks) and a required physical STOP button on the ESP32 | Manual: the keypad, output button included, is locked during communication |
+| D9 | 2026-12-18 | The ESP32-S3 sits in the owner's enclosure on the supply's 8-pin communication module connector, in place of the Wi-Fi module. The firmware does not use USB. | Owner |
+| D10 | 2026-12-18 | Input power budget: step-up converter and USB-C PD input, so output power is limited to what the source delivers, in the supply's Max Power and in the guard. A PD controller over I²C comes later. | Owner: the whole unit must not shut down from overload |
+| D11 | 2026-12-18 | Expansions (SD card, balance input, PD controller, sensors, relay, fan) are optional modules, detected at boot and never blocking | Owner plans to add hardware later |
 
 These move to `docs/decisions.md` with the first code.
 
