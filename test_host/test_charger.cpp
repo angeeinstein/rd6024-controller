@@ -1020,6 +1020,46 @@ TEST(review_the_first_lead_setpoint_is_already_compensated) {
   CHECK(*ch.last_command().setpoints.v_set <= v + 1e-4f);
 }
 
+TEST(codex_resume_keeps_the_finish_by_timer) {
+  // NiMH 6S 10 Ah with the probe, 24 h deadline: "finish by" picks 0.5 A (slow, ends by its
+  // timer). A resume must not fall back to the profile's default current's 3 h timer.
+  const Profile ni = profile("nimh");
+  Bench b(ni, battery("nimh", 6, 10.0f, false, true), 0.3f);
+  b.opt.finish_by_ms = b.now + 24LL * 3600 * 1000;
+  b.opt.ir_interval_ms = -1;
+  const CheckResult r = b.start();
+  REQUIRE(r.ok);
+  REQUIRE(r.i_charge_a <= 0.5f + 1e-6f);
+  b.run(600);
+  REQUIRE(b.ch.active());
+  const SessionState st = b.ch.save(b.now);
+  Charger c;
+  b.now += 60000;
+  REQUIRE(c.resume(b.now, st, ni, b.read(), 60000).ok);
+  // Three and a half hours on: still charging (no max_time abort).
+  for (int k = 0; k < 3 * 3600 + 1800 && c.active(); ++k) {
+    b.now += 1000;
+    b.apply(c.tick(b.now, b.read()));
+  }
+  CHECK(c.status().abort != AbortReason::max_time);
+  CHECK(c.active());
+}
+
+TEST(codex_nothing_connected_never_floats) {
+  // AGM 6S 10 Ah measured at 12 V, then disconnected before the output comes on: the supply sits
+  // at the setpoint with no current. That must not end in float as "charged".
+  const Profile agm = profile("lead-agm");
+  Syn s;
+  s.p = agm;
+  s.b = battery("lead-agm", 6, 10.0f, false, false);
+  REQUIRE(s.start(12.0f));
+  ChargeCommand c = s.tick(on(14.0f, 0.0f, OutputMode::cv));
+  for (int k = 0; k < 600 && s.ch.active(); ++k) c = s.tick(on(*c.setpoints.v_set, 0.0f, OutputMode::cv));
+  CHECK(!s.ch.active());
+  CHECK(s.ch.phase() != ChargePhase::float_charge);
+  CHECK(aborted_with(c, AbortReason::battery_removed));
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

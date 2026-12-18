@@ -586,20 +586,25 @@ void Charger::event(ChargeEventKind kind, const char* text) {
   copy_text(e.text, sizeof e.text, text);
 }
 
+// Called before any "charged" (done, float, equalize, top-off, trickle): almost nothing put in,
+// from a battery that was far from full, means nothing is connected.
+bool Charger::abort_if_nothing_connected(int64_t t) {
+  if (opt_.storage || !soc_start_ || *soc_start_ >= kNothingSocBelow || ah_ >= kNothingAhFraction * bat_.capacity_ah)
+    return false;
+  char why[160];
+  TextBuf(why, sizeof why).s("The charge ended after only ").f(ah_ * 1000.0f, 0)
+      .s(" mAh, from a battery that was not full: nothing seems to be connected.");
+  finish_abort(t, AbortReason::battery_removed, why);
+  return true;
+}
+
 void Charger::finish_done(int64_t t, DoneReason reason, const char* text) {
   // An end by current with almost nothing put in, from a battery that was far from full: nothing
   // is connected (e.g. an empty supercapacitor terminal, where 0 V is a valid start).
   const bool by_current = reason == DoneReason::current || reason == DoneReason::current_floor ||
                           reason == DoneReason::current_plateau || reason == DoneReason::supply_cutoff ||
-                          reason == DoneReason::stages;
-  if (by_current && !opt_.storage && soc_start_ && *soc_start_ < kNothingSocBelow &&
-      ah_ < kNothingAhFraction * bat_.capacity_ah) {
-    char why[160];
-    TextBuf(why, sizeof why).s("The charge ended after only ").f(ah_ * 1000.0f, 0)
-        .s(" mAh, from a battery that was not full: nothing seems to be connected.");
-    finish_abort(t, AbortReason::battery_removed, why);
-    return;
-  }
+                          reason == DoneReason::stages || reason == DoneReason::voltage_cap;
+  if (by_current && abort_if_nothing_connected(t)) return;
   outcome_ = ChargeOutcome::done;
   done_ = reason;
   phase_ = ChargePhase::done;
@@ -1038,6 +1043,7 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
       if (prof_.method == ChargeMethod::lead) {
         const bool timed = ph >= static_cast<int64_t>(prof_.lead.absorption_max_s * 1000.0f);
         if (below || timed) {
+          if (abort_if_nothing_connected(t)) return;
           if (opt_.equalize) {
             enter(t, ChargePhase::equalize);
           } else if (opt_.maintain) {
@@ -1200,6 +1206,7 @@ void Charger::run_nickel_cc(int64_t t, const Measurement& m) {
 }
 
 void Charger::nickel_full(int64_t t, DoneReason reason) {
+  if (abort_if_nothing_connected(t)) return;
   nickel_reason_ = reason;
   const bool fast = !nickel_slow_;
   const bool top = prof_.nickel.top_off && fast &&
@@ -1657,6 +1664,9 @@ CheckResult Charger::resume(int64_t now_ms, const SessionState& st, const Profil
   CheckResult scratch;
   ChargeOptions o = st.options;
   o.finish_by_ms.reset();
+  // "Finish by" chose its current at the start: plan with that current, so the timer and the
+  // nickel slow/fast decision are the ones the session had (and it is checked against the limits).
+  if (st.finish_by_elapsed_ms >= 0) o.current_a = st.i_charge;
   {
     char why[sizeof r.message];
     TextBuf wb(why, sizeof why);
@@ -1671,11 +1681,9 @@ CheckResult Charger::resume(int64_t now_ms, const SessionState& st, const Profil
     msg.s("the profile is no longer valid for this battery.");
     return refuse();
   }
-  // Voltages always; the current too, except for "finish by", which chose its own current at the
-  // start: that one must still be within what the profile and the battery allow.
-  const bool i_ok = st.finish_by_elapsed_ms < 0 ? std::fabs(plan.i_charge - st.i_charge) <= 1.5f * s.i_step
-                                                : st.i_charge <= plan.i_limit + 0.5f * s.i_step;
-  if (!i_ok || std::fabs(plan.v_final - st.v_final) > 1.5f * s.v_step ||
+  // The same current and voltages ("finish by": make_plan refused a saved current above what the
+  // profile and the battery allow).
+  if (std::fabs(plan.i_charge - st.i_charge) > 1.5f * s.i_step || std::fabs(plan.v_final - st.v_final) > 1.5f * s.v_step ||
       std::fabs(plan.v_max_session - st.v_max_session) > 1.5f * s.v_step) {
     msg.s("the profile or the battery settings changed since the start.");
     return refuse();

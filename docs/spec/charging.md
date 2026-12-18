@@ -330,7 +330,7 @@ Each is checked every tick, on its own. Each switches the output off and gives i
 | `probe_lost` | The battery has a probe, but there is no reading for `link_timeout_ms` (10 s). |
 | `max_time` | The charge (not float or trickle) took longer than its time limit (except a nickel slow charge, which ends there as done). |
 | `max_ah` | The charge counted more than `max_ah_factor × capacity`. |
-| `battery_removed` | A charge that ends by current having counted less than 1 % of the capacity, from an estimated state of charge below 80 % (not in storage mode): nothing is connected (e.g. an empty supercapacitor terminal, where 0 V passes the check). Also, with no setpoint change in between: the voltage jumped up (by more than 3 % of the setpoint or 50 mV) to the setpoint and the current is below the floor; or (not for capacitors) the current collapsed from at least 2 × the floor to below 20 % of it and below the floor, at the setpoint. |
+| `battery_removed` | A charge that ends (by current, at the nickel voltage cap, or into float, equalize, top-off or trickle) having counted less than 1 % of the capacity, from an estimated state of charge below 80 % (not in storage mode): nothing is connected (e.g. an empty supercapacitor terminal, where 0 V passes the check). Also, with no setpoint change in between: the voltage jumped up (by more than 3 % of the setpoint or 50 mV) to the setpoint and the current is below the floor; or (not for capacitors) the current collapsed from at least 2 × the floor to below 20 % of it and below the floor, at the setpoint. |
 | `link_lost` | No valid voltage and current for `link_timeout_ms` (10 s). Until then the session holds: nothing is decided and nothing is counted. |
 | `precharge_timeout` | The precharge did not bring the voltage back within `precharge.max_s`. |
 | `resume_refused` | `resume()` found that the stored session does not fit (below). |
@@ -391,7 +391,9 @@ command:
 - the profile, the battery and the options still pass the pre-check's rules (valid profile, BMS,
   60 V, storage and equalize allowed), and the stored phase exists in the profile;
 - the profile still gives the same final voltage and the same highest session voltage, and the
-  same charge current (with "finish by": a current the profile and the battery still allow).
+  same charge current. A "finish by" session is planned again with the current it chose at the
+  start, so its timer and the nickel slow/fast decision stay the same, and that current must still
+  be within what the profile and the battery allow.
 
 The time off counts towards the time limit, and `last current × time off` is added to the Ah
 (an estimate, so the Ah limit stays on the safe side).
