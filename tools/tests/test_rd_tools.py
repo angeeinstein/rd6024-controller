@@ -196,6 +196,38 @@ class WithSimulator(unittest.TestCase):
         self.assertTrue(data["setpoints_restored"])
         self.assertTrue(all(t["restored"] for t in data["tests"]))
 
+    def test_write_test_rereads_after_confirmation(self):
+        original_ask = rd_probe.ask
+        try:
+            # The output is switched on at the front panel while the question waits.
+            def output_on(question, args, default=""):
+                self.sim.regs[18] = 1
+                return original_ask(question, args, default)
+
+            rd_probe.ask = output_on
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = rd_probe.main(["--port", self.server.url, "--baud", "115200", "--yes",
+                                      "--results", self.results, "write-test"])
+            self.assertEqual(code, 1)
+            self.assertEqual(self.sim.writes, [])
+
+            # The setpoint is changed at the panel while the question waits: that value is restored.
+            self.sim.regs[18] = 0
+
+            def new_setpoint(question, args, default=""):
+                self.sim.regs[8] = 1234
+                return original_ask(question, args, default)
+
+            rd_probe.ask = new_setpoint
+            with redirect_stdout(buf):
+                code = rd_probe.main(["--port", self.server.url, "--baud", "115200", "--yes",
+                                      "--results", self.results, "write-test"])
+            self.assertEqual(code, 0)
+            self.assertEqual(self.sim.regs[8], 1234)
+        finally:
+            rd_probe.ask = original_ask
+
     def test_write_test_refuses_when_output_is_on(self):
         self.sim.regs[18] = 1
         buf = io.StringIO()

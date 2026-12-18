@@ -472,6 +472,12 @@ def cmd_write_test(args: argparse.Namespace) -> Dict:
               "The output stays off. Nothing else is written.")
         if not confirm("Go on?", args):
             return {"ok": False, "error": "cancelled"}
+        # The keys unlock while we wait for the answer, so the panel may have changed things:
+        # read again, and take the original setpoints from this read.
+        status = read_registers(client, *status_block(model))
+        if status[18]:
+            print("The output was switched ON meanwhile. Stopping; nothing was written.")
+            return {"ok": False, "error": "output on"}
         v0, i0 = status[8], status[9]
 
         def read_reg(reg: int) -> int:
