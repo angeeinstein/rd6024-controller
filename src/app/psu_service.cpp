@@ -204,6 +204,9 @@ struct Service {
     // Bit n: preset n was written and no presets read has confirmed it yet. A recall would apply
     // the new values while the cache still holds the old ones, so it waits (see preset_recall).
     uint16_t presets_unconfirmed = 0;
+    // After a failed write: the cached setpoints may be from before writes that did succeed, so
+    // power-relevant requests wait for a status read SENT after this time (-1: no wait).
+    int64_t fresh_read_after_ms = -1;
     bool unknown_reported = false;
     int64_t cc_cv_since_ms = -1;
     int64_t last_stop_ms = -1;
@@ -321,11 +324,16 @@ void clear_pending_locked() {
 // checked against values that are seconds old could pass a limit it should not. Output OFF and
 // STOP never come here. Returns false with the 409 sentence in err.
 bool require_link_ok_locked(char *err, size_t len) {
-    if (g_svc->sched.link(now_ms()) == LinkState::ok) {
-        return true;
+    if (g_svc->sched.link(now_ms()) != LinkState::ok) {
+        snprintf(err, len, "The supply is not answering right now; try again when the link is back.");
+        return false;
     }
-    snprintf(err, len, "The supply is not answering right now; try again when the link is back.");
-    return false;
+    if (g_svc->fresh_read_after_ms >= 0) {
+        snprintf(err, len, "A write to the supply just failed. Changes are accepted again after a fresh "
+                           "reading, in about a second.");
+        return false;
+    }
+    return true;
 }
 
 // The sentence (and status) when a value cannot be encoded: a range model whose current range is
@@ -729,6 +737,13 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
             s.check_limits = true;
         }
     }
+    // A status read sent after a failed write (with nothing outstanding) shows what the supply
+    // holds: requests are accepted again.
+    if (s.fresh_read_after_ms >= 0 && t_ms > s.fresh_read_after_ms && s.sched.pending_writes() == 0 &&
+        !s.sched.write_in_flight()) {
+        s.fresh_read_after_ms = -1;
+    }
+
     // Backstop: after our own writes, check the limits on what the supply actually reports, so a
     // combination of writes can never leave it above them unnoticed.
     if (s.wrote_since_read) {
@@ -911,6 +926,9 @@ void psu_task(void *arg) {
             const bool had_more = s.sched.pending_writes() > 0;
             s.sched.cancel_writes();
             clear_pending_locked();
+            // Writes before this one may have succeeded after the last status read: until a fresh
+            // read shows what the supply now holds, power-relevant requests are refused.
+            s.fresh_read_after_ms = now;
             add_event_locked(rdc::EventLevel::warning, "write_failed",
                              had_more ? "A write to the supply failed, so the changes queued after it were cancelled. "
                                         "Check the values and try again."
@@ -2165,16 +2183,18 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
         // Leaving a real supply with its output on (or with writes still on their way, or with
         // its output state unknown while it answers) would leave it unsupervised.
         if (enabled && !s.sim_on && s.sched.link(now_ms()) != LinkState::none) {
-            const Setpoints cur = current_locked();
-            if (s.sched.pending_writes() > 0) {
+            // Only a READ may confirm the output is off: an "off" still on the wire (or queued, or
+            // pending) could fail, and the switch would then leave the real output running.
+            if (s.sched.pending_writes() > 0 || s.sched.write_in_flight() || !s.pending.empty() ||
+                s.fresh_read_after_ms >= 0) {
                 snprintf(err, err_len, "Writes to the real supply are still on their way. Try again in a moment.");
                 return 409;
             }
-            if (!cur.on) {
+            if (!s.state.output) {
                 snprintf(err, err_len, "The real supply's output state is not known yet. Try again in a moment.");
                 return 409;
             }
-            if (*cur.on) {
+            if (*s.state.output) {
                 snprintf(err, err_len, "The real supply's output is on. Switch it off before switching to the simulator.");
                 return 409;
             }
