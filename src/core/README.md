@@ -48,6 +48,8 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `charge_profile` | Charge profiles (data for one of four methods), batteries, validation, OCV helpers, the built-in profiles |
 | `charger` | The charge engine: pre-check, phases, end of charge, abort conditions, IR, state of charge, resume |
 | `battery_model` | A battery for the simulated supply (a `LoadModel`) |
+| `charge_link` | The glue between the charger and the supply side: measurement, front-panel changes, backstop, session summary, resume rule |
+| `charge_session` | A charge session from start to the confirmed end, on a `ChargePort` (the psu service in the firmware) |
 | `text_buf` | Plain sentences in fixed buffers (numbers without float printf, durations) |
 
 ### `modbus_rtu.h` (`rdc::modbus`)
@@ -136,7 +138,8 @@ pieces fit together, as the firmware's `psu` task will use them.
   `int64_t next_due_ms(now_ms)` for sleeping.
 - `QueueResult queue_write(start, values, count)` / `queue_write(reg, value)` →
   `queued / coalesced / full / refused`; `request_stop()`; `set_local(bool, now_ms)`;
-  `refresh_all()`; `set_model(const Model*)`; `set_status_hz(float)`.
+  `refresh_all()`, `refresh(GroupId)`; `set_model(const Model*)`; `set_status_hz(float)`;
+  `set_battery_fast(bool, now_ms)` (while a charge runs), `battery_period_ms()`.
 - `LinkState link(now_ms)` → `none / ok / stale / lost / local`; `last_answer_ms()`,
   `identity_known()`, `backoff()`, `effective_status_hz()`.
 - Order: STOP (retried until confirmed, also in Local mode, which it ends) > writes (FIFO; only
@@ -144,7 +147,11 @@ pieces fit together, as the firmware's `psu` task will use them.
   never changes) > status (identity until the model is known) > one slow group per cycle (a
   start-up/Remote refresh of every group including calibration, then temperature, battery,
   clock, settings, presets, and the identity every 10th rotation). At most 2 writes in a row
-  while the status is overdue. Errors halve the rate (down to 1/8); 10 good transactions undo
+  while the status is overdue. **Battery fast mode** (a charge runs): the battery group (32–41:
+  battery mode and voltage, probe temperature) on its own timer once per `battery_fast_ms` (1 s;
+  with the back-off, once per status period), after the status and before the slow rotation,
+  which then skips the battery group; only with the identity known and the link ok. Its reads count
+  as due reads, so a stream of writes cannot starve them; STOP and writes keep their priority. Errors halve the rate (down to 1/8); 10 good transactions undo
   one step. A failed write is retried up to 3 times; an exception drops it. A lost link that comes
   back re-reads the identity and everything else.
 
@@ -240,3 +247,72 @@ The format and every field are documented in [`docs/spec/charging.md`](../../doc
   the battery; `set_connected(false)` for "battery removed". Time is passed in.
 - Plugged into `SimRd60xx::set_load()`; `test_host/charge_bench.h` ticks the charger against it
   through the simulator's registers (10 mV / 10 mA steps).
+
+### `charge_link.h`
+
+The decisions the firmware makes around a charge session, so they are tested on the PC
+(`test_host/test_charge_link.cpp` also runs a whole charge through the psu loop: scheduler in
+battery fast mode → master → simulated RD6024 with a battery model → `make_measurement` → charger
+→ guard as `Source::charger` → write queue).
+
+- `Measurement make_measurement(LinkSnapshot, Terminal, Freshness)`: `LinkSnapshot { state*, link,
+  now_ms, status_read_ms?, battery_read_ms?, front_panel_change }`. Battery terminal: `v` = register
+  33 only with battery mode on (register 32) and the battery group fresh (2.5 s); output terminal:
+  the output voltage. Status values only while the status block is fresh (1.5 s) and the link is
+  ok. Stale, unread or NaN values stay empty; a probe value outside −40…125 °C counts as missing;
+  `battery_mode_off` is set when the fresh battery group reports battery mode off (battery
+  terminal), so the engine ends with its own sentence ("the supply left battery mode",
+  `battery_removed`) instead of `link_lost`.
+- `detect_front_panel(prev, now)` → `FrontPanel { kind (output_on/output_off/v_set/i_set), text }`;
+  `front_panel_counts_for_engine(kind)`: the output going off is not a front-panel change for an
+  engine (the supply's own cut-off or protection; the charger decides about it itself).
+- `rest_problem(snapshot, terminal)`: the sentence why no pre-check can be made (link, Local, no
+  fresh reading, output state unknown, battery mode off on the green terminal), or nullptr.
+- `supply_caps(model, limits, power_cap)`, `ovp_ceiling(model)` (v_max × 62/60),
+  `ocp_ceiling(model)` (i_max × 1.05).
+- `plan_backstop(backstop, ovp_max, ocp_max)` → `BackstopWrite { ovp_v?, ocp_a?, not_set }`: OVP/OCP
+  (M0, registers 82/83) clamped down to the ceilings; Max Power, battery cut-off current and
+  cut-off temperature are reported in `not_set` (their registers are not known yet; nothing is
+  written to a guessed register). `backstop_not_set_names()`.
+- `changed_setpoints(want, current, v_step, i_step)`: only what differs; a command that switches
+  off gives only "off". `off_only(setpoints)`.
+- `phase_key()`, `outcome_key()`: the API names.
+- `SessionTracker` (trivially copyable, stored with the session in NVS): `begin(start_unix_ms,
+  profile_id, v_start)`, `observe(measurement)` (last voltage, highest temperature),
+  `finish(status, end_unix_ms)` → `SessionSummary` (api.md `<session>`); a start time that was not
+  known follows from the end time and the length. `status_from_saved(SessionState, reason, text)`
+  for a session that is not resumed.
+- `decide_resume(ResumeInputs { saved_unix_ms, now_unix_ms, uptime_ms, readings_ready, wait_ms = 60 s })`
+  → `wait` / `refuse` (sentence) / `resume` (off_ms = wall-clock time since the last save).
+- `parse_utc_iso8601(text)` → Unix ms ("Z" or "±hh:mm", fractions of a second).
+
+### `charge_session.h`
+
+The whole session around the engine, so the firmware's psu service only implements the port
+(`test_host/test_charge_session.cpp` runs it through the psu loop on the simulated supply, and on a
+fake port).
+
+- `ChargePort` (virtual): `current()`, steps, `writes_outstanding()`, `set_setpoints()` (guard as
+  `Source::charger`, then the queue), `set_protection()` (M0 OVP/OCP), `stop_write()` (the
+  scheduler's STOP write: retried until confirmed, STOP not latched), `release_output()`,
+  `battery_fast()`, `event()`, `save()`/`erase()` (NVS), `history()`, `unix_ms()`.
+- `ChargeSession`: `start(port, now, battery, profile, options, rest, SessionIdentity)` (saved
+  before the first "on"), `stored(state?, meta?, invalid_text)` at boot, `poll(port, snapshot,
+  owner_is_charger, status_read)` every loop, `write_failed()`, `abort()`.
+  Modes: `idle → running → ending → idle`, `resume_pending → running | ending | idle`.
+  - Ticks at 1 Hz (after a status read; at the latest after 1.25 s). Each command: events (api.md
+    names and levels), backstop, setpoints; a refused or failed write aborts (`external`).
+  - Once no write is outstanding, the read-back setpoints must be the commanded ones within 1.5
+    register steps, else it aborts (a lost write never leaves an unmeant setpoint).
+  - STOP (the guard took the output) ends it at the next poll; a front-panel change is kept until
+    the next tick.
+  - **ending**: "off" as a STOP write; the session is saved as ended; ownership and NVS stay until
+    a status read sent after the confirmed STOP shows the output off, then release, battery fast
+    off, NVS erase, M0 OVP/OCP put back (once the model is known; a warning when the old values
+    were not known). After `kEndConfirmMs` (30 s) without it: alarm `charge_off_unconfirmed`,
+    released anyway (the STOP write keeps going).
+  - A refused resume (any reason, also a blob of another format): alarm
+    `charge_resume_refused`, its summary into the history (when the meta was read), the output off
+    when it is on or not known (stored as ended until it is read back).
+- `SessionMeta` (NVS blob "meta", trivially copyable, versioned), `RequestEcho`, `SessionIdentity`.
+- Size on the ESP32-S3: about 5 KB (the `Charger` is 4.3 KB); the firmware keeps it in PSRAM.

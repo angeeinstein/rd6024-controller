@@ -66,6 +66,8 @@ export interface Status {
   security?: Security;
   sd: { free_mb: number; total_mb: number } | null;
   heap: { internal_free: number; psram_free: number };
+  /** the running charge session, or null (absent from firmware without the charger) */
+  charge?: Charge | null;
 }
 
 // ------------------------------------------------------------------ live state (WebSocket)
@@ -102,6 +104,8 @@ export interface SupplyState {
   limits: Limits;
   budget: Budget | null;
   battery: { mode: boolean; v: number | null } | null;
+  /** the running charge session, or null (absent from firmware without the charger) */
+  charge?: Charge | null;
 }
 
 export type ChannelName =
@@ -343,8 +347,248 @@ export interface Health {
   boot_stages_ms: Record<string, number>;
 }
 
+export interface SimBattery {
+  profile_id: string;
+  cells: number;
+  capacity_ah: number;
+  /** state of charge at the start, 0..1 */
+  soc: number;
+  temp_probe: boolean;
+}
+
 export interface SimRequest {
   enabled: boolean;
   model?: string;
+  /** "resistor" (default, with load_ohms) or "battery" (the battery model) */
+  load?: 'resistor' | 'battery';
   load_ohms?: number;
+  battery?: SimBattery;
+}
+
+// ------------------------------------------------------------------ battery charging
+/* docs/spec/api.md "Battery charging"; what the engine does is in docs/spec/charging.md. */
+
+export type ChargeMethod = 'cccv' | 'lead' | 'nickel' | 'stages';
+export type ChemFamily = 'lithium' | 'sodium' | 'lead-acid' | 'nickel' | 'capacitor' | 'custom';
+
+export interface ProfileCccv {
+  v_cell: number;
+  term_c: number;
+  precharge: { below_v: number; c: number; max_s: number } | null;
+  storage_v: number | null;
+}
+
+export interface ProfileLead {
+  absorption_v: number;
+  absorption_end_c: number;
+  absorption_max_s: number;
+  float_v: number;
+  float_c: number;
+  tc_v_per_c: number;
+  tc_ref_c: number;
+  tc_min_c: number;
+  tc_max_c: number;
+  equalize_allowed: boolean;
+  equalize: { v_cell: number; c: number; max_s: number } | null;
+}
+
+export interface ProfileNickel {
+  v_cap: number;
+  minus_dv_v: number | null;
+  holdoff_s: number;
+  plateau_v: number | null;
+  plateau_s: number;
+  dtdt_c_per_min: number | null;
+  top_off: { c: number; time_s: number } | null;
+  trickle_c: number | null;
+  probe_required_above_c: number;
+}
+
+export interface ProfileStage {
+  name: string | null;
+  kind: 'cc' | 'cv' | 'cccv';
+  v_cell: number;
+  c: number | null;
+  a: number | null;
+  end_below_c: number | null;
+  end_time_s: number | null;
+  end_v: number | null;
+}
+
+/** A charge profile as GET /api/charge/profiles gives it: the file in profiles/ with every
+    default filled in. Only the section of its own method is present. */
+export interface Profile {
+  format: number;
+  id: string;
+  name: string;
+  family: ChemFamily;
+  chemistry: string;
+  method: ChargeMethod;
+  notes: string;
+  sources: string[];
+  cell: { nominal_v: number; floor_v: number; full_v: number; abort_v: number };
+  current: { charge_c: number; max_c: number; max_a: number | null };
+  limits: {
+    temp_min_c: number;
+    temp_max_c: number;
+    temp_rise_abort_c_per_min: number | null;
+    max_time_s: number;
+    timer_factor: number | null;
+    max_ah_factor: number;
+    coulomb_eff: number;
+  };
+  /** [state of charge, volts per cell] pairs */
+  ocv: [number, number][];
+  cccv?: ProfileCccv;
+  lead?: ProfileLead;
+  nickel?: ProfileNickel;
+  stages?: ProfileStage[];
+  builtin: boolean;
+}
+
+/** A battery in the library. */
+export interface Battery {
+  id: string;
+  name: string;
+  profile_id: string;
+  cells: number;
+  capacity_ah: number;
+  /** null: the profile's C-rate decides */
+  max_charge_a: number | null;
+  has_bms: boolean;
+  temp_probe: boolean;
+  notes: string;
+  created_utc: Utc;
+}
+
+export type BatteryInput = Omit<Battery, 'id' | 'created_utc'>;
+
+export type ChargePhase = 'check' | 'precharge' | 'cc' | 'cv' | 'equalize' | 'float' | 'top_off' | 'trickle' | 'stage' | 'done' | 'aborted';
+export type ChargeOutcome = 'running' | 'done' | 'aborted';
+export type DoneReason = 'current' | 'current_floor' | 'current_plateau' | 'supply_cutoff' | 'minus_dv' | 'zero_dv' | 'dtdt' | 'voltage_cap' | 'timer' | 'stages';
+export type AbortReason =
+  | 'stop'
+  | 'over_voltage'
+  | 'over_current'
+  | 'over_temperature'
+  | 'under_temperature'
+  | 'temperature_rise'
+  | 'max_time'
+  | 'max_ah'
+  | 'battery_removed'
+  | 'link_lost'
+  | 'probe_lost'
+  | 'front_panel'
+  | 'protection'
+  | 'output_off'
+  | 'precharge_timeout'
+  | 'resume_refused'
+  | 'external';
+
+/** The summary kept after a session ends (GET /api/batteries/<id>/sessions). */
+export interface ChargeSession {
+  started_utc: Utc;
+  ended_utc: Utc;
+  duration_ms: number | null;
+  profile_id: string;
+  outcome: 'done' | 'aborted';
+  done_reason: DoneReason | null;
+  abort_reason: AbortReason | null;
+  text: string;
+  ah: number | null;
+  wh: number | null;
+  v_start: number | null;
+  v_end: number | null;
+  soc_start: number | null;
+  ir_ohm: number | null;
+  ir_unc_ohm: number | null;
+  i_charge: number | null;
+  v_final: number | null;
+  temp_max: number | null;
+}
+
+export interface ChargeOptions {
+  /** green battery terminal or red output terminal; no default: the UI asks */
+  terminal: 'battery' | 'output';
+  /** null: the profile's C-rate within the battery's max_charge_a */
+  current_a: number | null;
+  /** an end time instead of a current (needs the controller's clock) */
+  finish_by_utc: string | null;
+  storage: boolean;
+  equalize: boolean;
+  maintain: boolean;
+}
+
+export interface ChargeRequest {
+  /** null with an inline battery (the library is unavailable) */
+  battery_id: string | null;
+  /** a battery for this charge only, when the library is unavailable */
+  battery?: BatteryInput;
+  /** null: the battery's own */
+  profile_id: string | null;
+  options: ChargeOptions;
+}
+
+export interface ChargeCheck {
+  ok: boolean;
+  /** the refusal, or what will happen */
+  message: string;
+  notes: string[];
+  plausible_cells: { min: number; max: number } | null;
+  soc: number | null;
+  first_phase: ChargePhase | null;
+  i_charge: number | null;
+  v_final: number | null;
+  term_a: number | null;
+  term_raised: boolean;
+  v_measured: number | null;
+}
+
+export interface Backstop {
+  ovp: number | null;
+  ocp: number | null;
+  max_power_w: number | null;
+  cutoff_current_a: number | null;
+  cutoff_temp_c: number | null;
+  /** settings the controller could not write to the supply (register not known yet) */
+  not_set: string[];
+}
+
+/** A session: the running one, or the last one since boot. */
+export interface Charge {
+  active: boolean;
+  /** id null: a session started with an inline battery (no library) */
+  battery: { id: string | null; name: string };
+  profile: { id: string; name: string; method: ChargeMethod };
+  options: ChargeOptions;
+  phase: ChargePhase;
+  /** the method's own word (lead cc is "bulk") */
+  phase_name: string;
+  stage: { index: number; count: number; name: string | null } | null;
+  /** the phase the session started with after "check" (precharge for a deeply discharged battery) */
+  first_phase: ChargePhase | null;
+  /** once ended: the phase it was in at the end (where an abort happened); null while it runs */
+  ended_in: ChargePhase | null;
+  outcome: ChargeOutcome;
+  done_reason: DoneReason | null;
+  abort_reason: AbortReason | null;
+  text: string;
+  started_utc: Utc;
+  elapsed_ms: number | null;
+  phase_ms: number | null;
+  v: number | null;
+  i: number | null;
+  temp: number | null;
+  ah: number | null;
+  wh: number | null;
+  soc: number | null;
+  remaining_ms: number | null;
+  ir_ohm: number | null;
+  ir_unc_ohm: number | null;
+  i_charge: number | null;
+  v_final: number | null;
+  term_a: number | null;
+  term_raised: boolean;
+  charged: boolean;
+  backstop: Backstop | null;
 }

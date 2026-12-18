@@ -1,6 +1,6 @@
 /* A modal sheet: header with title, optional "?" and close button, a scrolling body and a
    footer with the actions. On a phone it rises from the bottom; on a desktop it is centred. */
-import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon } from '../lib/icons';
 import { HelpButton } from './HelpButton';
 import { OverlayId, setDismisser, type Close } from './overlay-store';
@@ -36,6 +36,19 @@ export function Modal({ title, close, wide, footer, children, form, unsaved, hel
     setDismisser(id, () => ref.current());
     return () => setDismisser(id, null);
   }, [id]);
+  // Focus moves into the dialog when it opens (unless a field took it with autoFocus) and back
+  // to where it was when it closes, for keyboards and screen readers.
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const el = box.current;
+    if (el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
+    return () => {
+      const now = document.activeElement;
+      const lost = !now || now === document.body || !document.contains(now) || (el?.contains(now) ?? false);
+      if (before && lost && document.contains(before)) before.focus({ preventScroll: true });
+    };
+  }, []);
   return (
     <div
       className="scrim"
@@ -43,7 +56,7 @@ export function Modal({ title, close, wide, footer, children, form, unsaved, hel
         if (e.target === e.currentTarget && !holdsInput) dismiss();
       }}
     >
-      <div className={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined} data-testid={testId}>
+      <div ref={box} tabIndex={-1} className={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined} data-testid={testId}>
         <div className="mh">
           <h2>{title}</h2>
           {help ? <HelpButton topic={help} /> : null}

@@ -1,7 +1,8 @@
 /* Browser tests against the built UI and the mock device (playwright.config.ts starts
    `vite preview --mode mock`). Every screen at a phone, a tablet and a desktop size, dark and
    light, must load without console errors; then the main flows: set a voltage, a refused
-   setpoint, STOP and release, Local mode, help, and a firmware upload with the restart. Set
+   setpoint, STOP and release, Local mode, help, and a firmware upload with the restart (the
+   Battery screen's flows are in battery.spec.ts). Set
    SHOTS_DIR to keep a screenshot of every screen. */
 import { expect, test, type ConsoleMessage, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
@@ -72,7 +73,11 @@ for (const theme of THEMES) {
         await shot(page, `${size.name}-${theme}-control-chart`);
       }
 
-      for (const t of ['battery', 'automation', 'files']) {
+      await tab(page, 'battery').click();
+      await expect(page.getByTestId('bat-library')).toBeVisible();
+      await expect(page.getByText('Loading…')).toHaveCount(0);
+      await shot(page, `${size.name}-${theme}-battery`);
+      for (const t of ['automation', 'files']) {
         await tab(page, t).click();
         await expect(page.getByTestId(`placeholder-${t}`)).toBeVisible();
         await shot(page, `${size.name}-${theme}-${t}`);

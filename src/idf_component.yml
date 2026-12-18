@@ -7,3 +7,7 @@ dependencies:
   espressif/mdns: "==1.11.3"
   # WS2812 status LED over RMT. 2.5.x keeps the led_pixel_format API (3.x changed the config).
   espressif/led_strip: "==2.5.5"
+  # LittleFS on the "littlefs" partition, mounted at /data: battery library and charge sessions
+  # (PLAN 9.1). ESP-IDF 5.2 has no LittleFS of its own. 1.23.4 is the newest release; it builds
+  # with IDF 5.2.1 (its manifest asks for IDF >= 5.0).
+  joltwallet/littlefs: "==1.23.4"

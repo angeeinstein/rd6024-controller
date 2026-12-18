@@ -2,6 +2,12 @@
    shows as it is (spec: Errors). Network failures get a sentence of their own. */
 import type {
   AdminUnlock,
+  Battery,
+  BatteryInput,
+  Charge,
+  ChargeCheck,
+  ChargeRequest,
+  ChargeSession,
   DevEvent,
   Health,
   History,
@@ -12,6 +18,7 @@ import type {
   OtaStatus,
   OutputRequest,
   PresetWrite,
+  Profile,
   ScanAnswer,
   SimRequest,
   Status,
@@ -25,10 +32,13 @@ import type {
 export class ApiError extends Error {
   /** HTTP status, or 0 when the device did not answer */
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** the parsed body of the answer (e.g. the refused check of POST /api/charge/start) */
+  readonly data: unknown;
+  constructor(status: number, message: string, data: unknown = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.data = data;
   }
   /** 401: the admin PIN is needed */
   get needsAdmin(): boolean {
@@ -117,7 +127,7 @@ export async function request<T>(method: string, path: string, o: RequestOpts = 
   }
   if (!res.ok) {
     const msg = data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string' ? (data as { error: string }).error : fallbackText(res.status);
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, data);
   }
   return data as T;
 }
@@ -174,6 +184,21 @@ export const api = {
   configRestore: (cfg: unknown) => put<unknown>('/api/config', cfg, { timeoutMs: 15000 }),
   events: (limit = 100) => get<DevEvent[]>(`/api/events?limit=${limit}`),
   sim: (r: SimRequest) => post<unknown>('/api/sim', r),
+
+  chargeProfiles: () => get<{ profiles: Profile[] }>('/api/charge/profiles'),
+  batteries: () => get<{ batteries: Battery[] }>('/api/batteries'),
+  batteryAdd: (b: BatteryInput) => post<{ battery: Battery }>('/api/batteries', b),
+  batteryUpdate: (id: string, b: Partial<BatteryInput>) => put<{ battery: Battery }>(`/api/batteries/${encodeURIComponent(id)}`, b),
+  batteryDelete: (id: string) => del<unknown>(`/api/batteries/${encodeURIComponent(id)}`),
+  batterySessions: (id: string) => get<{ sessions: ChargeSession[] }>(`/api/batteries/${encodeURIComponent(id)}/sessions`),
+  /** the running session, or the last one since boot */
+  charge: () => get<{ charge: Charge | null }>('/api/charge'),
+  /** the firmware waits up to 2 s for a fresh battery reading */
+  chargeCheck: (r: ChargeRequest) => post<{ check: ChargeCheck }>('/api/charge/check', r, { timeoutMs: 10000 }),
+  /** a refused check answers 422 with {"error", "check"} (ApiError.data) */
+  chargeStart: (r: ChargeRequest) => post<{ charge: Charge }>('/api/charge/start', r, { timeoutMs: 10000 }),
+  /** always accepted, like STOP but without the latch */
+  chargeStop: () => post<{ charge: Charge | null }>('/api/charge/stop', undefined, { timeoutMs: 3000 }),
 };
 
 /** Uploads a firmware file with progress (fetch has no upload progress; XHR has). */

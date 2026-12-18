@@ -27,11 +27,19 @@
 #include <ctime>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 
+#include "battery_model.h"
 #include "cJSON.h"
+#include "charge_link.h"
+#include "charge_profile.h"
+#include "charge_session.h"
+#include "charge_store.h"
+#include "charger.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_memory_utils.h"
 #include "events.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -43,6 +51,7 @@
 #include "modbus_master.h"
 #include "pins.h"
 #include "poll_scheduler.h"
+#include "psu_charge.h"
 #include "rd_models.h"
 #include "sim_rd60xx.h"
 #include "store.h"
@@ -73,8 +82,9 @@ constexpr int64_t kSimLatencyUs = 40000; // the stock firmware answers after ~40
 // away from the Wi-Fi/LWIP tasks on core 0, so bus timing does not depend on network load.
 // Stack in internal RAM: PSRAM would be allowed (the task never writes flash), but this is the
 // timing-critical bus owner, and internal RAM is faster and is not stalled by PSRAM cache misses.
+// 8 KB: the charge engine's resume() needs about 2.5 KB of stack on top of the bus loop.
 constexpr UBaseType_t kTaskPriority = 10;
-constexpr uint32_t kTaskStack = 6144;
+constexpr uint32_t kTaskStack = 8192;
 constexpr BaseType_t kTaskCore = 1;
 constexpr int64_t kIdleWaitMaxMs = 200; // wake at least this often (link supervision)
 
@@ -161,12 +171,33 @@ rdc::History *g_history = nullptr; // under g_hist_mtx
 // ------------------------------------------------------------------------------------------------
 // The service (all under g_mtx, except the bus objects, which only the psu task touches)
 
+// The simulated battery of POST /api/sim {"load": "battery"}.
+struct SimBattery {
+    char profile_id[rdc::kProfileIdSize] = "li-ion-nmc-4v20";
+    uint16_t cells = 1;
+    float capacity_ah = 2.0f;
+    float soc = 0.3f;
+    bool probe = false;
+};
+// NVS blob "sim_batt" (store.h), format 1.
+struct SimBatteryBlob {
+    uint16_t version = 1;
+    uint16_t cells = 1;
+    char profile_id[rdc::kProfileIdSize] = "";
+    float capacity_ah = 0;
+    float soc = 0;
+    uint8_t probe = 0;
+};
+enum : uint8_t { kLoadResistor = 0, kLoadBattery = 1 };
+
+struct ChargeCtx; // the charge session (below), in PSRAM
+
 struct Service {
     // Bus objects: psu task only.
     rdcapp::EspClock clock;
     rdcapp::UartTransport uart;
     std::unique_ptr<rdc::SimRd60xx> sim;
-    std::unique_ptr<rdc::ResistiveLoad> load;
+    std::unique_ptr<rdc::LoadModel> load;
     std::unique_ptr<rdc::SimTransport> sim_transport;
     std::unique_ptr<rdc::ModbusMaster> master;
     // In simulator mode the UART stays open too, with its own master: a STOP must also reach a
@@ -184,6 +215,10 @@ struct Service {
     bool want_sim = false;
     char want_model[12] = "";
     float want_ohms = kDefaultSimOhms;
+    uint8_t sim_load = kLoadResistor;
+    uint8_t want_load = kLoadResistor;
+    SimBattery sim_batt;
+    SimBattery want_batt;
 
     // Supply knowledge.
     rdc::PollScheduler sched;
@@ -221,6 +256,17 @@ struct Service {
     int64_t last_stop_alarm_ms = -1; // rate limit of "output_on_during_stop"
 
     char preset_names[10][kPresetNameLen] = {};
+
+    // When each register group was last read successfully (the time the read was sent); -1 =
+    // never since the transport was set up. The charger counts a value only while it is fresh.
+    int64_t group_read_ms[rdc::kGroupCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    // A front-panel change since the charger's last tick (after_status_locked).
+    bool front_panel_flag = false;
+
+    ChargeCtx *chg = nullptr;
+    bool orphan_stored = false; // a stored session, but no memory for the session (refused)
+    bool orphan_erase = false;  // ... erased once the output reads off
+    int64_t orphan_stop_done_ms = -1;
 };
 
 Service *g_svc = nullptr;
@@ -622,6 +668,80 @@ void enforce_limits_locked(const char *why) {
     add_event_locked(rdc::EventLevel::warning, "setpoint_lowered", text);
 }
 
+// M0's OVP and OCP (registers 82, 83): the one write path for PUT /api/protection and the charger's
+// backstop. `against` holds the setpoints the values must cover (OVP at least V set, OCP at least
+// I set): for PUT /api/protection the ones in effect, for the charger the ones it is about to set.
+// The ceilings are the model's (OVP v_max x 62/60, OCP i_max x 1.05). Caller holds g_mtx; the model
+// is known.
+int queue_protection_locked(std::optional<float> ovp, std::optional<float> ocp, const Setpoints &against, char *err,
+                            size_t err_len) {
+    Service &s = *g_svc;
+    const Setpoints &cur = against;
+    if ((ovp && !cur.v_set) || (ocp && !cur.i_set)) {
+        snprintf(err, err_len, "The supply's setpoints are not known yet. Wait for the supply to answer, then try again.");
+        return 409;
+    }
+    char a[16], b[16];
+    std::optional<uint16_t> rovp, rocp;
+    if (ovp) {
+        const float ceiling = s.model->v_max * kOvpCeilingFactor;
+        if (!std::isfinite(*ovp) || *ovp < *cur.v_set) {
+            rdc::format_number(*ovp, a, sizeof(a));
+            rdc::format_number(*cur.v_set, b, sizeof(b));
+            snprintf(err, err_len, "OVP %s V is below the voltage setpoint of %s V.", a, b);
+            return 422;
+        }
+        if (*ovp > ceiling + 1e-4f) {
+            rdc::format_number(*ovp, a, sizeof(a));
+            rdc::format_number(ceiling, b, sizeof(b));
+            snprintf(err, err_len, "OVP %s V is above the supply's maximum of %s V.", a, b);
+            return 422;
+        }
+        rovp = rdc::encode_voltage(*s.model, *ovp);
+        if (!rovp) {
+            return encode_failed_locked("OVP", *ovp, "V", false, err, err_len);
+        }
+    }
+    if (ocp) {
+        const float ceiling = s.model->i_max * kOcpCeilingFactor;
+        if (!std::isfinite(*ocp) || *ocp < *cur.i_set) {
+            rdc::format_number(*ocp, a, sizeof(a));
+            rdc::format_number(*cur.i_set, b, sizeof(b));
+            snprintf(err, err_len, "OCP %s A is below the current setpoint of %s A.", a, b);
+            return 422;
+        }
+        if (*ocp > ceiling + 1e-5f) {
+            rdc::format_number(*ocp, a, sizeof(a));
+            rdc::format_number(ceiling, b, sizeof(b));
+            snprintf(err, err_len, "OCP %s A is above the supply's maximum of %s A.", a, b);
+            return 422;
+        }
+        rocp = rdc::encode_current(*s.model, *ocp, s.state.current_range);
+        if (!rocp) {
+            return encode_failed_locked("OCP", *ocp, "A", true, err, err_len);
+        }
+    }
+    if (!rovp && !rocp) {
+        return 200;
+    }
+    // M0 = registers 80..83 (V, I, OVP, OCP): OVP is 82, OCP 83.
+    const uint16_t kOvpReg = rdc::reg::kPresetsFirst + 2;
+    const uint16_t kOcpReg = rdc::reg::kPresetsFirst + 3;
+    int status;
+    if (rovp && rocp) {
+        const uint16_t regs[2] = {*rovp, *rocp};
+        status = queue_locked(kOvpReg, regs, 2, err, err_len);
+    } else if (rovp) {
+        status = queue_locked(kOvpReg, &*rovp, 1, err, err_len);
+    } else {
+        status = queue_locked(kOcpReg, &*rocp, 1, err, err_len);
+    }
+    if (status == 200) {
+        s.sched.refresh(GroupId::presets); // read M0 back
+    }
+    return status;
+}
+
 // --- NVS ------------------------------------------------------------------------------------------
 
 // Limits in NVS as u32 in units of 1/scale (V and A in micro, W in milli: finer than any model's
@@ -679,6 +799,8 @@ void apply_mode_locked() {
     s.sim_on = s.want_sim;
     snprintf(s.sim_model, sizeof(s.sim_model), "%s", s.want_model);
     s.sim_ohms = s.want_ohms;
+    s.sim_load = s.want_load;
+    s.sim_batt = s.want_batt;
 
     rdc::Transport *transport = nullptr;
     if (s.sim_on) {
@@ -687,8 +809,19 @@ void apply_mode_locked() {
             m = rdc::model_by_name(kDefaultSimModel);
         }
         s.sim = std::make_unique<rdc::SimRd60xx>(*m);
-        s.load = std::make_unique<rdc::ResistiveLoad>(s.sim_ohms);
+        rdc::Profile p;
+        if (s.sim_load == kLoadBattery && rdc::find_builtin_profile(s.sim_batt.profile_id, p)) {
+            // A battery model (core/battery_model.h): the charger can run end to end without hardware.
+            rdc::BatteryModelParams bp = rdc::BatteryModelParams::for_profile(p, s.sim_batt.cells, s.sim_batt.capacity_ah,
+                                                                              s.sim_batt.soc);
+            bp.probe = s.sim_batt.probe;
+            s.load = std::make_unique<rdc::BatteryModel>(bp);
+        } else {
+            s.sim_load = kLoadResistor;
+            s.load = std::make_unique<rdc::ResistiveLoad>(s.sim_ohms);
+        }
         s.sim->set_load(s.load.get());
+        s.sim->set_reg(rdc::reg::kOutput, 0); // a new simulated supply starts with its output off
         s.sim_transport = std::make_unique<rdc::SimTransport>(*s.sim, s.clock, kSimLatencyUs, kDefaultBaud);
         transport = s.sim_transport.get();
     }
@@ -706,17 +839,26 @@ void apply_mode_locked() {
         s.master = std::make_unique<rdc::ModbusMaster>(*transport, s.clock);
     }
 
-    // A different supply: nothing known about it yet. User limits and a latched STOP stay.
+    // A different supply: nothing known about it yet. User limits, a latched STOP and the owner
+    // of the output (a charge, or a resume waiting at boot) stay.
     const rdc::UserLimits user = s.guard.user_limits();
     const bool latched = s.guard.stop_latched();
+    const rdc::Source owner = s.guard.owner();
+    const bool battery_fast = s.sched.battery_fast();
     // A STOP that was released before it reached the supply must still be sent.
     const bool stopped = latched || s.sched.stop_pending();
     s.guard = rdc::Guard();
     s.guard.restore_user_limits(user);
     if (latched) {
         s.guard.stop();
+    } else if (owner != rdc::Source::manual) {
+        s.guard.take_ownership(owner);
     }
     s.sched = rdc::PollScheduler();
+    s.sched.set_battery_fast(battery_fast, now_ms());
+    for (int64_t &t : s.group_read_ms) {
+        t = -1;
+    }
     if (stopped && s.sim_on) {
         s.uart_stop_pending = true; // the old (real) supply gets its "output off" too
     }
@@ -802,23 +944,18 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
 
     // Setpoints or output changed without a write from us: someone is at the front panel.
     if (!s.wrote_since_read) {
-        char text[160] = "";
-        if (prev.output && st.output && *prev.output != *st.output) {
-            snprintf(text, sizeof(text), "The output was switched %s at the supply itself.",
-                     *st.output ? "on" : "off");
-        } else if (prev.v_set && st.v_set && std::fabs(*prev.v_set - *st.v_set) > 1e-4f) {
-            char a[16];
-            rdc::format_number(*st.v_set, a, sizeof(a));
-            snprintf(text, sizeof(text), "The voltage setpoint was changed to %s V at the supply itself.", a);
-        } else if (prev.i_set && st.i_set && std::fabs(*prev.i_set - *st.i_set) > 1e-5f) {
-            char a[16];
-            rdc::format_number(*st.i_set, a, sizeof(a));
-            snprintf(text, sizeof(text), "The current setpoint was changed to %s A at the supply itself.", a);
-        }
-        if (text[0] != '\0') {
-            // Manual mode: the UI just follows (info). An engine owning the output would abort
-            // here with an alarm (PLAN 3); engines come later.
-            add_event_locked(rdc::EventLevel::info, "front_panel_change", text);
+        const rdc::FrontPanel f = rdc::detect_front_panel(prev, st);
+        if (f.kind != rdc::PanelChange::none) {
+            // Manual mode: the UI just follows (info). An engine aborts on it at its next tick
+            // (Measurement::front_panel_change), with its own alarm, except for the output going
+            // off: that is the supply's own cut-off or protection, which the charger decides
+            // about itself (done by the supply's cut-off, or output_off).
+            const bool engine = s.guard.owner() != rdc::Source::manual;
+            if (!engine || rdc::front_panel_counts_for_engine(f.kind)) {
+                add_event_locked(engine ? rdc::EventLevel::warning : rdc::EventLevel::info, "front_panel_change",
+                                 f.text);
+                s.front_panel_flag = true;
+            }
             s.check_limits = true;
         }
     }
@@ -933,6 +1070,9 @@ void check_link_locked(int64_t now) {
     s.state_seq++;
 }
 
+void charge_poll_locked(int64_t now, bool status_read); // the charge session (below)
+void charge_write_failed_locked(int64_t now);
+
 Reply run_tx(rdc::ModbusMaster &m, const PollTx &tx) {
     if (tx.kind == PollKind::read) {
         return m.read_holding(tx.start, tx.count);
@@ -964,6 +1104,7 @@ void psu_task(void *arg) {
             master = s.master.get();
             const int64_t now = now_ms();
             check_link_locked(now);
+            charge_poll_locked(now, false); // STOP, a resume waiting, ticks without status reads
             if (master != nullptr) {
                 tx = s.sched.next(now);
                 if (tx.none()) {
@@ -996,9 +1137,12 @@ void psu_task(void *arg) {
                 s.wrote_since_read = true; // our own change, not the front panel's
             }
         }
+        bool status_read = false;
         if (tx.kind == PollKind::read && r.ok()) {
             const rdc::SupplyState prev = s.state;
             rdc::decode_block(s.model, tx.start, r.regs.data(), r.count, s.state);
+            s.group_read_ms[static_cast<size_t>(tx.group)] = t_start;
+            status_read = tx.group == GroupId::status;
             if (tx.group == GroupId::identity && s.state.model_id) {
                 update_model_locked();
             }
@@ -1025,6 +1169,11 @@ void psu_task(void *arg) {
             // Writes before this one may have succeeded after the last status read: until a fresh
             // read shows what the supply now holds, power-relevant requests are refused.
             s.fresh_read_after_ms = now;
+            // A running charge ends when the write was one of its own registers (setpoints, output,
+            // M0 OVP/OCP); a cancelled setpoint write of its own is caught by its read-back check.
+            if (tx.kind == PollKind::write && rdc::charge_relevant_write(tx.start, tx.count)) {
+                charge_write_failed_locked(now);
+            }
             add_event_locked(rdc::EventLevel::warning, "write_failed",
                              had_more ? "A write to the supply failed, so the changes queued after it were cancelled. "
                                         "Check the values and try again."
@@ -1032,7 +1181,427 @@ void psu_task(void *arg) {
         }
         s.stats = master->stats();
         check_link_locked(now);
+        charge_poll_locked(now_ms(), status_read); // the charger ticks right after a status read
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// The charge session (psu_charge.h, docs/spec/api.md "Battery charging")
+//
+// The session itself is core/charge_session (tested on the PC with the same loop): it ticks the
+// engine, writes the backstop and the setpoints, ends with a STOP write that is read back, saves
+// and resumes. Here is its ChargePort on top of the service (every call under g_mtx, from the psu
+// task, or from the charge request worker for check/start). NVS and history writes go to the
+// charge store's worker, never to the flash from here.
+
+constexpr int64_t kChargeFreshWaitMs = 2000; // a check waits this long for a fresh reading
+// No session object (no PSRAM at boot) but a stored session: refused at the first poll after this.
+constexpr int64_t kOrphanRefuseAfterMs = 1000;
+
+struct ChargeCtx {
+    rdc::ChargeSession session;
+};
+
+float v_step_locked() {
+    return g_svc->model != nullptr ? 1.0f / static_cast<float>(g_svc->model->v_div) : 0.01f;
+}
+
+float i_step_locked() {
+    const std::optional<uint16_t> d =
+        g_svc->model != nullptr ? rdc::current_divisor(*g_svc->model, g_svc->state.current_range) : std::nullopt;
+    return d ? 1.0f / static_cast<float>(*d) : 0.01f;
+}
+
+rdc::LinkSnapshot snapshot_locked(int64_t now) {
+    const Service &s = *g_svc;
+    rdc::LinkSnapshot snap;
+    snap.state = &s.state;
+    snap.link = s.sched.link(now);
+    snap.now_ms = now;
+    const int64_t st = s.group_read_ms[static_cast<size_t>(GroupId::status)];
+    const int64_t bt = s.group_read_ms[static_cast<size_t>(GroupId::battery)];
+    if (st >= 0) {
+        snap.status_read_ms = st;
+    }
+    if (bt >= 0) {
+        snap.battery_read_ms = bt;
+    }
+    snap.front_panel_change = s.front_panel_flag;
+    return snap;
+}
+
+// "Output off" as the scheduler's STOP write: ahead of everything, retried until the supply
+// confirms it (an ordinary write is dropped after 3 tries). The guard's STOP latch is not set.
+void stop_write_locked() {
+    Service &s = *g_svc;
+    s.sched.request_stop();
+    clear_pending_locked();
+    Setpoints off;
+    off.on = false;
+    s.pending.accept(off);
+    s.state_seq++;
+    wake_task();
+}
+
+class ServicePort final : public rdc::ChargePort {
+ public:
+    Setpoints current() override { return current_locked(); }
+    float v_step() override { return v_step_locked(); }
+    float i_step() override { return i_step_locked(); }
+    bool writes_outstanding() override {
+        const Service &s = *g_svc;
+        return s.sched.pending_writes() > 0 || s.sched.write_in_flight() || !s.pending.empty();
+    }
+    int set_setpoints(const Setpoints &sp, char *why, size_t len) override {
+        Service &s = *g_svc;
+        Setpoints n = sp;
+        normalize_to_registers_locked(n);
+        const rdc::Decision d = s.guard.check(rdc::Source::charger, n, current_locked());
+        if (!d.ok()) {
+            snprintf(why, len, "%s", d.text());
+            return d.http();
+        }
+        return queue_setpoints_locked(d.setpoints, why, len);
+    }
+    int set_protection(std::optional<float> ovp, std::optional<float> ocp, const Setpoints &against, char *why,
+                       size_t len) override {
+        if (g_svc->model == nullptr) {
+            snprintf(why, len, "the model is not known.");
+            return 409;
+        }
+        return queue_protection_locked(ovp, ocp, against, why, len);
+    }
+    bool model_known() override { return g_svc->model != nullptr; }
+    float ovp_ceiling() override { return rdc::ovp_ceiling(*g_svc->model); }
+    float ocp_ceiling() override { return rdc::ocp_ceiling(*g_svc->model); }
+    void stop_write() override { stop_write_locked(); }
+    bool stop_write_pending() override { return g_svc->sched.stop_pending(); }
+    void latch_stop() override {
+        // As the STOP button (applied at once: this runs under g_mtx).
+        g_stop_src.store(PSU_SRC_SYSTEM);
+        g_stop_req.store(true);
+        apply_pending_stop_locked();
+        wake_task();
+    }
+    void release_output() override {
+        g_svc->guard.release_ownership(rdc::Source::charger);
+        g_svc->state_seq++;
+    }
+    void battery_fast(bool on) override { g_svc->sched.set_battery_fast(on, now_ms()); }
+    void event(rdc::EventLevel level, const char *name, const char *text) override {
+        add_event_locked(level, name, text);
+    }
+    void save(const rdc::SessionState &state, const rdc::SessionMeta &meta) override { charge_store_save(state, meta); }
+    bool save_committed() override { return charge_store_committed(); }
+    void erase() override { charge_store_erase(); }
+    void history(const char *battery_id, const rdc::SessionSummary &summary) override {
+        charge_store_session(battery_id, summary);
+    }
+    int64_t unix_ms() override { return time_unix_ms(); }
+};
+
+ServicePort g_port;
+
+// Every loop of the psu task (and after each transaction): the session's STOP check, resume,
+// ticks, end confirmation and protection restore.
+void charge_poll_locked(int64_t now, bool status_read) {
+    Service &s = *g_svc;
+    if (s.orphan_stored) {
+        // A stored session, but no memory for the session at boot: refused like any other resume.
+        if (now < kOrphanRefuseAfterMs) {
+            return;
+        }
+        s.orphan_stored = false;
+        add_event_locked(rdc::EventLevel::alarm, "charge_resume_refused",
+                         "The charge was not resumed: the controller has no memory for the charge engine.");
+        const Setpoints cur = current_locked();
+        if (!cur.on || *cur.on) {
+            stop_write_locked();
+        }
+        s.guard.release_ownership(rdc::Source::charger);
+        // The stored session stays until a status read shows the output off (a reboot before
+        // that refuses it again and switches off).
+        s.orphan_erase = true;
+        s.orphan_stop_done_ms = -1;
+        return;
+    }
+    if (s.orphan_erase) {
+        const int64_t st = s.group_read_ms[static_cast<size_t>(GroupId::status)];
+        if (s.sched.stop_pending()) {
+            s.orphan_stop_done_ms = -1;
+        } else if (s.orphan_stop_done_ms < 0) {
+            s.orphan_stop_done_ms = now;
+        } else if (st > s.orphan_stop_done_ms && s.state.output && !*s.state.output) {
+            s.orphan_erase = false;
+            charge_store_erase();
+        }
+    }
+    if (s.chg == nullptr) {
+        return;
+    }
+    ChargeCtx &x = *s.chg;
+    const rdc::ChargeSession::Mode before = x.session.mode();
+    const int64_t elapsed = x.session.charger().status().elapsed_ms;
+    x.session.poll(g_port, snapshot_locked(now), s.guard.owner() == rdc::Source::charger, status_read);
+    s.front_panel_flag = false; // the session keeps it until its next tick
+    if (x.session.mode() != before || x.session.charger().status().elapsed_ms != elapsed) {
+        s.state_seq++;
+    }
+}
+
+void charge_write_failed_locked(int64_t now) {
+    if (g_svc->chg != nullptr) {
+        g_svc->chg->session.write_failed(g_port, now);
+    }
+}
+
+// PUT /api/limits and a configuration restore that lower a limit in force during a charge: the
+// session ends (before the lowered setpoints are queued). A refused request, a raise, a removed or
+// an unchanged limit leave it running.
+void abort_charge_for_limits_locked(bool lowered) {
+    Service &s = *g_svc;
+    if (lowered && s.chg != nullptr && (s.chg->session.running() ||
+                             s.chg->session.mode() == rdc::ChargeSession::Mode::resume_pending)) {
+        s.chg->session.abort(g_port, now_ms(), rdc::AbortReason::external,
+                             "The limits were changed during the charge; it stopped.");
+        s.state_seq++;
+    }
+}
+
+// The 409 reasons of check and start (api.md). `output_too`: also the output state (checked after
+// the wait for a fresh reading, so an "output off" sent just before the check can land first).
+// Caller holds g_mtx.
+bool charge_ready_locked(char *err, size_t len, bool output_too) {
+    Service &s = *g_svc;
+    if (s.chg == nullptr) {
+        snprintf(err, len, "Charging is not available: the controller has no memory for it.");
+        return false;
+    }
+    if (s.chg->session.owns_output()) {
+        snprintf(err, len, s.chg->session.mode() == rdc::ChargeSession::Mode::ending
+                               ? "The last charge is still ending (waiting for the supply to confirm its output is off)."
+                               : "A charge is running. Stop it first.");
+        return false;
+    }
+    if (s.guard.local()) {
+        snprintf(err, len, "Local mode is on: the front panel is in use. Switch to Remote first.");
+        return false;
+    }
+    if (s.guard.stop_latched() || g_stop_req.load()) {
+        snprintf(err, len, "STOP is active. Release STOP first.");
+        return false;
+    }
+    if (s.guard.owner() != rdc::Source::manual) {
+        snprintf(err, len, "The output is controlled by another source. Stop it first.");
+        return false;
+    }
+    if (s.model == nullptr) {
+        no_model_text_locked(err, len);
+        return false;
+    }
+    if (!require_link_ok_locked(err, len)) {
+        return false;
+    }
+    if (!output_too) {
+        return true;
+    }
+    const Setpoints cur = current_locked();
+    if (!cur.on) {
+        snprintf(err, len, "The supply has not reported its output state yet. Try again in a moment.");
+        return false;
+    }
+    if (*cur.on || s.sched.pending_writes() > 0 || s.sched.write_in_flight()) {
+        snprintf(err, len, *cur.on ? "The output is on. Switch it off first: the check needs the battery at rest."
+                                   : "Writes to the supply are still on their way. Try again in a moment.");
+        return false;
+    }
+    return true;
+}
+
+// What <charge> needs, copied under the lock.
+struct ChargeView {
+    bool present = false;
+    rdc::SessionMeta meta;
+    char profile_id[rdc::kProfileIdSize] = "";
+    char profile_name[rdc::kProfileNameSize] = "";
+    char stage_name[rdc::kStageNameSize] = "";
+    rdc::ChargeMethod method = rdc::ChargeMethod::cccv;
+    rdc::ChargeStatus st;
+    int64_t start_unix_ms = 0;
+    std::optional<float> v, i;
+    rdc::Backstop backstop;
+    bool have_backstop = false;
+    uint8_t not_set = 0;
+};
+
+void charge_view_locked(ChargeView &v) {
+    const rdc::ChargeSession &x = g_svc->chg->session;
+    v.present = true;
+    v.meta = x.meta();
+    const rdc::Profile &p = x.charger().profile();
+    snprintf(v.profile_id, sizeof(v.profile_id), "%s", p.id);
+    snprintf(v.profile_name, sizeof(v.profile_name), "%s", p.name);
+    v.method = p.method;
+    v.st = x.charger().status();
+    if (p.method == rdc::ChargeMethod::stages && v.st.stage_index < p.stages.count) {
+        snprintf(v.stage_name, sizeof(v.stage_name), "%s", p.stages.list[v.st.stage_index].name);
+    }
+    v.start_unix_ms = x.running() ? x.meta().tracker.start_unix_ms() : x.start_unix_ms();
+    v.v = x.last_v(); // null once the session ended (api.md)
+    v.i = x.last_i();
+    v.backstop = x.backstop();
+    v.have_backstop = x.have_backstop();
+    v.not_set = x.not_set();
+}
+
+void add_opt(cJSON *o, const char *key, const std::optional<float> &v, int decimals) {
+    add_num(o, key, v && std::isfinite(*v) ? v : std::nullopt, decimals);
+}
+
+void add_utc(cJSON *o, const char *key, int64_t unix_ms) {
+    char iso[32];
+    if (unix_ms > 0 && time_format_iso(unix_ms, iso, sizeof(iso))) {
+        cJSON_AddStringToObject(o, key, iso);
+    } else {
+        cJSON_AddNullToObject(o, key);
+    }
+}
+
+cJSON *charge_options_object(const rdc::RequestEcho &o) {
+    cJSON *x = cJSON_CreateObject();
+    cJSON_AddStringToObject(x, "terminal", o.terminal == rdc::Terminal::battery ? "battery" : "output");
+    add_opt(x, "current_a", o.current_a, 3);
+    add_utc(x, "finish_by_utc", o.finish_by_unix_ms);
+    cJSON_AddBoolToObject(x, "storage", o.storage);
+    cJSON_AddBoolToObject(x, "equalize", o.equalize);
+    cJSON_AddBoolToObject(x, "maintain", o.maintain);
+    return x;
+}
+
+void add_phase(cJSON *o, const char *key, rdc::ChargePhase p) {
+    if (p != rdc::ChargePhase::idle) {
+        cJSON_AddStringToObject(o, key, rdc::phase_key(p));
+    } else {
+        cJSON_AddNullToObject(o, key);
+    }
+}
+
+// <charge> (api.md).
+cJSON *charge_object(const ChargeView &v) {
+    const rdc::ChargeStatus &st = v.st;
+    const bool running = st.outcome == rdc::ChargeOutcome::running;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "active", running);
+    cJSON *b = cJSON_AddObjectToObject(o, "battery");
+    if (v.meta.battery_id[0] != '\0') {
+        cJSON_AddStringToObject(b, "id", v.meta.battery_id);
+    } else {
+        cJSON_AddNullToObject(b, "id");
+    }
+    cJSON_AddStringToObject(b, "name", v.meta.battery_name);
+    cJSON *p = cJSON_AddObjectToObject(o, "profile");
+    cJSON_AddStringToObject(p, "id", v.profile_id);
+    cJSON_AddStringToObject(p, "name", v.profile_name);
+    cJSON_AddStringToObject(p, "method", rdc::method_name(v.method));
+    cJSON_AddItemToObject(o, "options", charge_options_object(v.meta.echo()));
+    cJSON_AddStringToObject(o, "phase", rdc::phase_key(st.phase));
+    cJSON_AddStringToObject(o, "phase_name", rdc::phase_name(st.phase, v.method));
+    add_phase(o, "first_phase", st.first_phase);
+    add_phase(o, "ended_in", running ? rdc::ChargePhase::idle : st.ended_in);
+    if (v.method == rdc::ChargeMethod::stages && st.stage_count > 0) {
+        cJSON *sg = cJSON_AddObjectToObject(o, "stage");
+        cJSON_AddNumberToObject(sg, "index", st.stage_index);
+        cJSON_AddNumberToObject(sg, "count", st.stage_count);
+        cJSON_AddStringToObject(sg, "name", v.stage_name);
+    } else {
+        cJSON_AddNullToObject(o, "stage");
+    }
+    cJSON_AddStringToObject(o, "outcome", rdc::outcome_key(st.outcome));
+    if (st.done != rdc::DoneReason::none) {
+        cJSON_AddStringToObject(o, "done_reason", rdc::done_reason_name(st.done));
+    } else {
+        cJSON_AddNullToObject(o, "done_reason");
+    }
+    if (st.abort != rdc::AbortReason::none) {
+        cJSON_AddStringToObject(o, "abort_reason", rdc::abort_reason_name(st.abort));
+    } else {
+        cJSON_AddNullToObject(o, "abort_reason");
+    }
+    cJSON_AddStringToObject(o, "text", st.text);
+    // The start on the wall clock; set later than the start, it follows from the elapsed time.
+    int64_t start = v.start_unix_ms;
+    const int64_t unix_now = time_unix_ms();
+    if (start <= 0 && unix_now > 0 && running) {
+        start = unix_now - st.elapsed_ms;
+    }
+    add_utc(o, "started_utc", start);
+    cJSON_AddNumberToObject(o, "elapsed_ms", static_cast<double>(st.elapsed_ms));
+    cJSON_AddNumberToObject(o, "phase_ms", static_cast<double>(st.phase_ms));
+    // An ended session: v, i, temp and remaining_ms are null (the output is off); ah, wh, soc and
+    // ir_ohm keep their last values.
+    add_opt(o, "v", running ? v.v : std::nullopt, 3);
+    add_opt(o, "i", running ? v.i : std::nullopt, 3);
+    add_opt(o, "temp", running ? st.temp_c : std::nullopt, 1);
+    cJSON_AddNumberToObject(o, "ah", round_to(st.ah, 3));
+    cJSON_AddNumberToObject(o, "wh", round_to(st.wh, 2));
+    add_opt(o, "soc", st.soc, 3);
+    if (running && st.remaining_ms) {
+        cJSON_AddNumberToObject(o, "remaining_ms", static_cast<double>(*st.remaining_ms));
+    } else {
+        cJSON_AddNullToObject(o, "remaining_ms");
+    }
+    add_opt(o, "ir_ohm", st.ir_ohm, 4);
+    add_opt(o, "ir_unc_ohm", st.ir_ohm ? st.ir_uncertainty_ohm : std::nullopt, 4);
+    add_opt(o, "i_charge", st.i_charge_a > 0 ? std::optional<float>(st.i_charge_a) : std::nullopt, 3);
+    add_opt(o, "v_final", st.v_final_v > 0 ? std::optional<float>(st.v_final_v) : std::nullopt, 3);
+    add_opt(o, "term_a", st.term_a > 0 ? std::optional<float>(st.term_a) : std::nullopt, 3);
+    cJSON_AddBoolToObject(o, "term_raised", st.term_raised);
+    cJSON_AddBoolToObject(o, "charged", st.charged);
+    if (v.have_backstop) {
+        cJSON *bs = cJSON_AddObjectToObject(o, "backstop");
+        add_opt(bs, "ovp", v.backstop.ovp_v > 0 ? std::optional<float>(v.backstop.ovp_v) : std::nullopt, 2);
+        add_opt(bs, "ocp", v.backstop.ocp_a > 0 ? std::optional<float>(v.backstop.ocp_a) : std::nullopt, 3);
+        add_opt(bs, "max_power_w",
+                v.backstop.max_power_w > 0 ? std::optional<float>(v.backstop.max_power_w) : std::nullopt, 1);
+        // null: the supply's lowest value (float, trickle, nickel, the output terminal).
+        add_opt(bs, "cutoff_current_a", v.backstop.cutoff_current_a, 3);
+        add_opt(bs, "cutoff_temp_c", v.backstop.cutoff_temp_c, 1);
+        cJSON *ns = cJSON_AddArrayToObject(bs, "not_set");
+        const char *names[3];
+        const size_t n = rdc::backstop_not_set_names(v.not_set, names, 3);
+        for (size_t k = 0; k < n; k++) {
+            cJSON_AddItemToArray(ns, cJSON_CreateString(names[k]));
+        }
+    } else {
+        cJSON_AddNullToObject(o, "backstop");
+    }
+    return o;
+}
+
+// <check> (api.md, from CheckResult).
+cJSON *check_object(const rdc::CheckResult &r, const std::optional<float> &v_measured) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", r.ok);
+    cJSON_AddStringToObject(o, "message", r.message);
+    cJSON *notes = cJSON_AddArrayToObject(o, "notes");
+    for (size_t k = 0; k < r.note_count && k < r.notes.size(); k++) {
+        cJSON_AddItemToArray(notes, cJSON_CreateString(r.notes[k].data()));
+    }
+    if (!r.plausible.empty() && v_measured) {
+        cJSON *pc = cJSON_AddObjectToObject(o, "plausible_cells");
+        cJSON_AddNumberToObject(pc, "min", r.plausible.min);
+        cJSON_AddNumberToObject(pc, "max", r.plausible.max);
+    } else {
+        cJSON_AddNullToObject(o, "plausible_cells");
+    }
+    add_opt(o, "soc", r.soc, 3);
+    add_phase(o, "first_phase", r.first_phase);
+    add_opt(o, "i_charge", r.i_charge_a > 0 ? std::optional<float>(r.i_charge_a) : std::nullopt, 3);
+    add_opt(o, "v_final", r.v_final_v > 0 ? std::optional<float>(r.v_final_v) : std::nullopt, 3);
+    add_opt(o, "term_a", r.term_a > 0 ? std::optional<float>(r.term_a) : std::nullopt, 3);
+    cJSON_AddBoolToObject(o, "term_raised", r.term_raised);
+    add_opt(o, "v_measured", v_measured, 3);
+    return o;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1059,6 +1628,7 @@ struct Snap {
     uint32_t baud = 0;
     float rate_hz = 0;
     char names[10][kPresetNameLen] = {};
+    ChargeView charge; // present only while a session runs (state.charge)
 };
 
 // Caller holds g_mtx.
@@ -1084,10 +1654,19 @@ void snap_locked(Snap &o) {
     o.baud = s.sim_on ? kDefaultBaud : s.baud;
     o.rate_hz = s.sched.effective_status_hz();
     memcpy(o.names, s.preset_names, sizeof(o.names));
+    // state.charge: the running session; while it ends (until the output is read back off) the
+    // ended session; then null.
+    if (s.chg != nullptr && (s.chg->session.running() || s.chg->session.mode() == rdc::ChargeSession::Mode::ending) &&
+        s.chg->session.any()) {
+        charge_view_locked(o.charge);
+    }
 }
 
-std::unique_ptr<Snap> take_snap() {
-    std::unique_ptr<Snap> s(new Snap());
+ext_ptr<Snap> take_snap() {
+    ext_ptr<Snap> s = ext_new<Snap>();
+    if (!s) {
+        abort(); // out of memory, as plain `new` was before
+    }
     if (g_svc == nullptr) {
         s->stop_latched = g_stop_req.load();
         return s;
@@ -1130,6 +1709,11 @@ void status_members(cJSON *o, const Snap &s) {
     cJSON_AddStringToObject(o, "owner", rdc::source_name(s.owner));
     cJSON_AddBoolToObject(o, "stop_latched", s.stop_latched);
     cJSON_AddBoolToObject(o, "local", s.local);
+    if (s.charge.present) {
+        cJSON_AddItemToObject(o, "charge", charge_object(s.charge));
+    } else {
+        cJSON_AddNullToObject(o, "charge");
+    }
 }
 
 void add_limits(cJSON *o, const char *key, const rdc::Limits &l, bool known) {
@@ -1258,6 +1842,23 @@ bool psu_service_start(void) {
     }
     const uint32_t mohm = store_get_u32(kNsPsu, "sim_mohm", 0);
     s->want_ohms = mohm > 0 ? static_cast<float>(mohm) / 1000.0f : kDefaultSimOhms;
+    s->want_load = store_get_u8(kNsPsu, "sim_load", kLoadResistor) == kLoadBattery ? kLoadBattery : kLoadResistor;
+    {
+        SimBatteryBlob b;
+        size_t len = sizeof(b);
+        rdc::Profile p;
+        if (store_get_blob(kNsPsu, "sim_batt", &b, &len) && len == sizeof(b) && b.version == 1 &&
+            b.profile_id[sizeof(b.profile_id) - 1] == '\0' && rdc::find_builtin_profile(b.profile_id, p) &&
+            b.cells >= 1 && b.cells <= 64 && b.capacity_ah > 0 && b.soc >= 0 && b.soc <= 1) {
+            snprintf(s->want_batt.profile_id, sizeof(s->want_batt.profile_id), "%s", b.profile_id);
+            s->want_batt.cells = b.cells;
+            s->want_batt.capacity_ah = b.capacity_ah;
+            s->want_batt.soc = b.soc;
+            s->want_batt.probe = b.probe != 0;
+        } else if (s->want_load == kLoadBattery) {
+            s->want_load = kLoadResistor;
+        }
+    }
     s->guard.restore_user_limits(load_user_limits());
     for (int n = 1; n <= 9; n++) {
         char key[12];
@@ -1277,6 +1878,50 @@ bool psu_service_start(void) {
             g_history = new rdc::History(kChannelCount, 1500, kHistoryDtMs);
         }
     }
+
+    // The charge session: the engine is several KB, so it lives in PSRAM (CLAUDE.md: internal RAM
+    // is the real limit). Without it the controller runs, only charging is refused.
+    {
+        // A session stored before a reboot: the charger owns the output until the resume rule has
+        // decided (wall clock, fresh readings), so nobody else changes it meanwhile.
+        rdc::SessionState *saved = static_cast<rdc::SessionState *>(mem_alloc_ext(sizeof(rdc::SessionState)));
+        ChargeMeta *meta = static_cast<ChargeMeta *>(mem_alloc_ext(sizeof(ChargeMeta)));
+        char why[160] = "";
+        StoredSession stored = StoredSession::none;
+        if (saved != nullptr && meta != nullptr) {
+            new (saved) rdc::SessionState();
+            new (meta) ChargeMeta();
+            stored = charge_store_load(saved, meta, why, sizeof(why));
+        } else {
+            size_t n = 0;
+            stored = store_blob_size("charger", "state", &n) || store_blob_size("charger", "meta", &n)
+                         ? StoredSession::invalid
+                         : StoredSession::none;
+            snprintf(why, sizeof(why), "The charge was not resumed: the controller has no memory for it.");
+        }
+        if (void *mem = mem_calloc_ext(1, sizeof(ChargeCtx))) {
+            s->chg = new (mem) ChargeCtx();
+            if (stored == StoredSession::valid) {
+                s->chg->session.stored(saved, meta, nullptr);
+            } else if (stored == StoredSession::invalid) {
+                s->chg->session.stored(nullptr, nullptr, why);
+            }
+        } else {
+            ESP_LOGW(TAG, "no memory for the charge engine: charging is not available");
+        }
+        if (stored != StoredSession::none) {
+            s->guard.take_ownership(rdc::Source::charger);
+            s->sched.set_battery_fast(true, 0);
+            ESP_LOGI(TAG, "a charge session was stored before the reboot: deciding whether it resumes");
+        }
+        free(saved);
+        free(meta);
+        // No session object for a stored session: still refused like any resume, with the output
+        // off (charge_poll_locked).
+        s->orphan_stored = s->chg == nullptr && stored != StoredSession::none;
+    }
+    ESP_LOGI(TAG, "charge engine %u B in %s", static_cast<unsigned>(sizeof(ChargeCtx)),
+             s->chg != nullptr && esp_ptr_external_ram(s->chg) ? "PSRAM" : "not allocated");
 
     {
         Lock lock;
@@ -1315,19 +1960,19 @@ void psu_service_brief(psu_brief_t *out) {
 }
 
 int psu_service_status_json(char *buf, size_t len) {
-    std::unique_ptr<Snap> s = take_snap();
+    ext_ptr<Snap> s = take_snap();
     cJSON *o = cJSON_CreateObject();
     status_members(o, *s);
     return print_into(o, buf, len);
 }
 
 int psu_service_state_json(char *buf, size_t len) {
-    std::unique_ptr<Snap> s = take_snap();
+    ext_ptr<Snap> s = take_snap();
     return print_into(state_object(*s), buf, len);
 }
 
 int psu_service_supply_json(char *buf, size_t len) {
-    std::unique_ptr<Snap> sp = take_snap();
+    ext_ptr<Snap> sp = take_snap();
     const Snap &s = *sp;
     cJSON *o = cJSON_CreateObject();
     cJSON *info = cJSON_AddObjectToObject(o, "info");
@@ -1416,7 +2061,7 @@ int psu_service_supply_json(char *buf, size_t len) {
 }
 
 int psu_service_limits_json(char *buf, size_t len) {
-    std::unique_ptr<Snap> sp = take_snap();
+    ext_ptr<Snap> sp = take_snap();
     const Snap &s = *sp;
     cJSON *o = cJSON_CreateObject();
     if (s.hw_known) {
@@ -1629,7 +2274,7 @@ int psu_service_events(int limit, psu_write_fn write, void *ctx) {
 
 int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_t resp_len, char *err,
                            size_t err_len) {
-    (void)src; // every web/benchlink request is "manual" until ownership by source exists
+    // Every web/benchlink request is "manual" until ownership by source exists; src names it.
     cJSON *o = parse_object(body, err, err_len);
     if (o == nullptr) {
         return 400;
@@ -1662,7 +2307,21 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
         Service &s = *g_svc;
         const bool off_only = !req.v_set && !req.i_set && req.on && !*req.on;
         int status;
-        if (!off_only && s.model == nullptr && s.state.model_id) {
+        if (off_only && s.guard.owner() != rdc::Source::manual) {
+            // Switching the output off always passes (api.md), also while an engine owns the
+            // output: it ends that engine's session, with the output off.
+            const int64_t now = now_ms();
+            char text[120];
+            snprintf(text, sizeof(text), "The output was switched off from %s; the charge is stopped.",
+                     source_phrase(src));
+            if (s.chg != nullptr && s.chg->session.owns_output()) {
+                // Ends the session; its "off" goes out as a STOP write and is read back.
+                s.chg->session.abort(g_port, now, rdc::AbortReason::stop, text);
+            } else {
+                stop_write_locked();
+            }
+            status = 200;
+        } else if (!off_only && s.model == nullptr && s.state.model_id) {
             no_model_text_locked(err, err_len); // a known id that is not in the table
             status = 409;
         } else if (!off_only && !require_link_ok_locked(err, err_len)) {
@@ -1684,7 +2343,7 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
         }
         s.state_seq++;
     }
-    std::unique_ptr<Snap> sp = take_snap();
+    ext_ptr<Snap> sp = take_snap();
     cJSON *r = cJSON_CreateObject();
     cJSON_AddItemToObject(r, "state", state_object(*sp));
     if (print_into(r, resp, resp_len) < 0) {
@@ -1811,68 +2470,18 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
     if (!require_link_ok_locked(err, err_len)) {
         return 409;
     }
-    // Compared with the setpoints in effect, including accepted writes not read back yet.
-    const Setpoints cur = current_locked();
-    if ((ovp && !cur.v_set) || (ocp && !cur.i_set)) {
-        snprintf(err, err_len, "The supply's setpoints are not known yet. Wait for the supply to answer, then try again.");
+    if (s.guard.owner() != rdc::Source::manual) {
+        // The charger sets OVP and OCP as its backstop (docs/spec/charging.md).
+        snprintf(err, err_len, "The output is controlled by %s, which sets OVP and OCP itself. Stop it first.",
+                 s.guard.owner() == rdc::Source::charger ? "the charger" : "another source");
         return 409;
     }
-    char a[16], b[16];
-    std::optional<uint16_t> rovp, rocp;
-    if (ovp) {
-        const float ceiling = s.model->v_max * kOvpCeilingFactor;
-        if (!std::isfinite(*ovp) || *ovp < *cur.v_set) {
-            rdc::format_number(*ovp, a, sizeof(a));
-            rdc::format_number(*cur.v_set, b, sizeof(b));
-            snprintf(err, err_len, "OVP %s V is below the voltage setpoint of %s V.", a, b);
-            return 422;
-        }
-        if (*ovp > ceiling + 1e-4f) {
-            rdc::format_number(*ovp, a, sizeof(a));
-            rdc::format_number(ceiling, b, sizeof(b));
-            snprintf(err, err_len, "OVP %s V is above the supply's maximum of %s V.", a, b);
-            return 422;
-        }
-        rovp = rdc::encode_voltage(*s.model, *ovp);
-        if (!rovp) {
-            return encode_failed_locked("OVP", *ovp, "V", false, err, err_len);
-        }
-    }
-    if (ocp) {
-        const float ceiling = s.model->i_max * kOcpCeilingFactor;
-        if (!std::isfinite(*ocp) || *ocp < *cur.i_set) {
-            rdc::format_number(*ocp, a, sizeof(a));
-            rdc::format_number(*cur.i_set, b, sizeof(b));
-            snprintf(err, err_len, "OCP %s A is below the current setpoint of %s A.", a, b);
-            return 422;
-        }
-        if (*ocp > ceiling + 1e-5f) {
-            rdc::format_number(*ocp, a, sizeof(a));
-            rdc::format_number(ceiling, b, sizeof(b));
-            snprintf(err, err_len, "OCP %s A is above the supply's maximum of %s A.", a, b);
-            return 422;
-        }
-        rocp = rdc::encode_current(*s.model, *ocp, s.state.current_range);
-        if (!rocp) {
-            return encode_failed_locked("OCP", *ocp, "A", true, err, err_len);
-        }
-    }
-    // M0 = registers 80..83 (V, I, OVP, OCP): OVP is 82, OCP 83.
-    const uint16_t kOvpReg = rdc::reg::kPresetsFirst + 2;
-    const uint16_t kOcpReg = rdc::reg::kPresetsFirst + 3;
-    int status;
-    if (rovp && rocp) {
-        const uint16_t regs[2] = {*rovp, *rocp};
-        status = queue_locked(kOvpReg, regs, 2, err, err_len);
-    } else if (rovp) {
-        status = queue_locked(kOvpReg, &*rovp, 1, err, err_len);
-    } else {
-        status = queue_locked(kOcpReg, &*rocp, 1, err, err_len);
-    }
+    // Compared with the setpoints in effect, including accepted writes not read back yet.
+    const int status = queue_protection_locked(ovp, ocp, current_locked(), err, err_len);
     if (status != 200) {
         return status;
     }
-    s.sched.refresh_all(); // read M0 back
+    char a[16], b[16];
     char text[120];
     if (ovp && ocp) {
         rdc::format_number(*ovp, a, sizeof(a));
@@ -2200,11 +2809,16 @@ int psu_service_limits_put(psu_source_t src, const char *body, char *err, size_t
     {
         Lock lock;
         Service &s = *g_svc;
+        const rdc::Limits before = s.guard.limits();
         const rdc::Decision d = s.guard.set_limits(v, i, p, current_locked());
         if (!d.ok()) {
-            snprintf(err, err_len, "%s", d.text());
+            snprintf(err, err_len, "%s", d.text()); // refused: the charge goes on
             return d.http();
         }
+        // Lower limits would lower the setpoints behind the charge engine's back: the session ends
+        // first (its "off" goes out as a STOP write), then the lowered setpoints are queued.
+        abort_charge_for_limits_locked(rdc::limits_lowered(before, s.guard.limits()) || d.setpoints.v_set ||
+                                       d.setpoints.i_set);
         if (clear_v || clear_i || clear_p) {
             // Removing a limit only raises the limit in force, so no setpoint has to be lowered.
             rdc::UserLimits u = s.guard.user_limits();
@@ -2244,26 +2858,81 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
     const cJSON *en = cJSON_GetObjectItemCaseSensitive(o, "enabled");
     const cJSON *model = cJSON_GetObjectItemCaseSensitive(o, "model");
     const cJSON *ohms = cJSON_GetObjectItemCaseSensitive(o, "load_ohms");
+    const cJSON *load_kind = cJSON_GetObjectItemCaseSensitive(o, "load");
+    const cJSON *batt = cJSON_GetObjectItemCaseSensitive(o, "battery");
     if (!cJSON_IsBool(en)) {
         cJSON_Delete(o);
-        snprintf(err, err_len, "Send {\"enabled\": true} or {\"enabled\": false}.");
+        snprintf(err, err_len, "Say whether the simulator is to be on or off (true or false).");
         return 400;
     }
     const bool enabled = cJSON_IsTrue(en) != 0;
     char model_name[12];
     float load = kDefaultSimOhms;
+    uint8_t load_type = kLoadResistor;
+    SimBattery sb;
     if (g_svc != nullptr) {
         Lock lock;
         snprintf(model_name, sizeof(model_name), "%s", g_svc->want_model);
         load = g_svc->want_ohms;
+        load_type = g_svc->want_load;
+        sb = g_svc->want_batt;
     } else {
         snprintf(model_name, sizeof(model_name), "%s", kDefaultSimModel);
+    }
+    // "load": "resistor" (load_ohms) or "battery" (core/battery_model, api.md "The simulator with a
+    // battery"). A missing "load" keeps the current choice.
+    if (load_kind != nullptr && !cJSON_IsNull(load_kind)) {
+        if (cJSON_IsString(load_kind) && strcmp(load_kind->valuestring, "resistor") == 0) {
+            load_type = kLoadResistor;
+        } else if (cJSON_IsString(load_kind) && strcmp(load_kind->valuestring, "battery") == 0) {
+            load_type = kLoadBattery;
+        } else {
+            cJSON_Delete(o);
+            snprintf(err, err_len, "The simulated load must be a resistor or a battery.");
+            return 422;
+        }
+    }
+    if (batt != nullptr && !cJSON_IsNull(batt)) {
+        if (!cJSON_IsObject(batt)) {
+            cJSON_Delete(o);
+            snprintf(err, err_len, "The simulated battery needs its charge profile, number of cells, capacity, state of charge and whether the probe is on it.");
+            return 422;
+        }
+        const cJSON *pid = cJSON_GetObjectItemCaseSensitive(batt, "profile_id");
+        const cJSON *cells = cJSON_GetObjectItemCaseSensitive(batt, "cells");
+        const cJSON *cap = cJSON_GetObjectItemCaseSensitive(batt, "capacity_ah");
+        const cJSON *soc = cJSON_GetObjectItemCaseSensitive(batt, "soc");
+        const cJSON *probe = cJSON_GetObjectItemCaseSensitive(batt, "temp_probe");
+        rdc::Profile p;
+        const char *bad = nullptr;
+        if (!cJSON_IsString(pid) || !rdc::find_builtin_profile(pid->valuestring, p)) {
+            bad = "The simulated battery's charge profile must be one of the built-in profiles.";
+        } else if (!cJSON_IsNumber(cells) || cells->valuedouble != std::floor(cells->valuedouble) ||
+                   cells->valuedouble < 1 || cells->valuedouble > 64) {
+            bad = "The simulated battery's number of cells in series must be a whole number from 1 to 64.";
+        } else if (!cJSON_IsNumber(cap) || !(cap->valuedouble > 0) || cap->valuedouble > 10000) {
+            bad = "The simulated battery's capacity must be above 0 and at most 10000 Ah.";
+        } else if (!cJSON_IsNumber(soc) || !(soc->valuedouble >= 0) || soc->valuedouble > 1) {
+            bad = "The simulated battery's state of charge must be from 0 (empty) to 1 (full).";
+        } else if (probe != nullptr && !cJSON_IsNull(probe) && !cJSON_IsBool(probe)) {
+            bad = "Whether the temperature probe is on the simulated battery must be yes or no (true or false).";
+        }
+        if (bad != nullptr) {
+            cJSON_Delete(o);
+            snprintf(err, err_len, "%s", bad);
+            return 422;
+        }
+        snprintf(sb.profile_id, sizeof(sb.profile_id), "%s", pid->valuestring);
+        sb.cells = static_cast<uint16_t>(cells->valuedouble);
+        sb.capacity_ah = static_cast<float>(cap->valuedouble);
+        sb.soc = static_cast<float>(soc->valuedouble);
+        sb.probe = cJSON_IsTrue(probe) != 0;
     }
     if (model != nullptr && !cJSON_IsNull(model)) {
         const rdc::Model *m = cJSON_IsString(model) ? rdc::model_by_name(model->valuestring) : nullptr;
         if (m == nullptr) {
             cJSON_Delete(o);
-            snprintf(err, err_len, "Unknown model. Known: RD6006, RD6006P, RD6012, RD6012P, RD6018, RD6018P, RD6024, RD6030.");
+            snprintf(err, err_len, "The simulated model is not known. Known models: RD6006, RD6006P, RD6012, RD6012P, RD6018, RD6018P, RD6024, RD6030.");
             return 422;
         }
         snprintf(model_name, sizeof(model_name), "%s", m->name);
@@ -2271,7 +2940,7 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
     if (ohms != nullptr && !cJSON_IsNull(ohms)) {
         if (!cJSON_IsNumber(ohms) || !(ohms->valuedouble >= 0.01) || ohms->valuedouble > 1e6) {
             cJSON_Delete(o);
-            snprintf(err, err_len, "\"load_ohms\" must be a number from 0.01 to 1000000.");
+            snprintf(err, err_len, "The simulated resistor must be from 0.01 to 1000000 ohms.");
             return 422;
         }
         load = static_cast<float>(ohms->valuedouble);
@@ -2289,12 +2958,26 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
         if (enabled && !sim_enable_allowed_locked(err, err_len)) {
             return 409;
         }
+        if (s.guard.owner() != rdc::Source::manual || (s.chg != nullptr && s.chg->session.owns_output())) {
+            // A new transport would leave the session without its supply.
+            snprintf(err, err_len, "A charge owns the output. Stop it before switching the supply.");
+            return 409;
+        }
         s.want_sim = enabled;
         snprintf(s.want_model, sizeof(s.want_model), "%s", model_name);
         s.want_ohms = load;
+        s.want_load = load_type;
+        s.want_batt = sb;
         s.switch_pending = true;
-        char text[120];
-        if (enabled) {
+        char text[200];
+        if (enabled && load_type == kLoadBattery) {
+            char c[16], q[16];
+            rdc::format_number(sb.capacity_ah, c, sizeof(c));
+            rdc::format_number(sb.soc * 100.0f, q, sizeof(q));
+            snprintf(text, sizeof(text),
+                     "Simulated %s with a battery on: %u cells, %s, %s Ah, %s %% charged. The real line gets only STOP.",
+                     model_name, static_cast<unsigned>(sb.cells), sb.profile_id, c, q);
+        } else if (enabled) {
             char r[16];
             rdc::format_number(load, r, sizeof(r));
             snprintf(text, sizeof(text), "Simulated %s with a %s ohm load on. The real line gets only STOP.",
@@ -2308,11 +2991,19 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
     store_set_u8(kNsPsu, "sim", enabled ? 1 : 0);
     store_set_str(kNsPsu, "sim_model", model_name);
     store_set_u32(kNsPsu, "sim_mohm", static_cast<uint32_t>(std::lround(static_cast<double>(load) * 1000.0)));
+    store_set_u8(kNsPsu, "sim_load", load_type);
+    SimBatteryBlob blob;
+    snprintf(blob.profile_id, sizeof(blob.profile_id), "%s", sb.profile_id);
+    blob.cells = sb.cells;
+    blob.capacity_ah = sb.capacity_ah;
+    blob.soc = sb.soc;
+    blob.probe = sb.probe ? 1 : 0;
+    store_set_blob(kNsPsu, "sim_batt", &blob, sizeof(blob));
     return 200;
 }
 
 int psu_service_config_json(char *buf, size_t len) {
-    std::unique_ptr<Snap> sp = take_snap();
+    ext_ptr<Snap> sp = take_snap();
     const Snap &s = *sp;
     cJSON *o = cJSON_CreateObject();
     // The user's limits (null = the hardware's), at the precision they are stored with (µV, µA,
@@ -2326,16 +3017,27 @@ int psu_service_config_json(char *buf, size_t len) {
         bool want_sim = s.sim;
         char model[12];
         float ohms = s.sim_ohms;
+        uint8_t load_type = kLoadResistor;
+        SimBattery sb;
         snprintf(model, sizeof(model), "%s", s.sim_model);
         if (g_svc != nullptr) {
             Lock lock;
             want_sim = g_svc->want_sim;
             snprintf(model, sizeof(model), "%s", g_svc->want_model);
             ohms = g_svc->want_ohms;
+            load_type = g_svc->want_load;
+            sb = g_svc->want_batt;
         }
         cJSON_AddBoolToObject(sim, "enabled", want_sim);
         cJSON_AddStringToObject(sim, "model", model);
         cJSON_AddNumberToObject(sim, "load_ohms", round_to(ohms, 3));
+        cJSON_AddStringToObject(sim, "load", load_type == kLoadBattery ? "battery" : "resistor");
+        cJSON *b = cJSON_AddObjectToObject(sim, "battery");
+        cJSON_AddStringToObject(b, "profile_id", sb.profile_id);
+        cJSON_AddNumberToObject(b, "cells", sb.cells);
+        cJSON_AddNumberToObject(b, "capacity_ah", round_to(sb.capacity_ah, 4));
+        cJSON_AddNumberToObject(b, "soc", round_to(sb.soc, 3));
+        cJSON_AddBoolToObject(b, "temp_probe", sb.probe);
     }
     cJSON_AddNumberToObject(o, "baud", g_svc != nullptr ? g_svc->baud : kDefaultBaud);
     cJSON *names = cJSON_AddObjectToObject(o, "preset_names");
@@ -2364,6 +3066,18 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
     {
         const cJSON *sim_in = cJSON_GetObjectItemCaseSensitive(o, "sim");
         const cJSON *en = sim_in != nullptr ? cJSON_GetObjectItemCaseSensitive(sim_in, "enabled") : nullptr;
+        const cJSON *baud_in = cJSON_GetObjectItemCaseSensitive(o, "baud");
+        if (cJSON_IsNumber(baud_in)) {
+            // A new baud rate re-opens the UART: a running charge (or one waiting to resume) would
+            // lose its supply. Refused like the simulator switch.
+            Lock lock;
+            if (g_svc->chg != nullptr && g_svc->chg->session.owns_output() &&
+                static_cast<uint32_t>(baud_in->valuedouble) != g_svc->baud) {
+                cJSON_Delete(o);
+                snprintf(err, err_len, "A charge owns the output. Stop it before changing the baud rate.");
+                return 409;
+            }
+        }
         if (cJSON_IsTrue(en)) {
             Lock lock;
             if (!sim_enable_allowed_locked(err, err_len)) {
@@ -2391,12 +3105,16 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
             Lock lock;
             Service &s = *g_svc;
             if (s.guard.hardware_known()) {
+                const rdc::Limits before = s.guard.limits();
                 const rdc::Decision d = s.guard.set_limits(u.v_max, u.i_max, u.p_max, current_locked());
                 if (!d.ok()) {
                     snprintf(err, err_len, "%s", d.text());
                     cJSON_Delete(o);
                     return d.http();
                 }
+                // As PUT /api/limits: a charge ends only when a limit in force is lowered.
+                abort_charge_for_limits_locked(rdc::limits_lowered(before, s.guard.limits()) || d.setpoints.v_set ||
+                                               d.setpoints.i_set);
                 if (d.setpoints.v_set || d.setpoints.i_set) {
                     char qerr[160];
                     queue_setpoints_locked(d.setpoints, qerr, sizeof(qerr));
@@ -2411,6 +3129,12 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
                 s.check_limits = true; // check again on the next read
             } else {
                 rdc::UserLimits cur = s.guard.user_limits();
+                // No model yet (a charge can only be waiting to resume): a lowered user limit ends it.
+                auto lower = [](const std::optional<float> &before, const std::optional<float> &after) {
+                    return after && (!before || *after < *before);
+                };
+                abort_charge_for_limits_locked(lower(cur.v_max, u.v_max) || lower(cur.i_max, u.i_max) ||
+                                               lower(cur.p_max, u.p_max));
                 if (u.v_max || clear_v) cur.v_max = u.v_max;
                 if (u.i_max || clear_i) cur.i_max = u.i_max;
                 if (u.p_max || clear_p) cur.p_max = u.p_max;
@@ -2449,12 +3173,24 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
     if (cJSON_IsNumber(baud)) {
         const uint32_t b = static_cast<uint32_t>(baud->valuedouble);
         if (b >= 1200 && b <= 921600) {
-            store_set_u32(kNsPsu, "baud", b);
-            Lock lock;
-            if (g_svc->baud != b) { // reset the transport only for a real change
-                g_svc->baud = b;
-                g_svc->switch_pending = true; // re-open the UART at the new rate
-                wake_task();
+            bool changed = false;
+            {
+                Lock lock;
+                if (g_svc->baud != b) { // reset the transport only for a real change
+                    // Checked again where it applies: a charge may have started since the check above.
+                    if (g_svc->chg != nullptr && g_svc->chg->session.owns_output()) {
+                        cJSON_Delete(o);
+                        snprintf(err, err_len, "A charge owns the output. Stop it before changing the baud rate.");
+                        return 409;
+                    }
+                    g_svc->baud = b;
+                    g_svc->switch_pending = true; // re-open the UART at the new rate
+                    changed = true;
+                    wake_task();
+                }
+            }
+            if (changed) {
+                store_set_u32(kNsPsu, "baud", b); // NVS outside the lock
             }
         }
     }
@@ -2521,7 +3257,7 @@ void psu_service_event(psu_event_level_t level, const char *name, const char *te
 }
 
 int psu_service_ws_snapshot(char *buf, size_t len) {
-    std::unique_ptr<Snap> s = take_snap();
+    ext_ptr<Snap> s = take_snap();
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "type", "snapshot");
     cJSON_AddItemToObject(o, "state", state_object(*s));
@@ -2590,7 +3326,7 @@ int psu_service_ws_next(psu_ws_cursor_t *cursor, char *buf, size_t len) {
         seq = g_svc->state_seq;
     }
     if (seq != cursor->state_seq) {
-        std::unique_ptr<Snap> s = take_snap();
+        ext_ptr<Snap> s = take_snap();
         cursor->state_seq = s->seq;
         cursor->state_t_ms = now_ms();
         cJSON *o = cJSON_CreateObject();
@@ -2628,3 +3364,162 @@ int psu_service_ws_next(psu_ws_cursor_t *cursor, char *buf, size_t len) {
 }
 
 }  // extern "C"
+
+// ================================================================================================
+// The charge session (psu_charge.h)
+
+int psu_charge_check(const ChargeRequest &req, bool start, cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    // A fresh reading of the battery: the battery group (and the status) read after this request,
+    // and M0 (OVP/OCP before the session, put back at its end).
+    int64_t t_req;
+    {
+        Lock lock;
+        if (!charge_ready_locked(err, err_len, false)) {
+            return 409;
+        }
+        g_svc->sched.refresh(GroupId::battery);
+        g_svc->sched.refresh(GroupId::presets);
+        t_req = now_ms();
+    }
+    wake_task();
+    // Runs on the charge request worker (api_charge.cpp), not on the httpd task: STOP over REST
+    // and the WebSocket stays served while this waits.
+    const bool need_battery = req.options.terminal == rdc::Terminal::battery;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        Lock lock;
+        const int64_t st = g_svc->group_read_ms[static_cast<size_t>(GroupId::status)];
+        const int64_t bt = g_svc->group_read_ms[static_cast<size_t>(GroupId::battery)];
+        const int64_t pt = g_svc->group_read_ms[static_cast<size_t>(GroupId::presets)];
+        if ((st > t_req && (!need_battery || bt > t_req) && (!start || pt > t_req)) ||
+            now_ms() - t_req >= kChargeFreshWaitMs) {
+            break; // after 2 s the check decides on what there is (rest_problem says what is missing)
+        }
+    }
+
+    Lock lock;
+    Service &s = *g_svc;
+    if (!charge_ready_locked(err, err_len, true)) {
+        return 409;
+    }
+    rdc::ChargeSession &x = s.chg->session;
+    const int64_t now = now_ms();
+    const rdc::LinkSnapshot snap = snapshot_locked(now);
+    ext_ptr<rdc::CheckResult> r = ext_new<rdc::CheckResult>();
+    if (!r) {
+        snprintf(err, err_len, "Out of memory.");
+        return 503;
+    }
+    rdc::Measurement rest;
+    if (const char *problem = rdc::rest_problem(snap, req.options.terminal)) {
+        rdc::copy_text(r->message, sizeof(r->message), problem);
+    } else {
+        rest = rdc::make_measurement(snap, req.options.terminal);
+        rest.front_panel_change = false;
+        rdc::ChargeOptions o;
+        o.terminal = req.options.terminal;
+        o.supply = rdc::supply_caps(*s.model, s.guard.limits(), s.guard.power_cap());
+        o.current_a = req.options.current_a;
+        o.storage = req.options.storage;
+        o.equalize = req.options.equalize;
+        o.maintain = req.options.maintain;
+        if (req.options.finish_by_unix_ms > 0) {
+            const int64_t unix_now = time_unix_ms();
+            if (unix_now <= 0) {
+                snprintf(err, err_len, "The controller's clock is not set, so an end time cannot be used.");
+                return 422;
+            }
+            o.finish_by_ms = now + (req.options.finish_by_unix_ms - unix_now);
+        }
+        if (!start) {
+            *r = x.precheck(now, req.battery, req.profile, o, rest);
+        } else {
+            const rdc::Decision own = s.guard.take_ownership(rdc::Source::charger);
+            if (!own.ok()) {
+                snprintf(err, err_len, "%s", own.text());
+                return own.http();
+            }
+            rdc::SessionIdentity id;
+            snprintf(id.battery_id, sizeof(id.battery_id), "%s", req.battery_id);
+            snprintf(id.battery_name, sizeof(id.battery_name), "%s", req.battery_name);
+            id.echo = req.options;
+            if (s.state.presets[0]) {
+                id.prev_ovp = s.state.presets[0]->ovp;
+                id.prev_ocp = s.state.presets[0]->ocp;
+            }
+            s.front_panel_flag = false;
+            *r = x.start(g_port, now, req.battery, req.profile, o, rest, id);
+            if (!r->ok) {
+                s.guard.release_ownership(rdc::Source::charger);
+            }
+            s.state_seq++;
+        }
+    }
+    if (!start || !r->ok) {
+        cJSON *o = cJSON_CreateObject();
+        if (start) {
+            cJSON_AddStringToObject(o, "error", r->message);
+        }
+        cJSON_AddItemToObject(o, "check", check_object(*r, rest.v));
+        *out = o;
+        return start ? 422 : 200;
+    }
+    wake_task();
+    ext_ptr<ChargeView> v = ext_new<ChargeView>();
+    cJSON *o = cJSON_CreateObject();
+    if (v) {
+        charge_view_locked(*v);
+        cJSON_AddItemToObject(o, "charge", charge_object(*v));
+    } else {
+        cJSON_AddNullToObject(o, "charge");
+    }
+    *out = o;
+    return 200;
+}
+
+cJSON *psu_charge_get(void) {
+    cJSON *o = cJSON_CreateObject();
+    ext_ptr<ChargeView> v = ext_new<ChargeView>();
+    if (g_svc != nullptr && v) {
+        Lock lock;
+        // The running session, or the last one since boot (kept until the next start).
+        if (g_svc->chg != nullptr && g_svc->chg->session.any() &&
+            g_svc->chg->session.mode() != rdc::ChargeSession::Mode::resume_pending) {
+            charge_view_locked(*v);
+        }
+    }
+    if (v && v->present) {
+        cJSON_AddItemToObject(o, "charge", charge_object(*v));
+    } else {
+        cJSON_AddNullToObject(o, "charge");
+    }
+    return o;
+}
+
+cJSON *psu_charge_stop(psu_source_t src) {
+    if (g_svc != nullptr) {
+        Lock lock;
+        Service &s = *g_svc;
+        if (s.chg != nullptr && s.chg->session.owns_output()) {
+            char text[120];
+            snprintf(text, sizeof(text), "Charge stopped from %s. The output is off.", source_phrase(src));
+            s.chg->session.abort(g_port, now_ms(), rdc::AbortReason::stop, text);
+            s.state_seq++;
+        }
+    }
+    wake_task();
+    return psu_charge_get();
+}
+
+bool psu_charge_battery_busy(const char *id) {
+    if (g_svc == nullptr || id == nullptr) {
+        return false;
+    }
+    Lock lock;
+    return g_svc->chg != nullptr && g_svc->chg->session.busy_battery(id);
+}

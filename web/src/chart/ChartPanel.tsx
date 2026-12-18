@@ -51,7 +51,7 @@ function loadOlder(t0: number, pixels: number, keys: string[]): void {
     });
 }
 
-export function ChartPanel() {
+export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const chart = useRef<TimeChart | null>(null);
   const [on, setOn] = useState(() => CHART_SERIES.filter((s) => s.on).map((s) => s.key));
@@ -156,7 +156,7 @@ export function ChartPanel() {
   return (
     <section className={`card chartcard${full ? ' fullscreen' : ''}`} data-testid="chart">
       <h2>
-        Live chart
+        {title}
         <span className="sp" />
         {!live ? (
           <button className="btn sm pri" onClick={() => chart.current?.goLive()} data-testid="chart-live">

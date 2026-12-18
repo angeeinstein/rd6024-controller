@@ -35,7 +35,8 @@ static const char *TAG = "web";
 #define WEB_OWN_ROUTES 2
 // Spare slots (cheap: a pointer each), so a route added in a hurry does not silently 404.
 #define ROUTE_HEADROOM 8
-#define MAX_URI_HANDLERS (API_SYSTEM_ROUTE_COUNT + API_PSU_ROUTE_COUNT + WEB_OWN_ROUTES + ROUTE_HEADROOM)
+#define MAX_URI_HANDLERS \
+    (API_SYSTEM_ROUTE_COUNT + API_PSU_ROUTE_COUNT + API_CHARGE_ROUTE_COUNT + WEB_OWN_ROUTES + ROUTE_HEADROOM)
 
 // Backpressure on async WebSocket sends. The sends run on the httpd task, so a dead or slow
 // client must never queue up there: each client has at most WS_MAX_INFLIGHT_PER_CLIENT frames
@@ -43,7 +44,9 @@ static const char *TAG = "web";
 // a reconnect). A failed send closes that client's socket at once.
 #define WS_MAX_INFLIGHT_PER_CLIENT 2
 #define WS_PUSH_PERIOD_MS 200
-#define WS_BUF_LEN 8192
+// The snapshot carries the state (with a running charge, about 3 KB) and the last 20 events (up
+// to about 250 bytes each). PSRAM.
+#define WS_BUF_LEN 12288
 #define WS_RX_MAX 256      // a client message ({"type":"stop"} or "ping") is tiny
 #define WS_RX_DRAIN_MAX 4096 // larger frames are not read: the connection is closed
 
@@ -549,6 +552,9 @@ bool web_server_start(void) {
     }
     for (size_t i = 0; i < API_PSU_ROUTE_COUNT; i++) {
         ok += register_route(&API_PSU_ROUTES[i]);
+    }
+    for (size_t i = 0; i < API_CHARGE_ROUTE_COUNT; i++) {
+        ok += register_route(&API_CHARGE_ROUTES[i]);
     }
     static const httpd_uri_t own[WEB_OWN_ROUTES] = {
         {.uri = "/ws", .method = HTTP_GET, .handler = handler_ws, .is_websocket = true},

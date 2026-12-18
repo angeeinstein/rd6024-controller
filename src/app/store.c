@@ -86,6 +86,20 @@ bool store_get_str(const char *ns, const char *key, char *out, size_t len, const
     return found;
 }
 
+bool store_blob_size(const char *ns, const char *key, size_t *size) {
+    bool found = false;
+    nvs_handle_t h;
+    if (size != NULL && open_ro(ns, &h)) {
+        size_t n = 0;
+        if (nvs_get_blob(h, key, NULL, &n) == ESP_OK) {
+            *size = n;
+            found = true;
+        }
+        nvs_close(h);
+    }
+    return found;
+}
+
 bool store_get_blob(const char *ns, const char *key, void *out, size_t *len) {
     if (out == NULL || len == NULL) {
         return false;

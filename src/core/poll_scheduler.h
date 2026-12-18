@@ -19,8 +19,13 @@
 //      property.
 //   3. The status block (8..18, or 8..20 on range models) once per cycle, at the target rate
 //      (default 5 Hz). Until the identity (model) is known, the identity block is read instead.
-//   4. One slow group per cycle, in rotation: temperature, battery, clock, settings, presets,
-//      and the identity every tenth rotation. Groups marked by refresh_all() go first.
+//   4. Battery fast mode only (set_battery_fast, while a charge runs): the battery group
+//      (registers 32..41: battery mode and voltage, probe temperature, Ah, Wh) on its own timer,
+//      once per battery_fast_ms (1 s), or with every status read when the back-off makes the
+//      status slower than that. Its reads count as due reads, so writes cannot starve them.
+//   5. One slow group per cycle, in rotation: temperature, battery (skipped in fast mode),
+//      clock, settings, presets, and the identity every tenth rotation. Groups marked by
+//      refresh_all() go first.
 //
 // Adaptive: every timeout, CRC or frame error halves the rate (down to 1/8); ten good
 // transactions in a row undo one step. Local mode: no traffic at all, so the supply's keypad
@@ -76,6 +81,7 @@ struct SchedulerConfig {
   uint8_t identity_every = 10;     // identity in the slow rotation every n-th rotation
   uint8_t write_attempts = 3;      // tries per write after timeouts or CRC errors (not STOP)
   uint8_t writes_before_status = 2;  // writes in a row while the status read is overdue
+  int64_t battery_fast_ms = 1000;  // battery group period in fast mode (set_battery_fast)
 };
 
 enum class QueueResult : uint8_t {
@@ -113,6 +119,17 @@ class PollScheduler {
   bool local() const { return local_; }
   // Read every slow group (and the identity) again soon, one per cycle, ahead of the rotation.
   void refresh_all();
+  // Read one group again soon, ahead of the rotation (e.g. the battery group for a charge
+  // pre-check that needs a fresh battery voltage).
+  void refresh(GroupId group);
+  // Battery fast mode: while a charge runs, the battery group is read once per
+  // config.battery_fast_ms (at least once per status read when the back-off makes the status
+  // slower), on its own timer, instead of once per rotation. Needs the identity and a live
+  // link (no extra reads into a dead bus). STOP and writes keep their priority.
+  void set_battery_fast(bool on, int64_t now_ms);
+  bool battery_fast() const { return battery_fast_; }
+  // The battery period in force in fast mode: max(battery_fast_ms, status period).
+  int64_t battery_period_ms() const;
   // Drops every queued write (a pending STOP stays). For when a write failed: later writes were
   // checked on the assumption that it would apply (e.g. lower I, then raise V), so they must not
   // go out on their own. A write in flight is not put back after a failure.
@@ -178,6 +195,11 @@ class PollScheduler {
   size_t rotation_pos_ = 0;
   uint32_t rotations_ = 0;
   bool identity_ok_ = false;
+  bool battery_fast_ = false;
+  int64_t next_battery_ms_ = 0;
+
+  bool battery_due(int64_t now_ms) const;
+  PollTx battery_tx(int64_t now_ms);
 
   uint8_t backoff_ = 0;
   uint16_t ok_streak_ = 0;

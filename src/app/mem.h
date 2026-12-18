@@ -26,3 +26,32 @@ static inline void *mem_calloc_ext(size_t n, size_t size) {
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+#include <memory>
+#include <new>
+#include <utility>
+
+// C++: an object in PSRAM (internal RAM if there is none), for objects of a few KB that live for one
+// request (JSON snapshots, a charge request with its profile). Plain `new` would put anything below
+// CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (16 KB) into internal RAM. nullptr when out of memory.
+struct ExtDeleter {
+    template <typename T>
+    void operator()(T *p) const {
+        if (p != nullptr) {
+            p->~T();
+            free(p);
+        }
+    }
+};
+template <typename T>
+using ext_ptr = std::unique_ptr<T, ExtDeleter>;
+template <typename T, typename... Args>
+ext_ptr<T> ext_new(Args &&...args) {
+    void *mem = mem_alloc_ext(sizeof(T));
+    if (mem == nullptr) {
+        return ext_ptr<T>();
+    }
+    return ext_ptr<T>(new (mem) T(std::forward<Args>(args)...));
+}
+#endif

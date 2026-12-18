@@ -164,7 +164,8 @@ function SetpointCard() {
   const asked = isNum(out?.v_set) && isNum(out?.i_set) ? out.v_set * out.i_set : null;
   const over = asked !== null && asked > avail + 1e-9;
   // the supply's own protection can be changed whenever the supply is reachable
-  const protOff = !online || !s || s.local || s.psu.link === 'none' || s.psu.link === 'lost';
+  // (not while a charge owns the output: it sets them itself)
+  const protOff = !online || !s || s.local || s.owner === 'charger' || s.psu.link === 'none' || s.psu.link === 'lost';
   return (
     <section className="card setpoints" data-testid="setpoints">
       <h2>

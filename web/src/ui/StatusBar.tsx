@@ -6,9 +6,9 @@ import { api, errorMessage } from '../api/client';
 import type { DevEvent, Owner, PsuLink } from '../api/types';
 import { fmtUtcClock, rssiBars } from '../lib/format';
 import { Icon } from '../lib/icons';
-import { useApp } from '../store/app';
+import { selectCharge, useApp } from '../store/app';
 import { sendStop } from '../store/live';
-import { navigate } from '../store/route';
+import { navigate, useRoute } from '../store/route';
 import { setTheme, useTheme } from '../store/theme';
 import { lockAdmin, unlockAdmin } from './dialogs';
 import { Modal } from './Modal';
@@ -104,9 +104,55 @@ export function StatusBar() {
           {out.on && out.mode && out.mode !== 'OFF' ? <b className={out.mode === 'CC' ? 'cc' : 'cv'}>{out.mode}</b> : null}
         </span>
       ) : null}
-      {owner !== 'manual' ? <span className="pill acc">{OWNER_TEXT[owner]}</span> : null}
+      {owner === 'charger' ? (
+        <ChargerPill />
+      ) : owner !== 'manual' ? (
+        <span className="pill acc owner">{OWNER_TEXT[owner]}</span>
+      ) : null}
       <QuickMenu />
       <StopButton />
+    </div>
+  );
+}
+
+/** "Charging · constant current 48 %" while a charge owns the output, else the owner. */
+function useOwnerLine(): { line: string; title: string } | null {
+  const owner = useApp((s) => s.supply?.owner ?? s.status?.owner ?? 'manual');
+  const c = useApp(selectCharge);
+  if (owner === 'manual') return null;
+  if (owner !== 'charger' || !c) return { line: OWNER_TEXT[owner], title: OWNER_TEXT[owner] };
+  const soc = typeof c.soc === 'number' && Number.isFinite(c.soc) ? ` ${Math.round(Math.max(0, Math.min(1, c.soc)) * 100)} %` : '';
+  return { line: `Charging · ${c.charged ? 'charged' : c.phase_name}${soc}`, title: `${OWNER_TEXT.charger}: ${c.battery.name}. ${c.text}` };
+}
+
+/** The charger owns the output: its phase and state of charge; a tap opens the Battery screen.
+    On a phone it is a line under the status bar instead (OwnerBanner), so STOP keeps its room. */
+function ChargerPill() {
+  const o = useOwnerLine();
+  return (
+    <button className="pill acc chg owner" onClick={() => navigate({ tab: 'battery' })} title={o?.title} data-testid="charger-chip">
+      <Icon name="battery" size={15} />
+      <span>{o?.line ?? OWNER_TEXT.charger}</span>
+    </button>
+  );
+}
+
+/** On a phone: who owns the output, as a line under the status bar (not on the Battery screen,
+    which shows the charge itself). */
+function OwnerBanner() {
+  const o = useOwnerLine();
+  const owner = useApp((s) => s.supply?.owner ?? s.status?.owner ?? 'manual');
+  const tab = useRoute((s) => s.tab);
+  if (!o || (owner === 'charger' && tab === 'battery')) return null;
+  return owner === 'charger' ? (
+    <button className="banner live ownerbar" onClick={() => navigate({ tab: 'battery' })} data-testid="charger-banner">
+      <Icon name="battery" size={16} />
+      <b>{o.line}</b>
+      <span className="chev">›</span>
+    </button>
+  ) : (
+    <div className="banner live ownerbar">
+      <b>{o.line}</b>
     </div>
   );
 }
@@ -241,6 +287,7 @@ export function Banners() {
     );
   return (
     <div className="banners">
+      <OwnerBanner />
       {status && !online ? (
         <div className="banner bad" role="alert" data-testid="banner-offline">
           <b>No connection to the controller.</b> The values shown are the last ones received. Check the Wi-Fi; the page reconnects by itself.

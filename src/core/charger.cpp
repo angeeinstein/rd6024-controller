@@ -609,6 +609,7 @@ void Charger::finish_done(int64_t t, DoneReason reason, const char* text) {
                           reason == DoneReason::current_plateau || reason == DoneReason::supply_cutoff ||
                           reason == DoneReason::stages || reason == DoneReason::voltage_cap;
   if (by_current && abort_if_nothing_connected(t)) return;
+  ended_in_ = phase_;
   outcome_ = ChargeOutcome::done;
   done_ = reason;
   phase_ = ChargePhase::done;
@@ -623,6 +624,7 @@ void Charger::finish_done(int64_t t, DoneReason reason, const char* text) {
 }
 
 void Charger::finish_abort(int64_t t, AbortReason reason, const char* text) {
+  if (phase_ != ChargePhase::aborted && phase_ != ChargePhase::done) ended_in_ = phase_;
   outcome_ = ChargeOutcome::aborted;
   abort_ = reason;
   phase_ = ChargePhase::aborted;
@@ -703,11 +705,23 @@ ChargeCommand Charger::tick(int64_t now_ms, const Measurement& m) {
   if (!valid) {
     if (missing_since_ < 0) missing_since_ = t;
     const int64_t gap = t - missing_since_;
+    // The supply answers but has left battery mode (green terminal): no battery voltage, for a
+    // reason of its own.
+    const bool mode_off = m.battery_mode_off && m.link_ok;
     if (gap >= opt_.link_timeout_ms) {
       char text[160];
-      TextBuf(text, sizeof text).s("No measurements from the supply for ").dur_ms(gap)
-          .s("; the charge stopped. The supply keeps its safe setpoints, but switch it off if it does not answer.");
-      finish_abort(t, AbortReason::link_lost, text);
+      if (mode_off) {
+        TextBuf(text, sizeof text).s("The supply left battery mode: it has not seen a battery on the green terminal for ")
+            .dur_ms(gap).s("; the charge stopped.");
+        finish_abort(t, AbortReason::battery_removed, text);
+      } else {
+        TextBuf(text, sizeof text).s("No measurements from the supply for ").dur_ms(gap)
+            .s("; the charge stopped. The supply keeps its safe setpoints, but switch it off if it does not answer.");
+        finish_abort(t, AbortReason::link_lost, text);
+      }
+    } else if (mode_off) {
+      TextBuf(status_.text, sizeof status_.text).s("The supply left battery mode (").dur_ms(gap)
+          .s("): it does not see the battery on the green terminal.");
     } else {
       TextBuf(status_.text, sizeof status_.text).s("Waiting for measurements from the supply (").dur_ms(gap).s(").");
     }
@@ -1419,6 +1433,8 @@ void Charger::set_targets(int64_t t) {
 void Charger::update_status(int64_t t, const Measurement* m) {
   ChargeStatus& st = status_;
   st.phase = phase_;
+  st.first_phase = first_phase_;
+  st.ended_in = outcome_ == ChargeOutcome::done || outcome_ == ChargeOutcome::aborted ? ended_in_ : ChargePhase::idle;
   st.outcome = outcome_;
   st.done = done_;
   st.abort = abort_;

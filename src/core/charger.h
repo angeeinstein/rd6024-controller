@@ -93,6 +93,10 @@ struct Measurement {
   bool link_ok = false;             // the supply answers
   bool front_panel_change = false;  // setpoints or output changed without our write
   bool protection_tripped = false;  // OVP/OCP/OTP in the supply
+  // Battery terminal: the supply reports battery mode off, so there is no battery voltage. The
+  // session holds as for any missing value, but ends with its own reason (battery_removed) and
+  // sentence ("the supply left battery mode") instead of link_lost.
+  bool battery_mode_off = false;
 };
 
 enum class ChargePhase : uint8_t {
@@ -207,6 +211,8 @@ struct CheckResult {
 
 struct ChargeStatus {
   ChargePhase phase = ChargePhase::idle;
+  ChargePhase first_phase = ChargePhase::idle;  // the phase after check (precharge, cc, stage, ...)
+  ChargePhase ended_in = ChargePhase::idle;     // once ended: the phase it was in at the end; idle while running
   ChargeOutcome outcome = ChargeOutcome::none;
   DoneReason done = DoneReason::none;
   AbortReason abort = AbortReason::none;
@@ -368,6 +374,7 @@ class Charger {
   ChargeOutcome outcome_ = ChargeOutcome::none;
   DoneReason done_ = DoneReason::none;
   AbortReason abort_ = AbortReason::none;
+  ChargePhase ended_in_ = ChargePhase::idle;
   uint8_t stage_ = 0;
   int64_t phase_start_ = 0;
   int64_t last_t_ = 0;

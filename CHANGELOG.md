@@ -80,6 +80,29 @@ turns that section into its notes.
     over-temperature stop is never reported as charged, an empty terminal is never reported as
     charged, resume checks the profile again, and the first lead-acid setpoint is already
     temperature-compensated.
+- Battery charging in the firmware and the web UI (not yet tried on a real supply or battery):
+  - **Battery screen:**
+    - a battery library: name, profile, cells, capacity, current limit, BMS, probe;
+    - a profile view with every value per cell and for the pack, the sources, and the values
+      still to verify;
+    - a check before every start, which names the plausible cell counts;
+    - the running charge: the method's phases, the engine's sentence, voltage, current, state of
+      charge, time left, Ah, Wh, internal resistance, a live chart, and the supply's own
+      protection settings (those the controller cannot set yet are marked);
+    - a history of sessions per battery;
+    - a "Charging" chip in the status bar.
+  - **Firmware:**
+    - the charge runs in the supply task and owns the output, and every setpoint passes the
+      guard;
+    - STOP, switching the output off, a front-panel change or a lost link ends it;
+    - the battery registers are read every second while charging;
+    - the supply's OVP and OCP are set for the session and put back afterwards;
+    - an interrupted charge resumes after a short controller reboot, only when everything still
+      fits; otherwise the output goes off.
+  - **Storage:** the battery library and the session history on the controller's flash (LittleFS,
+    mounted at `/data`); the running session in NVS.
+  - **Simulator:** the simulated supply can have a battery as its load (Settings › Device), so a
+    charge can be tried without hardware.
 
 ### Fixed
 - `rd_probe.py`:

@@ -1,7 +1,7 @@
 /* The app's live state: the heartbeat (/api/status), the supply state and events (WebSocket),
    the connection. Components read it with useApp(selector). */
 import { create } from 'zustand';
-import type { Channel, DevEvent, Status, SupplyState } from '../api/types';
+import type { Channel, Charge, DevEvent, Status, SupplyState } from '../api/types';
 
 /** The connection dot turns "offline" after this long without a good heartbeat (VibraShock). */
 export const OFFLINE_AFTER_MS = 3500;
@@ -47,7 +47,9 @@ export function onDeviceEvent(f: EventListener): () => void {
 export function applyStatus(s: Status, at: number): { reload: boolean } {
   const st = useApp.getState();
   const prev = st.supply;
-  const supply: SupplyState | null = prev ? { ...prev, out: s.out, psu: s.psu, owner: s.owner, stop_latched: s.stop_latched, local: s.local } : null;
+  const supply: SupplyState | null = prev
+    ? { ...prev, out: s.out, psu: s.psu, owner: s.owner, stop_latched: s.stop_latched, local: s.local, ...(s.charge !== undefined ? { charge: s.charge } : {}) }
+    : null;
   const uiHash = st.uiHash ?? s.fw.ui_hash;
   useApp.setState({ status: s, lastOk: at, online: true, supply, uiHash });
   return { reload: !st.rebooting && st.uiHash !== null && s.fw.ui_hash !== st.uiHash };
@@ -102,6 +104,12 @@ export function setWsOpen(open: boolean): void {
 
 export function setRebooting(on: boolean): void {
   useApp.setState({ rebooting: on });
+}
+
+/** The charge session as the page knows it: the WebSocket state when there is one (its null
+    wins over a heartbeat copy up to 1 s old), else the heartbeat's. */
+export function selectCharge(s: Pick<AppStore, 'supply' | 'status'>): Charge | null {
+  return s.supply ? (s.supply.charge ?? null) : (s.status?.charge ?? null);
 }
 
 /** The values on screen are not current: offline, the supply link is not ok, or Local mode. */
