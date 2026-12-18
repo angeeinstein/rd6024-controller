@@ -1,0 +1,93 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { DevEvent, Status } from '../src/api/types';
+import { addEvent, applySnapshot, applyStatus, checkOnline, isStale, OFFLINE_AFTER_MS, onDeviceEvent, setRebooting, useApp } from '../src/store/app';
+import { devNow, feedClock, resetClock, setNowFn, toWall } from '../src/store/clock';
+import { MockDevice } from '../mock/device';
+
+const dev = new MockDevice();
+const status = (over: Partial<Status> = {}): Status => ({ ...dev.status(false), ...over });
+const ev = (id: number, level: DevEvent['level'] = 'info'): DevEvent => ({ id, t_ms: id * 1000, utc: null, level, name: 'n', text: `event ${id}` });
+
+describe('app store', () => {
+  beforeEach(() => {
+    useApp.setState({ status: null, lastOk: 0, online: false, supply: null, channels: [], events: [], wsOpen: false, uiHash: null, rebooting: false });
+  });
+
+  it('goes offline 3.5 s after the last good heartbeat', () => {
+    applyStatus(status(), 1000);
+    expect(useApp.getState().online).toBe(true);
+    checkOnline(1000 + OFFLINE_AFTER_MS - 1);
+    expect(useApp.getState().online).toBe(true);
+    checkOnline(1000 + OFFLINE_AFTER_MS);
+    expect(useApp.getState().online).toBe(false);
+  });
+
+  it('asks for a reload when the UI hash changes, not during a planned restart', () => {
+    expect(applyStatus(status(), 1).reload).toBe(false);
+    expect(applyStatus(status(), 2).reload).toBe(false);
+    const changed = status({ fw: { version: '0.2.0', ui_hash: 'ffffffffffff' } });
+    setRebooting(true);
+    expect(applyStatus(changed, 3).reload).toBe(false);
+    setRebooting(false);
+    useApp.setState({ uiHash: 'mock00000000' });
+    expect(applyStatus(changed, 4).reload).toBe(true);
+  });
+
+  it('keeps the supply state in step with the heartbeat', () => {
+    applySnapshot(dev.state(), [], []);
+    applyStatus(status({ stop_latched: true, out: { ...dev.state().out, on: false } }), 1);
+    expect(useApp.getState().supply?.stop_latched).toBe(true);
+  });
+
+  it('merges events without duplicates, newest first, and tells listeners about new ones', () => {
+    const heard: number[] = [];
+    const off = onDeviceEvent((e) => heard.push(e.id));
+    applySnapshot(dev.state(), [], [ev(1), ev(2)]);
+    addEvent(ev(3, 'alarm'));
+    addEvent(ev(3, 'alarm'));
+    applySnapshot(dev.state(), [], [ev(2), ev(3)]);
+    off();
+    expect(useApp.getState().events.map((e) => e.id)).toEqual([3, 2, 1]);
+    expect(heard).toEqual([3]);
+  });
+
+  it('calls values stale when offline, in Local mode or with the supply link down', () => {
+    applySnapshot(dev.state(), [], []);
+    applyStatus(status(), 1);
+    expect(isStale(useApp.getState())).toBe(false);
+    useApp.setState({ supply: { ...useApp.getState().supply!, psu: { ...useApp.getState().supply!.psu, link: 'local' } } });
+    expect(isStale(useApp.getState())).toBe(true);
+    useApp.setState({ online: false });
+    expect(isStale(useApp.getState())).toBe(true);
+  });
+});
+
+describe('device clock', () => {
+  let now = 0;
+  beforeEach(() => {
+    now = 0;
+    setNowFn(() => now);
+    resetClock();
+  });
+
+  it('runs on between heartbeats and maps to the wall clock', () => {
+    feedClock(5000, '2026-12-18T10:00:05Z');
+    now = 750;
+    expect(devNow()).toBe(5750);
+    expect(new Date(toWall(5000)).toISOString()).toBe('2026-12-18T10:00:05.000Z');
+  });
+
+  it('lets samples move the clock only forward', () => {
+    feedClock(5000);
+    feedClock(4800, null, false);
+    expect(devNow()).toBe(5000);
+    feedClock(5100, null, false);
+    expect(devNow()).toBe(5100);
+  });
+
+  it('notices a restart (the device time went back)', () => {
+    feedClock(600_000);
+    expect(feedClock(2000)).toBe(true);
+    expect(devNow()).toBe(2000);
+  });
+});

@@ -1,0 +1,45 @@
+# Control
+
+The Control screen sets the supply’s output by hand and shows what it delivers.
+
+## Set a voltage and switch the output on
+
+1. Under **Setpoints**, tap the big voltage number and type the voltage, for example `12`, then **Set**. The slider and the **−** / **+** buttons work too; tap **step** to change how much one press moves (0.1, 1 or 0.01).
+2. Set the **current limit** the same way. The supply never lets more current flow than this.
+3. Tap **Output OFF** to switch the output on. It turns green and says **Output ON**.
+4. Watch the readouts: **CV** (constant voltage) means the load takes less than the current limit. **CC** (constant current) means the load wants more, so the supply holds the current and the voltage drops.
+
+## Stop
+
+**STOP** (red, top right) switches the output off from every screen and stops everything that runs. It stays latched: nothing can switch the output on until you tap **Release STOP** in the red bar. Releasing does not switch the output on again.
+
+## What you see and what to do
+
+| What you see | What to do |
+|---|---|
+| A toast like “12.5 V is above the limit of 12 V.” | The value was refused. Choose a lower one, or raise the limit in Settings › Limits (admin PIN). |
+| “… W is more than the … W the input can deliver.” | Voltage × current limit is more than the input source can supply. Lower one of them, or use a stronger source. |
+| Values in grey | They are not current: the connection or the supply link is down, or Local mode is on. |
+| **Local: front panel in use** (yellow bar) | The controller does not talk to the supply. Tap **Back to remote** when you are done at the supply. |
+| **Over-current protection tripped** (red bar) | The supply switched the output off by itself. Find the cause, then tap **Reset protection**. |
+| **Protection tripped (code unknown)** | The supply reported a protection the controller cannot name yet, most likely over-temperature. Let it cool, check the fan and the vents, then reset. |
+| **Charger in control** in the status bar | A charge (or sequence) owns the output. Stop it before changing the output here. |
+
+## The supply's own protection (OVP and OCP)
+
+Under *Protection of the supply*, **OVP** (over-voltage) and **OCP** (over-current) are the supply's own limits: above them it switches the output off by itself, even if the controller stops. Set them like the voltage: tap the number and type, or use the slider and − / +. OVP cannot be below the voltage setpoint, and OCP not below the current limit; the supply would trip at once.
+
+## Local mode
+
+While the controller talks to the supply, the supply’s keypad is locked (even its output key). Tap **Local** next to *Setpoints* to stop all traffic: the front panel unlocks within 3 s. Local is not possible while a charge or sequence runs, because it would run unsupervised.
+
+## The chart
+
+* Drag sideways to look back; pinch or scroll to zoom; double-tap (double-click) to return to live.
+* Tap the chips to show voltage, current, power, the setpoints (dashed), input voltage or temperature.
+* Thin dashed lines are events (warnings in yellow, alarms in red); tap near one to read it.
+* The **⋯** menu exports the visible range as CSV or as a picture.
+
+## Available power
+
+*V set × I set* is the most the output can deliver with the setpoints. *Available* is what the input can deliver after the losses, for example “52.6 W of 65 W (USB-C PD 20 V 3.25 A)”, or the power limit when there is no input budget. Setpoints above it are refused, so the source never shuts down.
