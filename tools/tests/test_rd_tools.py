@@ -300,6 +300,9 @@ class WithSimulator(unittest.TestCase):
         def talker():
             conn, _ = listener.accept()
             conn.settimeout(0.5)
+            # pyserial's socket:// open() empties the input buffer after connecting, like a real
+            # port that starts listening: wait until the sniffer surely listens before talking.
+            _time.sleep(0.3)
             conn.sendall(b"AT+CWMODE=1\r\n")
             _time.sleep(0.1)
             conn.sendall(rdlib.build_read(1, 0, 4))
@@ -315,12 +318,12 @@ class WithSimulator(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             rd_probe.main(["--port", f"socket://127.0.0.1:{port}", "--baud", "115200",
-                           "--results", self.results, "sniff", "--seconds", "0.4"])
+                           "--results", self.results, "sniff", "--seconds", "1.0"])
         t.join(2)
         listener.close()
         kinds = [c["kind"] for c in self.last_run()["data"]["chunks"]]
         self.assertEqual(kinds, ["text", "Modbus RTU frame (CRC ok)"])
-        self.assertEqual(received, [b""])  # the sniffer sent nothing
+        self.assertEqual(b"".join(received), b"")  # the sniffer sent nothing
 
     def test_report(self):
         self.probe("identify")

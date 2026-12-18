@@ -644,9 +644,15 @@ def cmd_sniff(args: argparse.Namespace) -> Dict:
             chunks.append({"t": round(t, 4), "hex": buf.hex(), "kind": kind})
         buf = b""
 
+    closed = ""
     try:
         while args.seconds <= 0 or time.perf_counter() - t_start < args.seconds:
-            data = ser.read(256)
+            try:
+                data = ser.read(256)
+            except serial.SerialException as e:  # adapter unplugged, connection closed
+                closed = str(e)
+                print(f"\nThe line went away ({e}); stopping and keeping what was recorded.")
+                break
             now = time.perf_counter()
             if data:
                 if buf and now - last_byte > gap:
@@ -663,7 +669,7 @@ def cmd_sniff(args: argparse.Namespace) -> Dict:
         if log:
             log.close()
     print(f"\n{len(chunks)} chunks")
-    return {"baud": args.baud, "chunks": chunks}
+    return {"baud": args.baud, "chunks": chunks, "line_closed": closed}
 
 
 # --------------------------------------------------------------------------------------------
