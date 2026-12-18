@@ -85,6 +85,7 @@ export async function request<T>(method: string, path: string, o: RequestOpts = 
   const abort = () => ctl.abort();
   o.signal?.addEventListener('abort', abort);
   let res: Response;
+  let text: string;
   try {
     const headers: Record<string, string> = method === 'GET' || method === 'HEAD' ? {} : { [CSRF_HEADER]: '1' };
     let body: BodyInit | undefined;
@@ -96,6 +97,9 @@ export async function request<T>(method: string, path: string, o: RequestOpts = 
       body = JSON.stringify(o.body);
     }
     res = await fetchFn(path, { method, headers, body, signal: ctl.signal, cache: 'no-store', credentials: 'same-origin' });
+    // The body is read inside the timeout too: a connection can stall after the headers, and a
+    // pending heartbeat would otherwise block every later one.
+    text = await res.text();
   } catch (e) {
     if (o.signal?.aborted) throw e;
     throw new ApiError(0, NO_ANSWER);
@@ -103,7 +107,6 @@ export async function request<T>(method: string, path: string, o: RequestOpts = 
     clearTimeout(timer);
     o.signal?.removeEventListener('abort', abort);
   }
-  const text = await res.text().catch(() => '');
   let data: unknown = null;
   if (text) {
     try {

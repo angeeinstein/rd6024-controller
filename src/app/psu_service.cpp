@@ -2285,10 +2285,12 @@ int psu_service_config_json(char *buf, size_t len) {
     std::unique_ptr<Snap> sp = take_snap();
     const Snap &s = *sp;
     cJSON *o = cJSON_CreateObject();
-    cJSON *l = cJSON_AddObjectToObject(o, "limits"); // the user's limits (null = the hardware's)
-    add_num(l, "v_max", s.user.v_max, 3);
-    add_num(l, "i_max", s.user.i_max, 4);
-    add_num(l, "p_max", s.user.p_max, 2);
+    // The user's limits (null = the hardware's), at the precision they are stored with (µV, µA,
+    // mW): display rounding could round a limit UP and loosen it when the backup is restored.
+    cJSON *l = cJSON_AddObjectToObject(o, "limits");
+    add_num(l, "v_max", s.user.v_max, 6);
+    add_num(l, "i_max", s.user.i_max, 6);
+    add_num(l, "p_max", s.user.p_max, 3);
     cJSON *sim = cJSON_AddObjectToObject(o, "sim");
     {
         bool want_sim = s.sim;

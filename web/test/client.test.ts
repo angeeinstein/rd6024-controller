@@ -38,6 +38,23 @@ describe('API client', () => {
     expect(e.message).toBe(NO_ANSWER);
   });
 
+  it('gives up when the body stalls after the headers (the heartbeat must not hang)', async () => {
+    // Headers arrive, then the body never completes until the request is aborted.
+    setFetch(async (_url, init) => {
+      const signal = init?.signal;
+      const body = new ReadableStream({
+        start(controller) {
+          signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')));
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+    const e = (await api.status().catch((x: unknown) => x)) as ApiError;
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e.status).toBe(0);
+    expect(e.message).toBe(NO_ANSWER);
+  }, 8000);
+
   it('sends JSON bodies and builds the history query', async () => {
     let seen: { url: string; init?: RequestInit } | null = null;
     setFetch(async (url, init) => {
