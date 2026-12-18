@@ -234,8 +234,9 @@ bool battery_lib_start(void) {
         const cJSON *format = cJSON_GetObjectItemCaseSensitive(o, "format");
         if (cJSON_IsObject(o) && cJSON_IsNumber(format) && format->valuedouble > kFormat) {
             // Written by a newer firmware: never rewritten in an older format.
+            const int stored_format = format->valueint; // before the delete frees it
             cJSON_Delete(o);
-            ESP_LOGW(TAG, "%s has format %d, newer than %d: not used", kLibPath, format->valueint, kFormat);
+            ESP_LOGW(TAG, "%s has format %d, newer than %d: not used", kLibPath, stored_format, kFormat);
             g_unavailable = "The battery library was written by a newer firmware. Update the firmware to use it; this "
                             "one leaves it unchanged. Charging still works.";
             return false;
