@@ -209,6 +209,12 @@ struct Service {
     // before it may have succeeded since the last read), when leaving Local mode (the front panel
     // may have changed anything) and when the link comes back after being lost.
     int64_t fresh_read_after_ms = -1;
+    // The REAL supply's output could be on (or come on): set by every read that does not show it
+    // off and by every accepted on-write (or preset recall); cleared only by a read showing it
+    // off with nothing outstanding. Unlike the cached state it survives transport resets (baud
+    // change, mode switch), so switching to the simulator can never abandon a running output
+    // just because the new transport has not answered yet.
+    bool real_out_maybe_on = false;
     bool unknown_reported = false;
     int64_t cc_cv_since_ms = -1;
     int64_t last_stop_ms = -1;
@@ -380,6 +386,28 @@ void normalize_to_registers_locked(Setpoints &sp) {
     }
 }
 
+// May the controller switch from the real supply to the simulator? Only when nothing can leave the
+// real output running unsupervised: it must be off as READ from the supply (real_out_maybe_on
+// survives transport resets, so a reset that makes the link "none" cannot skip this), and no write
+// may be queued, on the wire or pending. With no supply ever seen since boot, the flag is clear.
+bool sim_enable_allowed_locked(char *err, size_t len) {
+    const Service &s = *g_svc;
+    if (s.sim_on) {
+        return true;
+    }
+    if (s.sched.pending_writes() > 0 || s.sched.write_in_flight() || !s.pending.empty() ||
+        s.fresh_read_after_ms >= 0) {
+        snprintf(err, len, "Writes to the real supply are still on their way. Try again in a moment.");
+        return false;
+    }
+    if (s.real_out_maybe_on) {
+        snprintf(err, len, "The real supply's output may be on. Switch it off, and let the controller read it back, "
+                           "before switching to the simulator.");
+        return false;
+    }
+    return true;
+}
+
 // The sentence (and status) when a value cannot be encoded: a range model whose current range is
 // not read yet (409), or a value too large for the 16-bit register (422).
 int encode_failed_locked(const char *what, float value, const char *unit, bool is_current, char *err, size_t len) {
@@ -493,6 +521,15 @@ void no_model_text_locked(char *err, size_t len) {
 
 // Queues a write and maps the result to an HTTP status. Caller holds g_mtx.
 int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err, size_t len) {
+    // An on-write or a preset recall (which may switch on with "Take Out") to the real supply.
+    if (!g_svc->sim_on) {
+        for (size_t k = 0; k < count; k++) {
+            const uint16_t reg = static_cast<uint16_t>(start + k);
+            if ((reg == rdc::reg::kOutput && values[k] != 0) || reg == rdc::reg::kPreset) {
+                g_svc->real_out_maybe_on = true;
+            }
+        }
+    }
     const rdc::QueueResult q = g_svc->sched.queue_write(start, values, count);
     switch (q) {
         case rdc::QueueResult::queued:
@@ -785,6 +822,13 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
             s.check_limits = true;
         }
     }
+    // The real output as read: only a read showing it off, with nothing outstanding, clears the flag.
+    if (!s.sim_on) {
+        const bool off_confirmed = st.output && !*st.output && s.pending.empty() &&
+                                   s.sched.pending_writes() == 0 && !s.sched.write_in_flight();
+        s.real_out_maybe_on = !off_confirmed;
+    }
+
     // A status read sent after a failed write (with nothing outstanding) shows what the supply
     // holds: requests are accepted again.
     if (s.fresh_read_after_ms >= 0 && t_ms > s.fresh_read_after_ms && s.sched.pending_writes() == 0 &&
@@ -2242,22 +2286,8 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
         Service &s = *g_svc;
         // Leaving a real supply with its output on (or with writes still on their way, or with
         // its output state unknown while it answers) would leave it unsupervised.
-        if (enabled && !s.sim_on && s.sched.link(now_ms()) != LinkState::none) {
-            // Only a READ may confirm the output is off: an "off" still on the wire (or queued, or
-            // pending) could fail, and the switch would then leave the real output running.
-            if (s.sched.pending_writes() > 0 || s.sched.write_in_flight() || !s.pending.empty() ||
-                s.fresh_read_after_ms >= 0) {
-                snprintf(err, err_len, "Writes to the real supply are still on their way. Try again in a moment.");
-                return 409;
-            }
-            if (!s.state.output) {
-                snprintf(err, err_len, "The real supply's output state is not known yet. Try again in a moment.");
-                return 409;
-            }
-            if (*s.state.output) {
-                snprintf(err, err_len, "The real supply's output is on. Switch it off before switching to the simulator.");
-                return 409;
-            }
+        if (enabled && !sim_enable_allowed_locked(err, err_len)) {
+            return 409;
         }
         s.want_sim = enabled;
         snprintf(s.want_model, sizeof(s.want_model), "%s", model_name);
@@ -2328,6 +2358,19 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
         cJSON_Delete(o);
         snprintf(err, err_len, "The supply service is not running.");
         return 409;
+    }
+    // The whole transition is checked first, before anything changes or any transport reset is
+    // scheduled: a restore that turns the simulator on must pass the same check as /api/sim.
+    {
+        const cJSON *sim_in = cJSON_GetObjectItemCaseSensitive(o, "sim");
+        const cJSON *en = sim_in != nullptr ? cJSON_GetObjectItemCaseSensitive(sim_in, "enabled") : nullptr;
+        if (cJSON_IsTrue(en)) {
+            Lock lock;
+            if (!sim_enable_allowed_locked(err, err_len)) {
+                cJSON_Delete(o);
+                return 409;
+            }
+        }
     }
     int status = 200;
     // Limits: through the guard when the model is known, else stored as they are (the guard
@@ -2408,9 +2451,11 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
         if (b >= 1200 && b <= 921600) {
             store_set_u32(kNsPsu, "baud", b);
             Lock lock;
-            g_svc->baud = b;
-            g_svc->switch_pending = true; // re-open the UART at the new rate
-            wake_task();
+            if (g_svc->baud != b) { // reset the transport only for a real change
+                g_svc->baud = b;
+                g_svc->switch_pending = true; // re-open the UART at the new rate
+                wake_task();
+            }
         }
     }
     const cJSON *sim = cJSON_GetObjectItemCaseSensitive(o, "sim");
