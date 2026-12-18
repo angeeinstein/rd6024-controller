@@ -36,8 +36,21 @@ static volatile bool s_busy = false;
 static volatile ota_github_phase_t s_phase = OTA_GH_IDLE;
 static char s_err[96] = "";
 static job_t s_job;
-static ota_github_check_cb s_cb;
-static void *s_cb_ctx;
+
+// The last check, for GET /api/ota/check. Written by the OTA task, read by httpd: copied under a
+// spinlock (a plain memcpy of < 1 KB).
+static portMUX_TYPE s_check_mux = portMUX_INITIALIZER_UNLOCKED;
+static ota_github_check_t s_check;
+static ota_github_check_state_t s_check_state = OTA_GH_CHECK_IDLE;
+
+static void store_check(const ota_github_check_t *r, ota_github_check_state_t state) {
+    taskENTER_CRITICAL(&s_check_mux);
+    if (r != NULL) {
+        s_check = *r;
+    }
+    s_check_state = state;
+    taskEXIT_CRITICAL(&s_check_mux);
+}
 
 // --- versions --------------------------------------------------------------------------------------
 
@@ -333,14 +346,13 @@ static void ota_task(void *arg) {
     // An install reports "downloading" from the start (its check is part of it), so the UI never
     // sees "idle" while an install runs.
     s_phase = s_job == JOB_INSTALL ? OTA_GH_DOWNLOADING : OTA_GH_CHECKING;
+    store_check(NULL, OTA_GH_CHECK_CHECKING);
     do_check(&r);
+    store_check(&r, r.ok ? OTA_GH_CHECK_DONE : OTA_GH_CHECK_ERROR); // installs record it too
 
     if (s_job == JOB_CHECK) {
         s_phase = OTA_GH_IDLE;
         s_busy = false;
-        if (s_cb != NULL) {
-            s_cb(&r, s_cb_ctx);
-        }
         vTaskDelete(NULL);
         return;
     }
@@ -369,6 +381,7 @@ static void ota_task(void *arg) {
     }
     if (result > 0) {
         s_err[0] = '\0';
+        s_phase = OTA_GH_DONE; // the UI shows "done" until the reboot
         ota_schedule_reboot(); // s_busy stays true: the reboot ends it
         vTaskDelete(NULL);
         return;
@@ -381,8 +394,9 @@ static void ota_task(void *arg) {
 }
 
 static bool start(job_t job, char *err, size_t err_len) {
+    // ota_busy() also covers "installed, waiting for the reboot": no second update then.
     if (s_busy || ota_busy()) {
-        snprintf(err, err_len, "An update or check is already running.");
+        snprintf(err, err_len, "An update or check is already running, or the controller is about to restart.");
         return false;
     }
     s_busy = true;
@@ -401,14 +415,18 @@ static bool start(job_t job, char *err, size_t err_len) {
     return true;
 }
 
-bool ota_github_start_check(ota_github_check_cb cb, void *ctx, char *err, size_t err_len) {
-    if (s_busy) {
-        snprintf(err, err_len, "An update or check is already running.");
-        return false;
-    }
-    s_cb = cb;
-    s_cb_ctx = ctx;
+bool ota_github_start_check(char *err, size_t err_len) {
     return start(JOB_CHECK, err, err_len);
+}
+
+void ota_github_get_check(ota_github_check_t *out, ota_github_check_state_t *state) {
+    taskENTER_CRITICAL(&s_check_mux);
+    *out = s_check;
+    *state = s_check_state;
+    taskEXIT_CRITICAL(&s_check_mux);
+    if (out->current[0] == '\0') {
+        snprintf(out->current, sizeof(out->current), "%s", FIRMWARE_VERSION);
+    }
 }
 
 bool ota_github_start_install(char *err, size_t err_len) {

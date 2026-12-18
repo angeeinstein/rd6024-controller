@@ -13,11 +13,13 @@ const char *http_status_line(int status) {
         case 202: return "202 Accepted";
         case 400: return "400 Bad Request";
         case 401: return "401 Unauthorized";
+        case 403: return "403 Forbidden";
         case 404: return "404 Not Found";
         case 405: return "405 Method Not Allowed";
         case 408: return "408 Request Timeout";
         case 409: return "409 Conflict";
         case 413: return "413 Payload Too Large";
+        case 421: return "421 Misdirected Request";
         case 422: return "422 Unprocessable Entity";
         case 429: return "429 Too Many Requests";
         case 502: return "502 Bad Gateway";

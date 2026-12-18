@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -39,9 +40,41 @@ static bool s_token_found = false;
 static uint8_t s_token_tail[OTA_TOKEN_MAX];
 static size_t s_token_tail_len = 0;
 
+// Boot watchdog for a fresh update: while the running image is still "pending verify", a hang
+// before ota_mark_valid() (a deadlock rather than a crash) would never roll back. A one-shot
+// timer restarts the device after this long; the bootloader then goes back to the old image.
+#define BOOT_VERIFY_TIMEOUT_US (90LL * 1000 * 1000)
+static esp_timer_handle_t s_verify_timer = NULL;
+
+static void verify_timeout(void *arg) {
+    (void)arg;
+    ESP_LOGE(TAG, "new firmware did not finish booting in 90 s: restarting to roll back");
+    esp_restart();
+}
+
+static void arm_verify_timer(void) {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    if (run == NULL || esp_ota_get_state_partition(run, &st) != ESP_OK || st != ESP_OTA_IMG_PENDING_VERIFY) {
+        return;
+    }
+    const esp_timer_create_args_t args = {
+        .callback = verify_timeout,
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "ota_verify",
+        .skip_unhandled_events = true,
+    };
+    if (esp_timer_create(&args, &s_verify_timer) == ESP_OK &&
+        esp_timer_start_once(s_verify_timer, BOOT_VERIFY_TIMEOUT_US) == ESP_OK) {
+        ESP_LOGW(TAG, "new firmware on trial: it must finish booting within 90 s");
+    }
+}
+
 void ota_init(void) {
     if (s_lock == NULL) {
         s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf); // static: cannot fail
+        arm_verify_timer();
     }
 }
 
@@ -117,6 +150,13 @@ bool ota_begin(uint32_t total_bytes, ota_source_t source, char *err, size_t err_
     if (s_state == OTA_WRITING) {
         unlock();
         snprintf(err, err_len, "An update is already running.");
+        return false;
+    }
+    if (s_state == OTA_DONE) {
+        // The new image is already set for the next boot; a second update would write the slot
+        // the bootloader is about to start.
+        unlock();
+        snprintf(err, err_len, "New firmware is installed and the controller is about to restart.");
         return false;
     }
     char why[96] = "";
@@ -241,12 +281,17 @@ void ota_get_status(ota_status_t *out) {
 
 bool ota_busy(void) {
     lock();
-    bool busy = s_state == OTA_WRITING;
+    bool busy = s_state == OTA_WRITING || s_state == OTA_DONE;
     unlock();
     return busy;
 }
 
 void ota_mark_valid(void) {
+    if (s_verify_timer != NULL) {
+        esp_timer_stop(s_verify_timer);
+        esp_timer_delete(s_verify_timer);
+        s_verify_timer = NULL;
+    }
     const esp_partition_t *run = esp_ota_get_running_partition();
     esp_ota_img_states_t st;
     if (run != NULL && esp_ota_get_state_partition(run, &st) == ESP_OK &&

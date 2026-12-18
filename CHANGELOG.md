@@ -44,6 +44,18 @@ turns that section into its notes.
     - a help page per screen;
     - a mock device for development and tests.
   - **CI** now builds and tests the core, the web UI (with browser tests) and the firmware.
+  - **Hardened after independent reviews** of the supply path and of OTA, HTTP and admin:
+    - setpoints are checked against pending writes;
+    - limits are rounded down to the register step;
+    - STOP survives transport switches and also reaches a real supply in simulator mode;
+    - the STOP button toggles Local only on release, and a stuck button is detected;
+    - no setpoints are accepted on a lost link;
+    - the `X-RD6024` header against cross-site requests, and a `Host` check against DNS
+      rebinding;
+    - WebSocket clients that stop reading are dropped, so the web server never blocks;
+    - the update check runs in the background, and uploads are refused while the output is on;
+    - a PIN lockout that grows each round;
+    - a restart timer that rolls back a firmware that hangs at boot.
 
 ### Fixed
 - `rd_probe.py`:

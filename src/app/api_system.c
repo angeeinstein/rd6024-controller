@@ -319,9 +319,9 @@ static esp_err_t handler_admin_pin(httpd_req_t *req) {
     esp_err_t r;
     if (!admin_verify_pin(old_pin)) {
         r = http_send_error(req, 401, "The current PIN is wrong.");
-    } else if (new_pin == NULL || strlen(new_pin) < 4 || strlen(new_pin) > 32) {
-        r = http_send_error(req, 422, "The new PIN needs 4 to 32 characters.");
-    } else if (!admin_set_pin(new_pin)) {
+    } else if (!admin_pin_valid(new_pin)) {
+        r = http_send_error(req, 422, "The new PIN must be 4 to 12 digits.");
+    } else if (!admin_set_pin(new_pin, req)) {
         r = http_send_error(req, 500, "The PIN could not be saved.");
     } else {
         psu_service_event(PSU_EV_INFO, "pin_changed", "The admin PIN was changed.");
@@ -523,50 +523,66 @@ static esp_err_t handler_wifi_settings(httpd_req_t *req) {
 // OTA
 
 #define OTA_RECV_CHUNK 4096
+#define OTA_UPLOAD_DEADLINE_MS 120000 // a whole upload; a slow or stalled client cannot hold httpd longer
 
-// POST /api/ota/upload: the raw .bin as the body. Runs on the httpd task (20-30 s): ESP-IDF 5.2
-// purges an unread request body when a handler returns, so the upload cannot be handed to a
-// worker. The physical STOP button keeps working meanwhile.
+// Answers and closes the connection without reading the rest of the body (ESP_FAIL makes httpd
+// close the socket instead of draining megabytes of firmware).
+static esp_err_t upload_refuse(httpd_req_t *req, int status, const char *msg) {
+    httpd_resp_set_hdr(req, "Connection", "close");
+    http_send_error(req, status, msg);
+    return ESP_FAIL;
+}
+
+// POST /api/ota/upload: the raw .bin as the body. Runs on the httpd task: ESP-IDF 5.2 purges an
+// unread request body when a handler returns, so the upload cannot be handed to a worker. While
+// it runs no other request is served, network STOP included, so it is refused while the output
+// is on or an engine owns it, and limited to 120 s. The physical STOP button always works.
 static esp_err_t handler_ota_upload(httpd_req_t *req) {
-    // Refusals are decided before a byte of the body is read. The answer goes out with
-    // "Connection: close" and the handler returns ESP_FAIL, so httpd closes the socket instead
-    // of reading (and discarding) megabytes of firmware first.
+    // Every refusal is decided before a byte of the body is read.
     if (!admin_check(req)) {
-        httpd_resp_set_hdr(req, "Connection", "close");
-        http_send_error(req, 401, "This needs the admin PIN.");
-        return ESP_FAIL;
+        return upload_refuse(req, 401, "This needs the admin PIN.");
     }
     int content_len = (int)req->content_len;
     if (content_len <= 0) {
-        return http_send_error(req, 400, "The upload is empty.");
+        return upload_refuse(req, 400, "The upload is empty.");
     }
     char err[96];
+    if (psu_service_owns_output_engine(err, sizeof(err))) {
+        return upload_refuse(req, 409, err);
+    }
+    if (psu_service_output_on()) {
+        return upload_refuse(req, 409,
+                             "The output is on. Switch it off before uploading firmware: STOP from the web "
+                             "page cannot work during an upload.");
+    }
     if (!ota_begin((uint32_t)content_len, OTA_SRC_UPLOAD, err, sizeof(err))) {
-        httpd_resp_set_hdr(req, "Connection", "close");
-        http_send_error(req, 409, err);
-        return ESP_FAIL;
+        return upload_refuse(req, 409, err);
     }
     psu_service_event(PSU_EV_INFO, "ota_started", "A firmware upload started.");
     char *buf = malloc(OTA_RECV_CHUNK);
     if (buf == NULL) {
         ota_abort("Out of memory.");
-        return http_send_error(req, 500, "Out of memory.");
+        return upload_refuse(req, 500, "Out of memory.");
     }
+    const int64_t deadline = time_ms_since_boot() + OTA_UPLOAD_DEADLINE_MS;
     int remaining = content_len;
     bool ok = true;
-    int timeouts = 0;
     while (remaining > 0) {
+        if (time_ms_since_boot() > deadline) {
+            ota_abort("The upload took longer than 120 s.");
+            ok = false;
+            break;
+        }
         int want = remaining < OTA_RECV_CHUNK ? remaining : OTA_RECV_CHUNK;
         int r = httpd_req_recv(req, buf, want);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) {
-            continue;
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue; // 5 s without data (recv_wait_timeout); the deadline ends it
         }
         if (r <= 0) {
             ota_abort("The upload was interrupted.");
             ok = false;
             break;
         }
-        timeouts = 0;
         if (!ota_write(buf, (size_t)r)) {
             ok = false;
             break;
@@ -575,14 +591,21 @@ static esp_err_t handler_ota_upload(httpd_req_t *req) {
     }
     free(buf);
     if (ok) {
-        ok = ota_end();
-    }
-    if (!ok) {
+        ok = ota_end(); // the whole body was read; a normal answer is fine
+        if (!ok) {
+            ota_status_t st;
+            ota_get_status(&st);
+            psu_service_event(PSU_EV_WARNING, "ota_failed", st.error);
+            led_event(LED_EV_ERROR);
+            return http_send_error(req, 400, st.error[0] ? st.error : "The update failed.");
+        }
+    } else {
         ota_status_t st;
         ota_get_status(&st);
         psu_service_event(PSU_EV_WARNING, "ota_failed", st.error);
         led_event(LED_EV_ERROR);
-        return http_send_error(req, 400, st.error[0] ? st.error : "The update failed.");
+        // Body not fully read: answer and close, so httpd does not drain the rest.
+        return upload_refuse(req, 400, st.error[0] ? st.error : "The update failed.");
     }
     psu_service_event(PSU_EV_INFO, "ota_installed",
                       "New firmware installed from an upload. Restarting.");
@@ -592,40 +615,38 @@ static esp_err_t handler_ota_upload(httpd_req_t *req) {
     return ESP_OK;
 }
 
-// GET /api/ota/check: asks GitHub on the OTA task; the answer is sent from there, so the httpd
-// task stays free (and needs no TLS stack).
-static void ota_check_done(const ota_github_check_t *r, void *ctx) {
-    httpd_req_t *areq = (httpd_req_t *)ctx;
-    if (!r->ok) {
-        http_send_error(areq, 502, r->error);
-    } else {
-        cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "current", r->current);
-        cJSON_AddStringToObject(o, "latest", r->latest);
-        cJSON_AddBoolToObject(o, "newer", r->newer);
-        add_str_or_null(o, "url", r->page_url);
-        cJSON_AddBoolToObject(o, "installable", r->newer && r->asset_url[0] != '\0');
-        if (r->size > 0) {
-            cJSON_AddNumberToObject(o, "size", r->size);
-        } else {
-            cJSON_AddNullToObject(o, "size");
-        }
-        http_send_cjson(areq, 200, o);
-    }
-    httpd_req_async_handler_complete(areq);
-}
-
-static esp_err_t handler_ota_check(httpd_req_t *req) {
-    httpd_req_t *areq = NULL;
-    if (httpd_req_async_handler_begin(req, &areq) != ESP_OK) {
-        return http_send_error(req, 503, "The server is busy. Try again.");
-    }
-    char err[96];
-    if (!ota_github_start_check(ota_check_done, areq, err, sizeof(err))) {
-        httpd_req_async_handler_complete(areq);
+// POST /api/ota/check: starts a check of GitHub Releases on the OTA task and answers 202 at once.
+// The answer is never sent from that task (in ESP-IDF 5.2 an async request shares the server's
+// response headers, so sending from another task is unsafe); GET /api/ota/check reads the result.
+static esp_err_t handler_ota_check_start(httpd_req_t *req) {
+    char err[120];
+    if (!ota_github_start_check(err, sizeof(err))) {
         return http_send_error(req, 409, err);
     }
-    return ESP_OK;
+    return http_send_json(req, 202, "{\"state\":\"checking\"}", 0);
+}
+
+// GET /api/ota/check: the last check.
+static esp_err_t handler_ota_check_get(httpd_req_t *req) {
+    static ota_github_check_t r; // httpd is one task; keeps ~800 bytes off its stack
+    ota_github_check_state_t state;
+    ota_github_get_check(&r, &state);
+    static const char *const kStates[] = {"idle", "checking", "done", "error"};
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "state", kStates[state]);
+    cJSON_AddStringToObject(o, "current", r.current);
+    const bool have = state == OTA_GH_CHECK_DONE;
+    add_str_or_null(o, "latest", have ? r.latest : NULL);
+    cJSON_AddBoolToObject(o, "newer", have && r.newer);
+    cJSON_AddBoolToObject(o, "installable", have && r.newer && r.asset_url[0] != '\0');
+    if (have && r.size > 0) {
+        cJSON_AddNumberToObject(o, "size", r.size);
+    } else {
+        cJSON_AddNullToObject(o, "size");
+    }
+    add_str_or_null(o, "url", have ? r.page_url : NULL);
+    add_str_or_null(o, "error", state == OTA_GH_CHECK_ERROR ? r.error : NULL);
+    return http_send_cjson(req, 200, o);
 }
 
 static esp_err_t handler_ota_install(httpd_req_t *req) {
@@ -651,10 +672,10 @@ static esp_err_t handler_ota_status(httpd_req_t *req) {
     const char *error = NULL;
     if (st.state == OTA_WRITING) {
         state = "writing";
+    } else if (st.state == OTA_DONE || phase == OTA_GH_DONE) {
+        state = "done"; // before "downloading": the GitHub task is still alive until the reboot
     } else if (phase == OTA_GH_DOWNLOADING) {
         state = "downloading";
-    } else if (st.state == OTA_DONE) {
-        state = "done";
     } else if (gh_err[0] != '\0') {
         state = "error";
         error = gh_err;
@@ -706,7 +727,8 @@ const httpd_uri_t API_SYSTEM_ROUTES[] = {
     {.uri = "/api/wifi/networks/*", .method = HTTP_POST, .handler = handler_wifi_connect},
     {.uri = "/api/wifi/settings", .method = HTTP_PUT, .handler = handler_wifi_settings},
     {.uri = "/api/ota/upload", .method = HTTP_POST, .handler = handler_ota_upload},
-    {.uri = "/api/ota/check", .method = HTTP_GET, .handler = handler_ota_check},
+    {.uri = "/api/ota/check", .method = HTTP_POST, .handler = handler_ota_check_start},
+    {.uri = "/api/ota/check", .method = HTTP_GET, .handler = handler_ota_check_get},
     {.uri = "/api/ota/install", .method = HTTP_POST, .handler = handler_ota_install},
     {.uri = "/api/ota/status", .method = HTTP_GET, .handler = handler_ota_status},
 };

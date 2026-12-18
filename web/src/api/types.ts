@@ -309,6 +309,10 @@ export interface Info {
 }
 
 export interface OtaCheck {
+  /** the check runs in the background: poll while "checking" */
+  state?: 'idle' | 'checking' | 'done' | 'error';
+  /** a sentence when state is "error", e.g. GitHub could not be reached */
+  error?: string | null;
   current: string;
   latest: string | null;
   newer: boolean;

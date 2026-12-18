@@ -102,6 +102,7 @@ function UpdateCard() {
   const [checking, setChecking] = useState(false);
   const [install, setInstall] = useState<{ state: string; progress: number | null; source?: string | null; partition?: string | null } | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const outOn = useApp((s) => (s.supply?.out.on ?? s.status?.out.on) === true);
 
   const pick = (f: File | undefined | null) => {
     if (!f) return;
@@ -125,7 +126,7 @@ function UpdateCard() {
         <p>
           <b>{file.name}</b> ({fmtBytes(file.size)}) is sent to the controller, which then restarts. The output of the supply stays as it is; the supply keeps its setpoints while the controller restarts.
         </p>
-        <p>This takes about a minute. Keep this page open.</p>
+        <p>Sending the file takes up to about two minutes; keep this page open. Switch the output off first: while the file is sent, STOP over the network cannot reach the controller.</p>
       </>,
       'Install',
       () =>
@@ -143,12 +144,29 @@ function UpdateCard() {
     );
   };
 
-  const doCheck = () => {
+  // the check runs on the controller in the background: start it, then ask every second
+  const doCheck = async () => {
     setChecking(true);
-    api
-      .otaCheck()
-      .then(setCheck, (e: unknown) => toast(errorMessage(e), 'err'))
-      .finally(() => setChecking(false));
+    setCheck(null);
+    try {
+      await api.otaCheckStart();
+      for (let k = 0; k < 60; k++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const c = await api.otaCheck();
+        if (c.state === 'checking') continue;
+        if (c.state === 'error') {
+          toast(c.error ?? 'The check for updates failed. Try again later.', 'err');
+          return;
+        }
+        setCheck(c);
+        return;
+      }
+      toast('The check for updates took longer than a minute. Try again later.', 'err');
+    } catch (e) {
+      toast(errorMessage(e), 'err');
+    } finally {
+      setChecking(false);
+    }
   };
 
   const doInstall = () => {
@@ -196,6 +214,11 @@ function UpdateCard() {
   return (
     <Card title="Firmware update" testId="ota">
       <p>An update replaces the firmware and this web page together. Settings are kept. If the new firmware does not start, the controller goes back to the old one by itself.</p>
+      {outOn ? (
+        <p className="note warn" data-testid="ota-output-on">
+          The output is on. Switch it off before updating: while the file is sent (up to about two minutes), STOP over the network does not work.
+        </p>
+      ) : null}
       <div
         className={`dropzone${hot ? ' hot' : ''}`}
         onDragOver={(e) => {
@@ -229,7 +252,7 @@ function UpdateCard() {
           Install file
         </button>
         <span className="sp" />
-        <button className="btn" disabled={checking || install !== null} onClick={doCheck} data-testid="ota-check">
+        <button className="btn" disabled={checking || install !== null} onClick={() => void doCheck()} data-testid="ota-check">
           {checking ? 'Checking…' : 'Check for updates'}
         </button>
       </div>

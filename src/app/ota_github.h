@@ -26,12 +26,20 @@ typedef struct {
     char error[96];        // a sentence for a person when !ok
 } ota_github_check_t;
 
-// Called on the OTA task when a check finishes.
-typedef void (*ota_github_check_cb)(const ota_github_check_t *result, void *ctx);
+typedef enum {
+    OTA_GH_CHECK_IDLE,     // no check since boot
+    OTA_GH_CHECK_CHECKING,
+    OTA_GH_CHECK_DONE,     // result valid
+    OTA_GH_CHECK_ERROR,    // result.error says why
+} ota_github_check_state_t;
 
-// Starts a check in the background; cb is called with the result. False (with err) if a check or
-// install is already running or the task cannot start (then cb is never called).
-bool ota_github_start_check(ota_github_check_cb cb, void *ctx, char *err, size_t err_len);
+// Starts a check in the background (POST /api/ota/check). False (with err) if a check or install
+// is already running, a new image waits for the reboot, or the task cannot start. Nothing is
+// ever sent to a client from the OTA task: GET /api/ota/check reads the stored result.
+bool ota_github_start_check(char *err, size_t err_len);
+
+// The last check result and its state (also the check an install did).
+void ota_github_get_check(ota_github_check_t *out, ota_github_check_state_t *state);
 
 // Starts check + download + install in the background; on success the device reboots. Progress:
 // ota_get_status() for bytes, ota_github_get_status() for the phase and errors.
@@ -41,6 +49,7 @@ typedef enum {
     OTA_GH_IDLE,
     OTA_GH_CHECKING,
     OTA_GH_DOWNLOADING, // connecting or streaming (the OTA core says how many bytes are written)
+    OTA_GH_DONE,        // installed; the reboot follows
 } ota_github_phase_t;
 
 // phase now, and the last install error ("" if none).

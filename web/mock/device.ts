@@ -37,7 +37,23 @@ export interface MockRequest {
   /** length of a raw body (firmware upload) */
   rawLength?: number;
   cookie?: string;
+  /** the request carried the header X-RD6024 (needed for every POST, PUT and DELETE) */
+  csrf?: boolean;
+  /** the Host header; undefined skips the check (unit tests) */
+  host?: string;
 }
+
+/** Spec: the Host must be an IP address, a *.local name or the device's own hostname, against
+    DNS rebinding. localhost passes too (development). */
+export function hostAllowed(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  if (/^\[[0-9a-f:.]+\](:\d+)?$/.test(h)) return true; // IPv6 literal
+  const name = h.replace(/:\d+$/, '');
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(name)) return true;
+  return name === 'localhost' || name.endsWith('.local') || name === 'rd6024-1a2b3c';
+}
+
+export const CSRF_SENTENCE = "This request must come from the controller's own web page (header X-RD6024 missing).";
 
 export interface MockResponse {
   status: number;
@@ -130,6 +146,11 @@ export class MockDevice {
   private prevScan: ScanResult[] | null = null;
   /** test hook (POST /api/_mock): refuse firmware uploads with 409, as while a charge runs */
   refuseOta = false;
+  /** test hook: the next update checks fail as if GitHub could not be reached */
+  otaCheckFails = false;
+  private otaCheck: { state: 'idle' | 'checking' | 'done' | 'error'; doneAt: number } = { state: 'idle', doneAt: 0 };
+  /** lockout rounds: 30 s, doubling each round up to 15 min */
+  private lockRounds = 0;
   settings: SupplySettings = { backlight: 4, buzzer: true, boot_power: false, take_ok: true, take_out: false, logo: true, language: 0 };
   presets: Preset[] = Array.from({ length: 9 }, (_, k) => ({
     n: k + 1,
@@ -485,7 +506,12 @@ export class MockDevice {
 
   // ------------------------------------------------------------------ HTTP
   handle(req: MockRequest): MockResponse {
-    const res = this.route(req);
+    const res =
+      req.host !== undefined && !hostAllowed(req.host)
+        ? err(421, 'This controller answers only under its IP address or its .local name.')
+        : req.method !== 'GET' && req.method !== 'HEAD' && !req.csrf && req.path !== '/api/stop'
+          ? err(403, CSRF_SENTENCE)
+          : this.route(req);
     res.headers = { 'Cache-Control': 'no-store', ...(res.headers ?? {}) };
     return res;
   }
@@ -563,20 +589,22 @@ export class MockDevice {
         if (b.pin !== this.adminPin) {
           if (++this.wrongPins >= 5) {
             this.wrongPins = 0;
-            this.lockedUntil = this.now() + 30_000;
-            this.event('warning', 'pin_lockout', 'Five wrong admin PINs: unlocking is blocked for 30 s.');
-            return err(429, 'Too many wrong PINs. Try again in 30 s.');
+            const s = Math.min(900, 30 * 2 ** this.lockRounds++);
+            this.lockedUntil = this.now() + s * 1000;
+            this.event('warning', 'pin_lockout', `Five wrong admin PINs: unlocking is blocked for ${s} s.`);
+            return err(429, `Too many wrong PINs. Try again in ${s} s.`);
           }
           return err(401, 'Wrong PIN. Try again.');
         }
         this.wrongPins = 0;
+        this.lockRounds = 0;
         const tok = `t${this.tokenSeq++}x${Math.floor(this.now() % 100000)}`;
         this.adminTokens.add(tok);
         return { status: 200, body: { admin: true, expires_s: 600, default_pin: this.adminPin === ADMIN_PIN }, headers: { 'Set-Cookie': `rd_admin=${tok}; HttpOnly; Path=/; SameSite=Strict; Max-Age=600` } };
       }
       case 'POST /api/admin/pin': {
         if (b.old !== this.adminPin) return err(401, 'The current PIN is wrong.');
-        if (typeof b.new !== 'string' || !/^\d{4,8}$/.test(b.new)) return err(422, 'The new PIN must have 4 to 8 digits.');
+        if (typeof b.new !== 'string' || !/^\d{4,12}$/.test(b.new)) return err(422, 'The new PIN must have 4 to 12 digits.');
         if (b.new === ADMIN_PIN) return err(422, 'Choose a PIN other than the factory PIN 1234.');
         this.adminPin = b.new;
         this.event('info', 'pin_changed', 'The admin PIN was changed.');
@@ -610,6 +638,7 @@ export class MockDevice {
       case 'POST /api/_mock': {
         // test hooks of the mock only (not in the spec)
         if (typeof b.refuse_ota === 'boolean') this.refuseOta = b.refuse_ota;
+        if (typeof b.ota_check_fails === 'boolean') this.otaCheckFails = b.ota_check_fails;
         return ok();
       }
       case 'POST /api/admin/lock': {
@@ -649,8 +678,17 @@ export class MockDevice {
         this.event('info', 'ota', 'Firmware received. The controller restarts in 1.5 s.');
         return ok();
       }
-      case 'GET /api/ota/check':
-        return ok({ current: this.fwVersion, latest: '0.2.0', newer: this.fwVersion !== '0.2.0', installable: true, size: 1_482_752, url: 'https://github.com/angeeinstein/rd6024-controller/releases/tag/v0.2.0' });
+      case 'POST /api/ota/check':
+        if (this.otaCheck.state !== 'checking') this.otaCheck = { state: 'checking', doneAt: this.now() + 1200 };
+        return ok({ state: 'checking' }, 202);
+      case 'GET /api/ota/check': {
+        const c = this.otaCheck;
+        if (c.state === 'checking' && this.now() >= c.doneAt) c.state = this.otaCheckFails ? 'error' : 'done';
+        const base = { current: this.fwVersion, latest: null as string | null, newer: false, installable: false, size: null as number | null, url: null as string | null, error: null as string | null };
+        if (c.state === 'done') return ok({ ...base, state: 'done', latest: '0.2.0', newer: this.fwVersion !== '0.2.0', installable: true, size: 1_482_752, url: 'https://github.com/angeeinstein/rd6024-controller/releases/tag/v0.2.0' });
+        if (c.state === 'error') return ok({ ...base, state: 'error', error: 'GitHub could not be reached. Check that the controller’s Wi-Fi has internet access.' });
+        return ok({ ...base, state: c.state });
+      }
       case 'POST /api/ota/install':
         if (!admin) return needAdmin();
         if (this.ota.state === 'downloading' || this.ota.state === 'writing') return err(409, 'An update is already running.');
@@ -755,6 +793,7 @@ export class MockDevice {
   /** The checks of an upload that come before the body is read (spec: at once). */
   otaPrecheck(cookie: string | undefined): MockResponse | null {
     if (!this.adminOf(cookie)) return err(401, 'This needs the admin PIN.');
+    if (this.out.on) return err(409, 'Switch the output off before updating: STOP over the network does not work while the firmware is uploading.');
     if (this.refuseOta || this.owner === 'charger' || this.owner === 'sequence') return err(409, 'A charge or sequence controls the output. Stop it before updating.');
     return null;
   }

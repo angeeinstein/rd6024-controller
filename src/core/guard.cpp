@@ -120,14 +120,26 @@ size_t format_number(float value, char* buf, size_t size) {
   return out;
 }
 
-Guard::Guard(const Limits& hardware, float i_step) { set_hardware(hardware, i_step); }
+Guard::Guard(const Limits& hardware, float i_step, float v_step) { set_hardware(hardware, i_step, v_step); }
 
-void Guard::set_hardware(const Limits& hardware, float i_step) {
+void Guard::set_hardware(const Limits& hardware, float i_step, float v_step) {
   hardware_ = hardware;
   hardware_known_ = true;
   if (i_step > 0) i_step_ = i_step;
+  if (v_step > 0) v_step_ = v_step;
   update_limits();
 }
+
+namespace {
+// Rounds down to a whole number of steps (step 0: unchanged). The allowance of 1/1000 step keeps
+// a limit that is already on a step from dropping a whole step through float error (a float step
+// of 0.001f is slightly more than 0.001, so 6.0 / step is 5999.9997). At most it lets a limit
+// stand 1/1000 step (10 µV on a 10 mV supply) above the exact value, far below the resolution.
+float floor_to_step(float value, float step) {
+  if (!(step > 0)) return value;
+  return static_cast<float>(std::floor(static_cast<double>(value) / step + 1e-3) * step);
+}
+}  // namespace
 
 void Guard::update_limits() {
   if (!hardware_known_) {
@@ -137,8 +149,8 @@ void Guard::update_limits() {
   auto pick = [](const std::optional<float>& user, float hw) {
     return (user && *user < hw) ? *user : hw;
   };
-  limits_.v_max = pick(user_.v_max, hardware_.v_max);
-  limits_.i_max = pick(user_.i_max, hardware_.i_max);
+  limits_.v_max = floor_to_step(pick(user_.v_max, hardware_.v_max), v_step_);
+  limits_.i_max = floor_to_step(pick(user_.i_max, hardware_.i_max), i_step_);
   limits_.p_max = pick(user_.p_max, hardware_.p_max);
 }
 

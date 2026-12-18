@@ -36,6 +36,11 @@ export class ApiError extends Error {
   }
 }
 
+/** Every request that changes something carries this header (spec: against requests from other
+    web sites). A page on another site cannot add it without a CORS preflight, which the device
+    never approves. */
+export const CSRF_HEADER = 'X-RD6024';
+
 export const NO_ANSWER = 'The controller did not answer. Check the Wi-Fi connection and try again.';
 
 export function errorMessage(e: unknown): string {
@@ -50,7 +55,9 @@ function fallbackText(status: number): string {
   if (status === 401) return 'This needs the admin PIN.';
   if (status === 404) return 'The controller does not know this request. Its firmware may be older than this page.';
   if (status === 409) return 'Not possible right now.';
-  if (status === 429) return 'Too many wrong PINs. Wait 30 s and try again.';
+  if (status === 429) return 'Too many wrong PINs. Wait a while and try again.';
+  if (status === 403) return 'The controller refused this request: it must come from the controller’s own web page.';
+  if (status === 421) return 'The controller refused this request because of the address used to open the page. Open it by its IP address or its .local name.';
   if (status === 502) return 'The controller could not reach the internet (GitHub). Check its Wi-Fi connection.';
   if (status === 422) return 'The value was refused.';
   if (status >= 500) return `The controller had a problem (HTTP ${status}). Try again.`;
@@ -79,7 +86,7 @@ export async function request<T>(method: string, path: string, o: RequestOpts = 
   o.signal?.addEventListener('abort', abort);
   let res: Response;
   try {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = method === 'GET' || method === 'HEAD' ? {} : { [CSRF_HEADER]: '1' };
     let body: BodyInit | undefined;
     if (o.raw !== undefined) {
       headers['Content-Type'] = 'application/octet-stream';
@@ -151,7 +158,10 @@ export const api = {
   wifiDelete: (ssid: string) => del<unknown>(`/api/wifi/networks/${encodeURIComponent(ssid)}`),
 
   info: () => get<Info>('/api/info'),
-  otaCheck: () => get<OtaCheck>('/api/ota/check', { timeoutMs: 20000 }),
+  /** starts a check of GitHub Releases in the background (202) */
+  otaCheckStart: () => post<unknown>('/api/ota/check'),
+  /** the last check; state "checking" while it runs */
+  otaCheck: () => get<OtaCheck>('/api/ota/check'),
   otaInstall: () => post<unknown>('/api/ota/install'),
   otaStatus: () => get<OtaStatus>('/api/ota/status'),
   health: () => get<Health>('/api/health'),
@@ -169,6 +179,7 @@ export function uploadFirmware(file: Blob, onProgress: (f: number) => void): Pro
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/ota/upload');
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader(CSRF_HEADER, '1');
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
     };

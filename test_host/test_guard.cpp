@@ -283,3 +283,19 @@ TEST(names) {
   CHECK_EQ(http_status(Verdict::conflict), 409);
   CHECK_EQ(http_status(Verdict::refused), 422);
 }
+
+// A limit between two register steps is rounded down to a step, so no setpoint above it can be
+// encoded (review finding: 12.006 V on a 10 mV supply encoded to 12.01 V and was rewritten forever).
+TEST(limits_are_rounded_down_to_the_register_step) {
+  Guard g(hardware_limits(*model_by_name("RD6024")), 0.01f, 0.01f);
+  CHECK(g.set_limits(12.006f, 5.007f, std::nullopt, kCurrent).ok());
+  CHECK(std::fabs(g.limits().v_max - 12.00f) < 1e-5f);
+  CHECK(std::fabs(g.limits().i_max - 5.00f) < 1e-5f);
+  const Decision d = g.check(Source::manual, sp(12.006f, std::nullopt), kCurrent);
+  CHECK(!d.ok());
+  CHECK_EQ(d.http(), 422);
+  // A limit that is already on a step stays exactly there.
+  CHECK(g.set_limits(12.0f, std::nullopt, std::nullopt, kCurrent).ok());
+  CHECK(std::fabs(g.limits().v_max - 12.0f) < 1e-5f);
+  CHECK(g.check(Source::manual, sp(12.0f, std::nullopt), kCurrent).ok());
+}

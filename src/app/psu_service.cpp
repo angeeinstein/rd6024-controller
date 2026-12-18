@@ -106,6 +106,7 @@ constexpr size_t kEventCapacity = 128; // 128 x ~200 B: above the PSRAM malloc t
 constexpr size_t kSnapshotEvents = 20;
 constexpr size_t kPresetNameLen = 25;
 constexpr int64_t kStopRepeatMs = 2000;
+constexpr int64_t kStopAlarmRepeatMs = 5000;
 // Status reads after which an accepted write that still does not show is given up (it was lost or
 // refused); the read values count again.
 constexpr int kPendingMaxReads = 3;
@@ -168,6 +169,10 @@ struct Service {
     std::unique_ptr<rdc::ResistiveLoad> load;
     std::unique_ptr<rdc::SimTransport> sim_transport;
     std::unique_ptr<rdc::ModbusMaster> master;
+    // In simulator mode the UART stays open too, with its own master: a STOP must also reach a
+    // real supply that may still be plugged in (it would otherwise keep its output on, unwatched).
+    std::unique_ptr<rdc::ModbusMaster> uart_master;
+    bool uart_stop_pending = false; // send one "output off" on the UART (sim mode), psu task
 
     // Mode (written by HTTP handlers as a request, applied by the psu task).
     bool sim_on = false;
@@ -202,6 +207,7 @@ struct Service {
     bool unknown_reported = false;
     int64_t cc_cv_since_ms = -1;
     int64_t last_stop_ms = -1;
+    int64_t last_stop_alarm_ms = -1; // rate limit of "output_on_during_stop"
 
     char preset_names[10][kPresetNameLen] = {};
 };
@@ -261,6 +267,9 @@ void apply_pending_stop_locked() {
     Setpoints off;
     off.on = false; // the STOP write itself
     g_svc->pending.accept(off);
+    if (g_svc->sim_on) {
+        g_svc->uart_stop_pending = true; // and to a real supply on the UART (see Service)
+    }
     g_svc->state_seq++;
     g_svc->last_stop_ms = now;
     if (repeat) {
@@ -306,6 +315,30 @@ Setpoints current_locked() {
 void clear_pending_locked() {
     g_svc->pending.clear();
     g_svc->check_limits = true;
+}
+
+// Setpoint changes (and anything that can switch the output on) need a live link: a request
+// checked against values that are seconds old could pass a limit it should not. Output OFF and
+// STOP never come here. Returns false with the 409 sentence in err.
+bool require_link_ok_locked(char *err, size_t len) {
+    if (g_svc->sched.link(now_ms()) == LinkState::ok) {
+        return true;
+    }
+    snprintf(err, len, "The supply is not answering right now; try again when the link is back.");
+    return false;
+}
+
+// The sentence (and status) when a value cannot be encoded: a range model whose current range is
+// not read yet (409), or a value too large for the 16-bit register (422).
+int encode_failed_locked(const char *what, float value, const char *unit, bool is_current, char *err, size_t len) {
+    if (is_current && g_svc->model != nullptr && g_svc->model->has_ranges() && !g_svc->state.current_range) {
+        snprintf(err, len, "The current range of the supply is not known yet. Try again in a moment.");
+        return 409;
+    }
+    char a[16];
+    rdc::format_number(value, a, sizeof(a));
+    snprintf(err, len, "%s %s %s is above what this supply can store.", what, a, unit);
+    return 422;
 }
 
 double round_to(float v, int decimals) {
@@ -431,17 +464,15 @@ int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err
 int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
     Service &s = *g_svc;
     std::optional<uint16_t> v, i;
-    if (sp.v_set) {
-        if (s.model == nullptr || !(v = rdc::encode_voltage(*s.model, *sp.v_set))) {
-            snprintf(err, len, "The voltage cannot be encoded for this supply.");
-            return 422;
-        }
+    if ((sp.v_set || sp.i_set) && s.model == nullptr) {
+        no_model_text_locked(err, len);
+        return 409;
     }
-    if (sp.i_set) {
-        if (s.model == nullptr || !(i = rdc::encode_current(*s.model, *sp.i_set, s.state.current_range))) {
-            snprintf(err, len, "The current range of the supply is not known yet. Try again in a moment.");
-            return 409;
-        }
+    if (sp.v_set && !(v = rdc::encode_voltage(*s.model, *sp.v_set))) {
+        return encode_failed_locked("The voltage", *sp.v_set, "V", false, err, len);
+    }
+    if (sp.i_set && !(i = rdc::encode_current(*s.model, *sp.i_set, s.state.current_range))) {
+        return encode_failed_locked("The current", *sp.i_set, "A", true, err, len);
     }
     // All or nothing: a request must not change the supply in part. Make sure every write it
     // needs fits before queueing the first (coalescing may need fewer slots; never more).
@@ -480,9 +511,11 @@ void enforce_limits_locked(const char *why) {
     if (!fix.v_set && !fix.i_set) {
         return;
     }
-    char err[96];
+    char err[160];
     if (queue_setpoints_locked(fix, err, sizeof(err)) != 200) {
-        ESP_LOGW(TAG, "could not lower the setpoints: %s", err);
+        // Queue full (503) or current range not read yet: try again after the next status read.
+        ESP_LOGW(TAG, "could not lower the setpoints yet: %s", err);
+        s.check_limits = true;
         return;
     }
     char text[160], a[16], b[16];
@@ -546,6 +579,7 @@ void apply_mode_locked() {
     s.switch_pending = false;
     s.pending.clear(); // writes for the old transport will not happen
     s.master.reset();
+    s.uart_master.reset();
     s.sim_transport.reset();
     s.sim.reset();
     s.load.reset();
@@ -564,11 +598,15 @@ void apply_mode_locked() {
         s.sim->set_load(s.load.get());
         s.sim_transport = std::make_unique<rdc::SimTransport>(*s.sim, s.clock, kSimLatencyUs, kDefaultBaud);
         transport = s.sim_transport.get();
-    } else {
-        if (!s.uart.ready() || s.uart.baud() != s.baud) {
-            s.uart.begin(PSU_UART_NUM, PIN_PSU_TX, PIN_PSU_RX, s.baud);
-        }
+    }
+    // The UART is opened in both modes: in sim mode only for STOP (see Service::uart_master).
+    if (!s.uart.ready() || s.uart.baud() != s.baud) {
+        s.uart.begin(PSU_UART_NUM, PIN_PSU_TX, PIN_PSU_RX, s.baud);
+    }
+    if (!s.sim_on) {
         transport = s.uart.ready() ? static_cast<rdc::Transport *>(&s.uart) : nullptr;
+    } else if (s.uart.ready()) {
+        s.uart_master = std::make_unique<rdc::ModbusMaster>(s.uart, s.clock);
     }
     s.transport_ok = transport != nullptr;
     if (transport != nullptr) {
@@ -577,13 +615,18 @@ void apply_mode_locked() {
 
     // A different supply: nothing known about it yet. User limits and a latched STOP stay.
     const rdc::UserLimits user = s.guard.user_limits();
-    const bool stopped = s.guard.stop_latched();
+    const bool latched = s.guard.stop_latched();
+    // A STOP that was released before it reached the supply must still be sent.
+    const bool stopped = latched || s.sched.stop_pending();
     s.guard = rdc::Guard();
     s.guard.restore_user_limits(user);
-    if (stopped) {
+    if (latched) {
         s.guard.stop();
     }
     s.sched = rdc::PollScheduler();
+    if (stopped && s.sim_on) {
+        s.uart_stop_pending = true; // the old (real) supply gets its "output off" too
+    }
     if (stopped) {
         // The old scheduler's output-off write is gone with it: a latched STOP (also one pressed
         // before the first transport setup) must still reach the supply.
@@ -625,6 +668,18 @@ void update_model_locked() {
         }
         return;
     }
+    // Another (or an unknown) model: values scaled with the old model must not be shown as live.
+    s.state.v_set.reset();
+    s.state.i_set.reset();
+    s.state.v_out.reset();
+    s.state.i_out.reset();
+    s.state.p_out.reset();
+    s.state.v_in.reset();
+    s.state.v_battery.reset();
+    for (auto &preset : s.state.presets) {
+        preset.reset(); // M0 holds the OVP/OCP in force
+    }
+    clear_pending_locked();
     s.model = m;
     s.sched.set_model(m);
     if (m == nullptr) {
@@ -633,7 +688,9 @@ void update_model_locked() {
         return;
     }
     const uint16_t idiv = m->has_ranges() ? m->i_div_by_range[m->range_count - 1] : m->i_div;
-    s.guard.set_hardware(rdc::hardware_limits(*m), 1.0f / static_cast<float>(idiv));
+    // The steps make the guard round the limits in force down to what the registers can hold.
+    s.guard.set_hardware(rdc::hardware_limits(*m), 1.0f / static_cast<float>(idiv),
+                         1.0f / static_cast<float>(m->v_div));
     s.check_limits = true;
     char fw[12] = "?";
     if (s.state.firmware_raw) {
@@ -705,6 +762,21 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
         add_event_locked(rdc::EventLevel::alarm, "protection_tripped", text);
     }
 
+    // The output is on although STOP is latched (and not in Local mode, where the front panel is
+    // in charge): someone switched it on at the supply, or the STOP write was lost. Send STOP again.
+    if (st.output && *st.output && s.guard.stop_latched() && !s.guard.local() && !s.sched.stop_pending()) {
+        s.sched.request_stop();
+        clear_pending_locked();
+        Setpoints off;
+        off.on = false;
+        s.pending.accept(off);
+        if (s.last_stop_alarm_ms < 0 || t_ms - s.last_stop_alarm_ms >= kStopAlarmRepeatMs) {
+            s.last_stop_alarm_ms = t_ms;
+            add_event_locked(rdc::EventLevel::alarm, "output_on_during_stop",
+                             "The output is on although STOP is active. STOP was sent again.");
+        }
+    }
+
     // Since when CC or CV (or off) holds.
     if (st.output != prev.output || st.mode != prev.mode) {
         s.cc_cv_since_ms = t_ms;
@@ -766,11 +838,16 @@ void psu_task(void *arg) {
         PollTx tx;
         int64_t wait_ms = kIdleWaitMaxMs;
         rdc::ModbusMaster *master = nullptr;
+        rdc::ModbusMaster *uart_stop = nullptr;
         int64_t t_start = 0;
         {
             Lock lock;
             if (s.switch_pending) {
                 apply_mode_locked();
+            }
+            if (s.uart_stop_pending) {
+                s.uart_stop_pending = false;
+                uart_stop = s.uart_master.get();
             }
             master = s.master.get();
             const int64_t now = now_ms();
@@ -785,6 +862,12 @@ void psu_task(void *arg) {
                 }
             }
             t_start = now;
+        }
+        if (uart_stop != nullptr) {
+            // Simulator mode: one "output off" (register 18 = 0) to whatever is on the UART. Sent
+            // from this task so STOP never blocks its caller; waits at most the master's usual
+            // timeout (0.5 s); the answer (or none, with nothing plugged in) is ignored.
+            (void)uart_stop->write_single(rdc::reg::kOutput, 0);
         }
         if (tx.none()) {
             // Sleep until due, or until a write, STOP or mode switch wakes us.
@@ -1458,6 +1541,8 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
         if (!off_only && s.model == nullptr && s.state.model_id) {
             no_model_text_locked(err, err_len); // a known id that is not in the table
             status = 409;
+        } else if (!off_only && !require_link_ok_locked(err, err_len)) {
+            status = 409;
         } else {
             const rdc::Decision d = s.guard.check(rdc::Source::manual, req, current_locked());
             if (!d.ok()) {
@@ -1517,6 +1602,11 @@ int psu_service_set_local(psu_source_t src, bool on, char *err, size_t err_len) 
     Service &s = *g_svc;
     if (s.guard.local() == on) {
         return 200;
+    }
+    if (on && s.sched.stop_pending()) {
+        // Local mode stops all traffic, so a STOP still on its way would never arrive.
+        snprintf(err, err_len, "STOP has not reached the supply yet; Local mode is possible once it has.");
+        return 409;
     }
     const rdc::Decision d = s.guard.set_local(on);
     if (!d.ok()) {
@@ -1586,7 +1676,12 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
         no_model_text_locked(err, err_len);
         return 409;
     }
-    if ((ovp && !s.state.v_set) || (ocp && !s.state.i_set)) {
+    if (!require_link_ok_locked(err, err_len)) {
+        return 409;
+    }
+    // Compared with the setpoints in effect, including accepted writes not read back yet.
+    const Setpoints cur = current_locked();
+    if ((ovp && !cur.v_set) || (ocp && !cur.i_set)) {
         snprintf(err, err_len, "The supply's setpoints are not known yet. Wait for the supply to answer, then try again.");
         return 409;
     }
@@ -1594,9 +1689,9 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
     std::optional<uint16_t> rovp, rocp;
     if (ovp) {
         const float ceiling = s.model->v_max * kOvpCeilingFactor;
-        if (!std::isfinite(*ovp) || *ovp < *s.state.v_set) {
+        if (!std::isfinite(*ovp) || *ovp < *cur.v_set) {
             rdc::format_number(*ovp, a, sizeof(a));
-            rdc::format_number(*s.state.v_set, b, sizeof(b));
+            rdc::format_number(*cur.v_set, b, sizeof(b));
             snprintf(err, err_len, "OVP %s V is below the voltage setpoint of %s V.", a, b);
             return 422;
         }
@@ -1607,12 +1702,15 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
             return 422;
         }
         rovp = rdc::encode_voltage(*s.model, *ovp);
+        if (!rovp) {
+            return encode_failed_locked("OVP", *ovp, "V", false, err, err_len);
+        }
     }
     if (ocp) {
         const float ceiling = s.model->i_max * kOcpCeilingFactor;
-        if (!std::isfinite(*ocp) || *ocp < *s.state.i_set) {
+        if (!std::isfinite(*ocp) || *ocp < *cur.i_set) {
             rdc::format_number(*ocp, a, sizeof(a));
-            rdc::format_number(*s.state.i_set, b, sizeof(b));
+            rdc::format_number(*cur.i_set, b, sizeof(b));
             snprintf(err, err_len, "OCP %s A is below the current setpoint of %s A.", a, b);
             return 422;
         }
@@ -1624,8 +1722,7 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
         }
         rocp = rdc::encode_current(*s.model, *ocp, s.state.current_range);
         if (!rocp) {
-            snprintf(err, err_len, "The current range of the supply is not known yet. Try again in a moment.");
-            return 409;
+            return encode_failed_locked("OCP", *ocp, "A", true, err, err_len);
         }
     }
     // M0 = registers 80..83 (V, I, OVP, OCP): OVP is 82, OCP 83.
@@ -1637,9 +1734,6 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
         status = queue_locked(kOvpReg, regs, 2, err, err_len);
     } else if (rovp) {
         status = queue_locked(kOvpReg, &*rovp, 1, err, err_len);
-    } else if (ovp) {
-        snprintf(err, err_len, "The voltage cannot be encoded for this supply.");
-        return 422;
     } else {
         status = queue_locked(kOcpReg, &*rocp, 1, err, err_len);
     }
@@ -1723,6 +1817,18 @@ int psu_service_supply_settings(psu_source_t src, const char *body, char *err, s
         no_model_text_locked(err, err_len);
         return 409;
     }
+    // "Boot power" and "Take Out" switch the output on later (at power-up, on a recall): not
+    // while STOP is active.
+    if (g_svc->guard.stop_latched()) {
+        for (size_t k = 0; k < 7; k++) {
+            if (present[k] && values[k] != 0 &&
+                (kFields[k].reg == rdc::reg::kBootPower || kFields[k].reg == rdc::reg::kTakeOut)) {
+                snprintf(err, err_len, "STOP is active, and \"%s\" would switch the output on later. Release STOP first.",
+                         kFields[k].key);
+                return 409;
+            }
+        }
+    }
     for (size_t k = 0; k < 7; k++) {
         if (!present[k]) {
             continue;
@@ -1783,9 +1889,8 @@ int psu_service_preset_put(psu_source_t src, int n, const char *body, char *err,
             return 409;
         }
         // Presets can be recalled at the front panel without the guard: they must fit the limits
-        // in force now. OVP/OCP may sit above the setpoints, up to 10 % above the rating.
+        // in force now. OVP/OCP have the same caps as PUT /api/protection.
         const rdc::Limits &l = s.guard.limits();
-        const rdc::Limits &hw = s.guard.hardware();
         char a[16], b[16];
         if (!(*v >= 0) || *v > l.v_max) {
             rdc::format_number(*v, a, sizeof(a));
@@ -1799,17 +1904,35 @@ int psu_service_preset_put(psu_source_t src, int n, const char *body, char *err,
             snprintf(err, err_len, "%s A is above the limit of %s A.", a, b);
             return 422;
         }
-        if (!(*ovp >= 0) || *ovp > hw.v_max * 1.1f || !(*ocp >= 0) || *ocp > hw.i_max * 1.1f) {
-            snprintf(err, err_len, "OVP and OCP must be between 0 and 10 %% above the supply's rating.");
+        const float ovp_cap = s.model->v_max * kOvpCeilingFactor;
+        const float ocp_cap = s.model->i_max * kOcpCeilingFactor;
+        if (!(*ovp >= 0) || *ovp > ovp_cap + 1e-4f) {
+            rdc::format_number(*ovp, a, sizeof(a));
+            rdc::format_number(ovp_cap, b, sizeof(b));
+            snprintf(err, err_len, "OVP %s V is above the supply's maximum of %s V.", a, b);
+            return 422;
+        }
+        if (!(*ocp >= 0) || *ocp > ocp_cap + 1e-5f) {
+            rdc::format_number(*ocp, a, sizeof(a));
+            rdc::format_number(ocp_cap, b, sizeof(b));
+            snprintf(err, err_len, "OCP %s A is above the supply's maximum of %s A.", a, b);
             return 422;
         }
         const std::optional<uint16_t> rv = rdc::encode_voltage(*s.model, *v);
+        if (!rv) {
+            return encode_failed_locked("The voltage", *v, "V", false, err, err_len);
+        }
         const std::optional<uint16_t> ri = rdc::encode_current(*s.model, *i, s.state.current_range);
+        if (!ri) {
+            return encode_failed_locked("The current", *i, "A", true, err, err_len);
+        }
         const std::optional<uint16_t> rovp = rdc::encode_voltage(*s.model, *ovp);
+        if (!rovp) {
+            return encode_failed_locked("OVP", *ovp, "V", false, err, err_len);
+        }
         const std::optional<uint16_t> rocp = rdc::encode_current(*s.model, *ocp, s.state.current_range);
-        if (!rv || !ri || !rovp || !rocp) {
-            snprintf(err, err_len, "The values cannot be encoded for this supply (current range not known yet?).");
-            return 409;
+        if (!rocp) {
+            return encode_failed_locked("OCP", *ocp, "A", true, err, err_len);
         }
         const uint16_t regs[4] = {*rv, *ri, *rovp, *rocp};
         status = queue_locked(static_cast<uint16_t>(rdc::reg::kPresetsFirst + 4 * n), regs, 4, err, err_len);
@@ -1843,6 +1966,9 @@ int psu_service_preset_recall(psu_source_t src, int n, char *err, size_t err_len
     Service &s = *g_svc;
     if (s.model == nullptr) {
         no_model_text_locked(err, err_len);
+        return 409;
+    }
+    if (!require_link_ok_locked(err, err_len)) {
         return 409;
     }
     const std::optional<rdc::PresetValue> &p = s.state.presets[n];
@@ -1964,12 +2090,13 @@ int psu_service_limits_put(psu_source_t src, const char *body, char *err, size_t
         snprintf(text, sizeof(text), "Limits changed: %s V, %s A, %s W.", a, b, c);
         add_event_locked(rdc::EventLevel::info, "limits_changed", text);
         if (d.setpoints.v_set || d.setpoints.i_set) {
-            char qerr[96];
+            char qerr[160];
             if (queue_setpoints_locked(d.setpoints, qerr, sizeof(qerr)) == 200) {
                 add_event_locked(rdc::EventLevel::warning, "setpoint_lowered",
                                  "Setpoints above the new limits were lowered.");
             }
         }
+        s.check_limits = true; // and check again on the next read (retries a lowering that failed)
         s.state_seq++;
     }
     save_user_limits(saved); // NVS outside the lock
@@ -2025,11 +2152,22 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
     {
         Lock lock;
         Service &s = *g_svc;
-        // Leaving a real supply with its output on would leave it unsupervised.
-        if (enabled && !s.sim_on && s.state.output.value_or(false) &&
-            s.sched.link(now_ms()) != LinkState::none) {
-            snprintf(err, err_len, "The real supply's output is on. Switch it off before switching to the simulator.");
-            return 409;
+        // Leaving a real supply with its output on (or with writes still on their way, or with
+        // its output state unknown while it answers) would leave it unsupervised.
+        if (enabled && !s.sim_on && s.sched.link(now_ms()) != LinkState::none) {
+            const Setpoints cur = current_locked();
+            if (s.sched.pending_writes() > 0) {
+                snprintf(err, err_len, "Writes to the real supply are still on their way. Try again in a moment.");
+                return 409;
+            }
+            if (!cur.on) {
+                snprintf(err, err_len, "The real supply's output state is not known yet. Try again in a moment.");
+                return 409;
+            }
+            if (*cur.on) {
+                snprintf(err, err_len, "The real supply's output is on. Switch it off before switching to the simulator.");
+                return 409;
+            }
         }
         s.want_sim = enabled;
         snprintf(s.want_model, sizeof(s.want_model), "%s", model_name);
@@ -2039,7 +2177,7 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
         if (enabled) {
             char r[16];
             rdc::format_number(load, r, sizeof(r));
-            snprintf(text, sizeof(text), "Simulated %s with a %s ohm load on. No traffic on the real line.",
+            snprintf(text, sizeof(text), "Simulated %s with a %s ohm load on. The real line gets only STOP.",
                      model_name, r);
         } else {
             snprintf(text, sizeof(text), "Simulator off: talking to the real supply again.");
@@ -2122,9 +2260,10 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
                     return d.http();
                 }
                 if (d.setpoints.v_set || d.setpoints.i_set) {
-                    char qerr[96];
+                    char qerr[160];
                     queue_setpoints_locked(d.setpoints, qerr, sizeof(qerr));
                 }
+                s.check_limits = true; // check again on the next read
             } else {
                 s.guard.restore_user_limits(u);
             }
@@ -2197,6 +2336,14 @@ bool psu_service_owns_output_engine(char *why, size_t why_len) {
         return true;
     }
     return false;
+}
+
+bool psu_service_output_on(void) {
+    if (g_svc == nullptr) {
+        return false;
+    }
+    Lock lock;
+    return g_svc->state.output.value_or(false);
 }
 
 void psu_service_event(psu_event_level_t level, const char *name, const char *text) {

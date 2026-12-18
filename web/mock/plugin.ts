@@ -6,7 +6,7 @@ import type { Http2SecureServer } from 'node:http2';
 import type { Duplex } from 'node:stream';
 import type { Connect, Plugin } from 'vite';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { MockDevice } from './device.ts';
+import { hostAllowed, MockDevice } from './device.ts';
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -26,9 +26,11 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
       req.socket.destroy();
       return;
     }
+    const host = req.headers.host ?? '';
+    const csrf = req.headers['x-rd6024'] === '1';
     if (req.method === 'POST' && url.pathname === '/api/ota/upload') {
-      // like the firmware: admin and the 409 check answer before the file is read
-      const pre = dev.otaPrecheck(req.headers.cookie);
+      // like the firmware: host, header, admin and the 409 checks answer before the file is read
+      const pre = !hostAllowed(host) || !csrf ? dev.handle({ method: 'POST', path: url.pathname, query: {}, host, csrf }) : dev.otaPrecheck(req.headers.cookie);
       if (pre) {
         res.statusCode = pre.status;
         res.setHeader('Content-Type', 'application/json');
@@ -58,6 +60,8 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
         body,
         rawLength: json ? undefined : raw.length,
         cookie: req.headers.cookie,
+        csrf,
+        host,
       });
       res.statusCode = r.status;
       for (const [k, v] of Object.entries(r.headers ?? {})) res.setHeader(k, v);
@@ -72,7 +76,7 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
   (httpServer as HttpServer).on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const path = new URL(req.url ?? '/', 'http://mock').pathname;
     if (path !== '/ws') return; // Vite's own HMR socket
-    if (dev.isDown()) {
+    if (dev.isDown() || !hostAllowed(req.headers.host ?? '')) {
       socket.destroy();
       return;
     }

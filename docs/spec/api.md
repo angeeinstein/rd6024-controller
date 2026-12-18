@@ -15,10 +15,18 @@ Conventions:
   - 409 means "not now": owned by someone else, Local mode, STOP latched, model unknown;
   - 422 means the value was refused (limits);
   - 401 means the admin PIN is needed; 429 means too many wrong PINs;
+  - 403 means the `X-RD6024` header is missing; 421 means a foreign `Host`;
   - 408 means a request body stalled (the server does not wait for it, so one stalled client
     cannot block the others);
   - 503 means the supply's write queue is full.
 - Every response carries `Cache-Control: no-store`, except hashed static assets.
+- **Against requests from other web sites (CSRF):**
+  - **The header:** every request that changes something (`POST`, `PUT`, `DELETE` under `/api`)
+    must carry the header `X-RD6024: 1`. Without it the answer is 403. A page on another site
+    cannot add this header without a CORS preflight, which the device never approves.
+  - **The exception** is `POST /api/stop` (and STOP over the WebSocket): STOP must always work.
+  - **DNS rebinding:** the `Host` header must be an IP address, a `*.local` name, or the
+    device's own hostname. Anything else gets 421.
 
 ## Static files
 
@@ -113,10 +121,10 @@ With more points than `max_points`, the answer is bucketed instead:
 
 | Method and path | Body | Answer |
 |---|---|---|
-| `POST /api/output` | `{"v_set"?, "i_set"?, "on"?}` | 200 `{"state": <state>}`; 422 when above a limit or the budget; 409 when another owner holds the output, in Local mode, or when STOP is latched |
+| `POST /api/output` | `{"v_set"?, "i_set"?, "on"?}` | 200 `{"state": <state>}`; 422 when above a limit or the budget (limits in force are rounded down to the supply's register step); 409 when another owner holds the output, in Local mode, when STOP is latched, or when the link is not `ok`. Switching the output off always passes. |
 | `POST /api/stop` | none | 200; the output goes off, every engine stops, `stop_latched` becomes true |
 | `POST /api/stop/release` | none | 200; clears the latch; the output stays off |
-| `POST /api/local` | `{"on": true\|false}` | 200; 409 when an engine owns the output |
+| `POST /api/local` | `{"on": true\|false}` | 200; 409 when an engine owns the output, or while a STOP has not reached the supply yet |
 | `POST /api/protection/reset` | none | 200; clears OVP/OCP/OTP; the output stays off |
 | `PUT /api/protection` | `{"ovp"?, "ocp"?}` | Sets the supply's own OVP/OCP (M0, registers 82/83). OVP must be at least V set and within the model's range; OCP must be at least I set and at most 1.05 × the hardware maximum. 422 with a sentence otherwise. Event `protection_changed`. |
 
@@ -128,7 +136,7 @@ click over WS and REST), raises no second event; the answer is still 200.
 | Method and path | What |
 |---|---|
 | `GET /api/supply` | `{"info": {"model", "model_id", "serial", "firmware", "interface": "ttl"\|"sim"}, "settings": {...}, "presets": [{"n": 1, "v", "i", "ovp", "ocp", "name" (or null)}...], "calibration": {"raw": [8 values], "first_register": 55} or null (read only), "modbus": {"baud", "rate_hz", "ok", "transport_ok", "errors": {"timeout", "crc", "exception", "frame"}, "latency_ms_median", "latency_ms_p95"}}` |
-| `PUT /api/supply/settings` | partial settings object: `backlight` (0–5), `buzzer`, `boot_power`, `take_ok`, `take_out`, `logo` (booleans), `language` (raw number from register 71: 0 = English, 1 = Chinese; others unverified), and later `max_power`, `update_rate`, `cutoff_current`, `cutoff_temp`, `temp_unit` (once the registers are known) |
+| `PUT /api/supply/settings` | 409 for `boot_power` or `take_out` on while STOP is latched (they would switch the output on later). Partial settings object: `backlight` (0–5), `buzzer`, `boot_power`, `take_ok`, `take_out`, `logo` (booleans), `language` (raw number from register 71: 0 = English, 1 = Chinese; others unverified), and later `max_power`, `update_rate`, `cutoff_current`, `cutoff_temp`, `temp_unit` (once the registers are known) |
 | `PUT /api/supply/presets/<n>` | `{"v", "i", "ovp", "ocp", "name"?}`, n = 1..9 |
 | `POST /api/supply/presets/<n>/recall` | applies preset n through the guard. 409 while a changed preset has not been read back from the supply yet (the guard must check the values that will be recalled) |
 | `POST /api/supply/clock/sync` | sets the supply's clock from the controller's |
@@ -147,8 +155,9 @@ click over WS and REST), raises no second event; the answer is still 200.
   `{"admin": true, "expires_s": 600}` with an `HttpOnly` session cookie, or 401.
 - `POST /api/admin/lock` ends the admin session.
 - `POST /api/admin/pin` takes `{"old", "new"}` and changes the PIN.
-- Five wrong PINs in a row give 429 and a 30 s lockout. The unlock answer also carries
-  `default_pin: bool`.
+- Five wrong PINs in a row give 429 and a lockout of 30 s, doubling with every further round up
+  to 15 min; a correct PIN resets it. Changing the PIN ends every other admin session. The PIN
+  is 4–12 digits. The unlock answer also carries `default_pin: bool`.
 - Admin is needed for: limits, Wi-Fi changes, OTA, configuration restore, reboot, the debug
   bridge, and the simulator switch. Reading never needs it.
 
@@ -168,8 +177,9 @@ click over WS and REST), raises no second event; the answer is still 200.
 | Method and path | What |
 |---|---|
 | `GET /api/info` | `{"name": "rd6024-controller", "version", "build", "idf", "chip", "flash_mb", "psram_mb", "device_id", "hostname", "partition": "ota_0", "ui_hash"}` |
-| `POST /api/ota/upload` | raw body = the `.bin`; admin and the 409 check (a charge or sequence owns the output) come **before** the body is read; 200, then a reboot after 1.5 s |
-| `GET /api/ota/check` | `{"current", "latest", "newer": bool, "installable": bool, "size", "url"}` (url = the release page), from GitHub Releases; 502 when GitHub cannot be reached |
+| `POST /api/ota/upload` | raw body = the `.bin`; admin. Refused with 409 **before** the body is read while the output is on, or a charge or sequence owns it: network STOP cannot run during an upload. A whole upload may take at most 120 s. 200, then a reboot after 1.5 s. |
+| `POST /api/ota/check` | 202; starts a check of GitHub Releases in the background |
+| `GET /api/ota/check` | the last check: `{"state": "idle\|checking\|done\|error", "current", "latest", "newer": bool, "installable": bool, "size", "url", "error"}` (url = the release page; error = a sentence, e.g. when GitHub cannot be reached) |
 | `POST /api/ota/install` | admin; 202; installs `latest`; progress in `GET /api/ota/status` |
 | `GET /api/ota/status` | `{"state": "idle\|downloading\|writing\|done\|error", "progress": 0.42, "error": null, "source", "partition", "available"}` |
 | `POST /api/time` | `{"unix_ms"}`: the browser's clock, used only while NTP has not synced |
@@ -178,6 +188,6 @@ click over WS and REST), raises no second event; the answer is still 200.
 | `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}}` |
 | `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim |
 | `GET /api/events?limit=100` | `[<event>...]`, newest first |
-| `POST /api/sim` | `{"enabled": bool, "model"?: "RD6024", "load_ohms"?: 10}`, admin; switches to the simulated supply at runtime |
+| `POST /api/sim` | `{"enabled": bool, "model"?: "RD6024", "load_ohms"?: 10}`, admin; switches to the simulated supply at runtime. 409 while the real output is on or unknown, or writes are still queued. In simulator mode STOP is still sent to a real supply on the UART as well. |
 
 Unknown paths under `/api` answer a JSON 404.

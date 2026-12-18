@@ -216,6 +216,11 @@ static esp_err_t handler_history(httpd_req_t *req) {
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
+// POST /api/sim {"enabled", "model"?, "load_ohms"?} (admin): the simulated supply instead of the
+// UART. In simulator mode nothing is polled on the real line, but a STOP is still sent there as
+// one "output off" write (register 18 = 0), so a real supply left connected cannot stay on
+// unwatched. Switching to the simulator is refused while the real output is on, unknown, or
+// writes to it are still queued.
 static esp_err_t handler_sim(httpd_req_t *req) {
     if (!http_require_admin(req)) {
         return ESP_OK;

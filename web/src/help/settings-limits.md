@@ -18,8 +18,8 @@ For each of voltage, current and power the page shows:
 |---|---|
 | The fields are greyed out | Unlock with the admin PIN first. |
 | “… is above what the supply can do” | Your limit cannot be above the supply's rating. |
-| “Wrong PIN” | Try again. After five wrong PINs, unlocking is blocked for 30 s. |
+| “Wrong PIN” | Try again. After five wrong PINs, unlocking is blocked for 30 s; each further round of five doubles the wait, up to 15 minutes. |
 
 The *Input power budget* card shows what the input source can deliver (set by hand, or from a USB-C charger). V set × I set must stay below it.
 
-**Change PIN** (after unlocking) sets a new admin PIN of 4 to 8 digits. The admin session ends after 10 minutes, or with **Lock**.
+**Change PIN** (after unlocking) sets a new admin PIN of 4 to 12 digits. The admin session ends after 10 minutes, or with **Lock**.

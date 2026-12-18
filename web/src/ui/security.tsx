@@ -54,7 +54,7 @@ export function SecurityNotice({ where }: { where: 'device' | 'wifi' }) {
   );
 }
 
-const PIN_RE = /^\d{4,8}$/;
+const PIN_RE = /^\d{4,12}$/;
 
 function ChangePinDialog({ close }: { close: Close }) {
   const [old, setOld] = useState('');
@@ -62,7 +62,7 @@ function ChangePinDialog({ close }: { close: Close }) {
   const [again, setAgain] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const problem = !PIN_RE.test(pin) ? 'The new PIN has 4 to 8 digits.' : pin !== again ? 'The two new PINs differ.' : pin === '1234' ? 'Choose a PIN other than 1234.' : '';
+  const problem = !PIN_RE.test(pin) ? 'The new PIN has 4 to 12 digits.' : pin !== again ? 'The two new PINs differ.' : pin === '1234' ? 'Choose a PIN other than 1234.' : '';
   const save = async () => {
     if (problem || !old) {
       setErr(problem || 'Enter the current PIN.');
@@ -83,7 +83,7 @@ function ChangePinDialog({ close }: { close: Close }) {
   };
   const digits = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLInputElement>) => {
     setErr('');
-    set(e.target.value.replace(/\D/g, '').slice(0, 8));
+    set(e.target.value.replace(/\D/g, '').slice(0, 12));
   };
   return (
     <Modal
@@ -102,7 +102,7 @@ function ChangePinDialog({ close }: { close: Close }) {
         </>
       }
     >
-      <p>The admin PIN protects the limits, the Wi-Fi settings and firmware updates. Use 4 to 8 digits.</p>
+      <p>The admin PIN protects the limits, the Wi-Fi settings and firmware updates. Use 4 to 12 digits.</p>
       <label className="field">
         <span className="label">Current PIN</span>
         <input type="password" inputMode="numeric" autoComplete="current-password" value={old} onChange={digits(setOld)} autoFocus />

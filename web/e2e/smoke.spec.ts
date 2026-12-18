@@ -35,14 +35,17 @@ async function shot(page: Page, name: string): Promise<void> {
   if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: false });
 }
 
+/** A changing request as the page sends it: with the X-RD6024 header (spec: CSRF). */
+const post = (page: Page, path: string, data?: unknown) => page.request.post(path, { data, headers: { 'X-RD6024': '1' } });
+
 /** The visible one of the two tab bars' buttons (top on a desktop, bottom on a phone). */
 const tab = (page: Page, t: string) => page.locator(`[data-testid="tab-${t}"]:visible`);
 
 async function resetDevice(page: Page): Promise<void> {
-  await page.request.post('/api/_mock', { data: { refuse_ota: false } });
-  await page.request.post('/api/stop/release');
-  await page.request.post('/api/local', { data: { on: false } });
-  await page.request.post('/api/output', { data: { on: false, v_set: 5, i_set: 1 } });
+  await post(page, '/api/_mock', { refuse_ota: false, ota_check_fails: false });
+  await post(page, '/api/stop/release');
+  await post(page, '/api/local', { on: false });
+  await post(page, '/api/output', { on: false, v_set: 5, i_set: 1 });
 }
 
 async function waitLive(page: Page): Promise<void> {
@@ -248,29 +251,44 @@ test('limits need the admin PIN', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test('a refused upload is shown at once, before the file is sent', async ({ page }) => {
+test('an upload while the output is on is refused at once, before the file is sent', async ({ page }) => {
   const errors = watchErrors(page, [409]);
   await resetDevice(page);
-  await page.request.post('/api/admin/unlock', { data: { pin: '1234' } });
-  await page.request.post('/api/_mock', { data: { refuse_ota: true } });
+  await post(page, '/api/admin/unlock', { pin: '1234' });
+  await post(page, '/api/output', { on: true });
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto('/settings/device');
   await expect(page.getByTestId('fw-version')).toHaveText('0.1.0');
+  await expect(page.getByTestId('ota-output-on')).toBeVisible();
   await page.getByTestId('ota-file').setInputFiles({ name: 'big.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(40 * 1024 * 1024, 0xe9) });
   await page.getByTestId('ota-upload').click();
   const t0 = Date.now();
   await page.getByTestId('confirm').getByRole('button', { name: 'Install' }).click();
-  await expect(page.locator('.toast').filter({ hasText: 'Stop it before updating' }).first()).toBeVisible();
+  await expect(page.locator('.toast').filter({ hasText: 'Switch the output off before updating' }).first()).toBeVisible();
   expect(Date.now() - t0).toBeLessThan(5000);
   await expect(page.getByTestId('ota-progress')).toHaveCount(0);
   await expect(page.getByTestId('reboot-sheet')).toHaveCount(0);
-  await page.request.post('/api/_mock', { data: { refuse_ota: false } });
+  await post(page, '/api/output', { on: false });
   expect(errors.filter((e) => !/ERR_/.test(e))).toEqual([]);
+});
+
+test('a failed check for updates shows its sentence', async ({ page }) => {
+  const errors = watchErrors(page);
+  await resetDevice(page);
+  await post(page, '/api/_mock', { ota_check_fails: true });
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto('/settings/device');
+  await page.getByTestId('ota-check').click();
+  await expect(page.getByTestId('ota-check')).toHaveText('Checking…');
+  await expect(page.locator('.toast').filter({ hasText: 'GitHub could not be reached' })).toBeVisible();
+  await expect(page.getByTestId('ota-check')).toHaveText('Check for updates');
+  await post(page, '/api/_mock', { ota_check_fails: false });
+  expect(errors).toEqual([]);
 });
 
 test('Wi-Fi: scan shows the last list while scanning again; connect now', async ({ page }) => {
   const errors = watchErrors(page, [409]);
-  await page.request.post('/api/admin/unlock', { data: { pin: '1234' } });
+  await post(page, '/api/admin/unlock', { pin: '1234' });
   await page.setViewportSize({ width: 768, height: 1024 });
   await page.goto('/settings/wifi');
   await expect(page.getByTestId('saved-network').filter({ hasText: 'workshop' }).locator('.mini.ok')).toHaveText('connected');

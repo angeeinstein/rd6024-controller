@@ -1,5 +1,7 @@
 #include "button.h"
 
+#include <stdio.h>
+
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -11,8 +13,9 @@
 static const char *TAG = "button";
 
 #define POLL_MS 10
-#define DEBOUNCE_SAMPLES 3 // 30 ms
-#define HOLD_LOCAL_MS 2000
+#define DEBOUNCE_SAMPLES 3      // 30 ms
+#define HOLD_LOCAL_MIN_MS 2000  // a hold of 2..10 s toggles Local mode, on release
+#define HOLD_STUCK_MS 10000     // longer: a stuck (or broken normally-closed) button
 // Above the httpd and Wi-Fi tasks: the safety path (PLAN 3.1). It only reads two pins and queues
 // commands, so it never starves anything.
 #define TASK_PRIORITY 12
@@ -20,10 +23,11 @@ static const char *TAG = "button";
 typedef struct {
     gpio_num_t pin;
     bool active_high;
-    int stable;     // debounced level: 1 = pressed
-    int count;      // consecutive samples that differ from `stable`
-    int64_t down_ms;
-    bool hold_done;
+    int stable;          // debounced level: 1 = pressed
+    int count;           // consecutive samples that differ from `stable`
+    int64_t down_ms;     // when the current press began
+    bool local_at_press; // Local mode was on when the press began (STOP has ended it since)
+    bool stuck_reported; // the "button_stuck" alarm was posted for this press
 } btn_t;
 
 static btn_t s_btns[] = {
@@ -37,20 +41,32 @@ static bool raw_pressed(const btn_t *b) {
     return b->active_high ? level != 0 : level == 0;
 }
 
-static void on_press(void) {
+// Press: STOP at once, no matter what. Local mode is read first: STOP ends it, and the release
+// must know whether it was on.
+static void on_press(btn_t *b, int64_t now) {
+    psu_brief_t st;
+    psu_service_brief(&st);
+    b->local_at_press = st.local;
+    b->down_ms = now;
+    b->stuck_reported = false;
     psu_service_stop(PSU_SRC_BUTTON);
     led_event(LED_EV_STOP);
 }
 
-static void on_hold(void) {
-    psu_brief_t st;
-    psu_service_brief(&st);
-    char err[96] = "";
-    int status = psu_service_set_local(PSU_SRC_BUTTON, !st.local, err, sizeof(err));
+// Release after a 2..10 s hold: toggle Local mode. If it was on at the press, STOP has already
+// ended it, which is the toggle: it is not switched on again. Otherwise Local mode goes on (with
+// the output off and STOP latched, so the front panel takes over from a safe state).
+static void on_long_release(const btn_t *b) {
+    if (b->local_at_press) {
+        led_event(LED_EV_LOCAL_TOGGLED); // Local mode is off now (STOP ended it)
+        return;
+    }
+    char err[120] = "";
+    int status = psu_service_set_local(PSU_SRC_BUTTON, true, err, sizeof(err));
     if (status == 200) {
         led_event(LED_EV_LOCAL_TOGGLED);
     } else {
-        ESP_LOGW(TAG, "Local mode not changed: %s", err);
+        ESP_LOGW(TAG, "Local mode not switched on: %s", err);
         led_event(LED_EV_ERROR);
     }
 }
@@ -71,17 +87,28 @@ static void button_task(void *arg) {
                     b->stable = level;
                     b->count = 0;
                     if (level) {
-                        b->down_ms = now;
-                        b->hold_done = false;
-                        on_press();
+                        on_press(b, now);
+                    } else {
+                        int64_t held = now - b->down_ms;
+                        if (held >= HOLD_LOCAL_MIN_MS && held <= HOLD_STUCK_MS) {
+                            on_long_release(b);
+                        }
                     }
                 }
             } else {
                 b->count = 0;
             }
-            if (b->stable && !b->hold_done && now - b->down_ms >= HOLD_LOCAL_MS) {
-                b->hold_done = true;
-                on_hold();
+            // Held for more than 10 s: stuck, or a normally-closed button with a broken wire.
+            // STOP is latched already; Local mode is left alone, and the release does nothing.
+            if (b->stable && !b->stuck_reported && now - b->down_ms > HOLD_STUCK_MS) {
+                b->stuck_reported = true;
+                char text[120];
+                snprintf(text, sizeof(text),
+                         "The STOP button on GPIO%d has been held for more than 10 s. Check it; "
+                         "Local mode was not changed.",
+                         (int)b->pin);
+                psu_service_event(PSU_EV_ALARM, "button_stuck", text);
+                led_event(LED_EV_ERROR);
             }
         }
         vTaskDelayUntil(&last, pdMS_TO_TICKS(POLL_MS));

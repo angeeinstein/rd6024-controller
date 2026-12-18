@@ -46,8 +46,10 @@ describe('API client', () => {
     });
     await api.output({ v_set: 5, on: true });
     expect(seen!.init?.method).toBe('POST');
+    expect((seen!.init?.headers as Record<string, string>)['X-RD6024']).toBe('1');
     expect(JSON.parse(String(seen!.init?.body))).toEqual({ v_set: 5, on: true });
     await api.history(1234.7, ['out1.v', 'out1.i'], 2000);
+    expect((seen!.init?.headers as Record<string, string>)['X-RD6024']).toBeUndefined();
     expect(seen!.url).toBe('/api/history?since_ms=1234&channels=out1.v,out1.i&max_points=2000');
   });
 });

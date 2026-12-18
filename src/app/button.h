@@ -3,8 +3,11 @@
 // STOP buttons (D8): BOOT (GPIO0) and the external button on the case (pins.h).
 // - Press: STOP at once (on the press, not the release: a STOP must not wait). Every press stops,
 //   also in Local mode ("STOP always works, from every source, with no preconditions").
-// - Held for 2 s: toggles Local mode as well (so entering or leaving Local mode by button always
-//   leaves the output off and STOP latched; the web UI releases the latch).
+// - Released after a 2..10 s hold: toggles Local mode. Since the press already stopped (which
+//   ends Local mode), "toggle" means: Local was on at the press -> it stays off; it was off ->
+//   it goes on (output off, STOP latched). Refused while the STOP has not reached the supply.
+// - Held longer than 10 s: a stuck button (or a broken normally-closed wire). An alarm event
+//   "button_stuck"; Local mode is not changed.
 // Polled every 10 ms; a press counts after 30 ms stable (debounce).
 
 #include <stdbool.h>

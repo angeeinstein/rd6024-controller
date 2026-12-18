@@ -1,6 +1,6 @@
 /* The mock device is the UI tests' stand-in for the firmware: it must follow docs/spec/api.md. */
 import { describe, expect, it } from 'vitest';
-import { ADMIN_PIN, MockDevice } from '../mock/device';
+import { ADMIN_PIN, CSRF_SENTENCE, hostAllowed, MockDevice } from '../mock/device';
 
 function device() {
   let t = 1_000_000;
@@ -11,8 +11,8 @@ function device() {
       d.tick();
     }
   };
-  const call = (method: string, path: string, body?: unknown, cookie?: string) => d.handle({ method, path, query: {}, body, cookie });
-  return { d, step, call };
+  const call = (method: string, path: string, body?: unknown, cookie?: string) => d.handle({ method, path, query: {}, body, cookie, csrf: true });
+  return { d, step, call, now: () => t, advance: (ms: number) => (t += ms) };
 }
 
 describe('mock device', () => {
@@ -97,7 +97,7 @@ describe('mock device', () => {
     const { d, step, call } = device();
     const c = (call('POST', '/api/admin/unlock', { pin: ADMIN_PIN }).headers?.['Set-Cookie'] ?? '').split(';')[0];
     step(5000);
-    expect(d.handle({ method: 'POST', path: '/api/ota/upload', query: {}, rawLength: 1000, cookie: c }).status).toBe(200);
+    expect(d.handle({ method: 'POST', path: '/api/ota/upload', query: {}, rawLength: 1000, cookie: c, csrf: true }).status).toBe(200);
     step(1600);
     expect(d.isDown()).toBe(true);
     step(5000);
@@ -124,7 +124,9 @@ describe('mock device', () => {
   it('locks unlocking for 30 s after five wrong PINs (429) and changes the PIN', () => {
     const { d, call } = device();
     for (let k = 0; k < 4; k++) expect(call('POST', '/api/admin/unlock', { pin: '0000' }).status).toBe(401);
-    expect(call('POST', '/api/admin/unlock', { pin: '0000' }).status).toBe(429);
+    const r = call('POST', '/api/admin/unlock', { pin: '0000' });
+    expect(r.status).toBe(429);
+    expect((r.body as { error: string }).error).toMatch(/30 s/);
     expect(call('POST', '/api/admin/unlock', { pin: ADMIN_PIN }).status).toBe(429);
     expect(d.status(false).security?.default_pin).toBe(true);
     expect(call('POST', '/api/admin/pin', { old: ADMIN_PIN, new: '12' }).status).toBe(422);
@@ -167,5 +169,59 @@ describe('mock device', () => {
     const { d } = device();
     expect(d.otaPrecheck(undefined)?.status).toBe(401);
   });
-});
 
+  it('refuses changes without the X-RD6024 header (403), except STOP', () => {
+    const { d } = device();
+    const r = d.handle({ method: 'POST', path: '/api/output', query: {}, body: { on: true } });
+    expect(r.status).toBe(403);
+    expect((r.body as { error: string }).error).toBe(CSRF_SENTENCE);
+    expect(d.state().out.on).toBe(false);
+    expect(d.handle({ method: 'GET', path: '/api/status', query: {} }).status).toBe(200);
+    expect(d.handle({ method: 'POST', path: '/api/stop', query: {} }).status).toBe(200);
+    expect(d.state().stop_latched).toBe(true);
+  });
+
+  it('answers 421 to a foreign Host (DNS rebinding)', () => {
+    const { d } = device();
+    expect(d.handle({ method: 'GET', path: '/api/status', query: {}, host: 'evil.example.com' }).status).toBe(421);
+    for (const h of ['192.168.1.50', '127.0.0.1:4179', 'localhost:5173', 'rd6024.local', 'rd6024-1a2b3c.local:80', '[::1]:5173']) expect(hostAllowed(h), h).toBe(true);
+    for (const h of ['example.com', 'rd6024.local.evil.com', 'localhost.example.com', '']) expect(hostAllowed(h), h).toBe(false);
+  });
+
+  it('refuses an upload while the output is on, before the body', () => {
+    const { d, call } = device();
+    const c = (call('POST', '/api/admin/unlock', { pin: ADMIN_PIN }).headers?.['Set-Cookie'] ?? '').split(';')[0];
+    call('POST', '/api/output', { on: true });
+    const r = d.otaPrecheck(c);
+    expect(r?.status).toBe(409);
+    expect((r?.body as { error: string }).error).toMatch(/^Switch the output off before updating/);
+  });
+
+  it('checks for updates in the background', () => {
+    const { d, call, advance } = device();
+    expect((call('GET', '/api/ota/check').body as { state: string }).state).toBe('idle');
+    expect(call('POST', '/api/ota/check').status).toBe(202);
+    expect((call('GET', '/api/ota/check').body as { state: string }).state).toBe('checking');
+    advance(1500);
+    const done = call('GET', '/api/ota/check').body as { state: string; latest: string; newer: boolean };
+    expect(done).toMatchObject({ state: 'done', latest: '0.2.0', newer: true });
+    d.otaCheckFails = true;
+    call('POST', '/api/ota/check');
+    advance(1500);
+    expect(call('GET', '/api/ota/check').body).toMatchObject({ state: 'error', error: expect.stringMatching(/GitHub/) });
+  });
+
+  it('doubles the lockout each round, up to 15 min', () => {
+    const { call, advance } = device();
+    const round = () => {
+      let r = call('POST', '/api/admin/unlock', { pin: '0000' });
+      for (let k = 0; k < 4; k++) r = call('POST', '/api/admin/unlock', { pin: '0000' });
+      return (r.body as { error: string }).error;
+    };
+    expect(round()).toMatch(/30 s/);
+    advance(31_000);
+    expect(round()).toMatch(/60 s/);
+    advance(61_000);
+    expect(round()).toMatch(/120 s/);
+  });
+});

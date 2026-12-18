@@ -18,8 +18,11 @@ static const char *TAG = "admin";
 #define HASH_LEN 32
 #define TOKEN_BYTES 16
 #define MAX_SESSIONS 4
-#define MAX_FAILS 5
-#define LOCKOUT_MS 30000
+#define MAX_FAILS 5             // wrong PINs in a row before a lockout
+#define LOCKOUT_FIRST_MS 30000  // the first lockout; each further round doubles it ...
+#define LOCKOUT_MAX_MS 900000   // ... up to 15 min. A correct PIN resets it.
+#define PIN_MIN_DIGITS 4
+#define PIN_MAX_DIGITS 12
 
 typedef struct {
     char token[TOKEN_BYTES * 2 + 1]; // "" = free slot
@@ -31,7 +34,10 @@ static session_t s_sessions[MAX_SESSIONS];
 static uint8_t s_salt[SALT_LEN];
 static uint8_t s_hash[HASH_LEN];
 static bool s_has_pin = false; // false: the default PIN is in effect
-static int s_fails = 0;
+// Lockout state. Global (not per client): it only ever blocks admin unlocking, never normal
+// control or STOP, and an attacker could change client addresses anyway.
+static int s_fails = 0;           // wrong PINs since the last lockout
+static int s_rounds = 0;          // lockouts since the last correct PIN
 static int64_t s_locked_until_ms = 0;
 
 static int64_t now_ms(void) {
@@ -124,13 +130,24 @@ int admin_unlock(const char *pin, char *set_cookie, size_t cookie_len, char *err
     }
     if (!admin_verify_pin(pin)) {
         if (++s_fails >= MAX_FAILS) {
+            int64_t lock_ms = LOCKOUT_FIRST_MS;
+            for (int i = 0; i < s_rounds && lock_ms < LOCKOUT_MAX_MS; i++) {
+                lock_ms *= 2;
+            }
+            if (lock_ms > LOCKOUT_MAX_MS) {
+                lock_ms = LOCKOUT_MAX_MS;
+            }
             s_fails = 0;
-            s_locked_until_ms = now + LOCKOUT_MS;
+            s_rounds++;
+            s_locked_until_ms = now + lock_ms;
+            snprintf(err, err_len, "Wrong PIN. Too many wrong PINs: try again in %d s.", (int)(lock_ms / 1000));
+            return 429;
         }
         snprintf(err, err_len, "Wrong PIN.");
         return 401;
     }
     s_fails = 0;
+    s_rounds = 0;
 
     uint8_t raw[TOKEN_BYTES];
     esp_fill_random(raw, sizeof(raw));
@@ -188,9 +205,21 @@ void admin_lock(httpd_req_t *req, char *set_cookie, size_t cookie_len) {
              ADMIN_COOKIE);
 }
 
-bool admin_set_pin(const char *pin) {
+bool admin_pin_valid(const char *pin) {
     size_t n = pin != NULL ? strlen(pin) : 0;
-    if (n < 4 || n > 32) {
+    if (n < PIN_MIN_DIGITS || n > PIN_MAX_DIGITS) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (pin[i] < '0' || pin[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool admin_set_pin(const char *pin, httpd_req_t *keep) {
+    if (!admin_pin_valid(pin)) {
         return false;
     }
     uint8_t salt[SALT_LEN], hash[HASH_LEN];
@@ -206,6 +235,18 @@ bool admin_set_pin(const char *pin) {
     memcpy(s_salt, salt, sizeof(salt));
     memcpy(s_hash, hash, sizeof(hash));
     s_has_pin = true;
-    ESP_LOGI(TAG, "admin PIN changed");
+    // Every other session ends: whoever knew the old PIN is out. The one that made the change
+    // stays signed in.
+    char token[TOKEN_BYTES * 2 + 8];
+    bool have_keep = keep != NULL && request_token(keep, token, sizeof(token));
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    int keep_slot = have_keep ? find_session(token) : -1;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (i != keep_slot) {
+            s_sessions[i].token[0] = '\0';
+        }
+    }
+    xSemaphoreGive(s_mutex);
+    ESP_LOGI(TAG, "admin PIN changed; other sessions ended");
     return true;
 }

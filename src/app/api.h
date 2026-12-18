@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define API_SYSTEM_ROUTE_COUNT 22
+#define API_SYSTEM_ROUTE_COUNT 23
 extern const httpd_uri_t API_SYSTEM_ROUTES[API_SYSTEM_ROUTE_COUNT];
 
 #define API_PSU_ROUTE_COUNT 15

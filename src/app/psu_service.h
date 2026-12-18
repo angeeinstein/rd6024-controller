@@ -154,6 +154,10 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len);
 // ("A charge is running. Stop it first."). Registered as the OTA core's blocker hook.
 bool psu_service_owns_output_engine(char *why, size_t why_len);
 
+// True while the supply's output is on as last read (false when unknown or no supply). The OTA
+// upload is refused then: network STOP cannot run while the httpd task receives the image.
+bool psu_service_output_on(void);
+
 // --- events (the one event ring of the firmware) ----------------------------------------------------
 
 // Adds an event to the ring (api.md <event>). Used by the system layer too: Wi-Fi, OTA, admin,

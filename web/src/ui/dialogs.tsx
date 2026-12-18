@@ -213,7 +213,7 @@ function PinDialog({ close, why, onOk }: { close: Close; why: string; onOk: () =
     setErr('');
     if (k === '⌫') setPin((p) => p.slice(0, -1));
     else if (k === 'ok') void submit(pin);
-    else if (pin.length < 8) setPin(pin + k);
+    else if (pin.length < 12) setPin(pin + k);
   };
   const ref = useRef(press);
   ref.current = press;
@@ -238,7 +238,7 @@ function PinDialog({ close, why, onOk }: { close: Close; why: string; onOk: () =
         ))}
       </div>
       <div className="kp-hint" role="status">
-        {err ? <span className="err-text">{err}</span> : busy ? 'Checking…' : '4 to 8 digits'}
+        {err ? <span className="err-text">{err}</span> : busy ? 'Checking…' : '4 to 12 digits'}
       </div>
       <div className="keys pin">
         {['1', '2', '3', '4', '5', '6', '7', '8', '9', '⌫', '0', 'ok'].map((k) => (

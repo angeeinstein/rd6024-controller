@@ -38,7 +38,8 @@ typedef struct {
     char error[96];          // a sentence for a person ("" if none)
 } ota_status_t;
 
-// Creates the lock. Call early in app_main, before any task can touch OTA.
+// Creates the lock, and while a fresh update is on trial arms a 90 s restart that
+// ota_mark_valid() cancels (a boot that hangs then rolls back). Call first thing in app_main.
 void ota_init(void);
 
 // Returns true (with a sentence in why) when an update must not start now.
@@ -61,7 +62,7 @@ void ota_abort(const char *reason);
 
 void ota_get_status(ota_status_t *out);
 
-// True while a session is writing.
+// True while a session is writing, or a new image waits for the reboot (OTA_DONE).
 bool ota_busy(void);
 
 // Cancels the pending rollback of a freshly updated image. Last line of app_main.

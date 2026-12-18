@@ -72,11 +72,15 @@ class Guard {
   Guard() = default;
   // i_step: the current resolution in A (1 / divisor). Lowered currents are rounded down to it,
   // so that rounding to the register never ends above a limit.
-  explicit Guard(const Limits& hardware, float i_step = 0.001f);
+  // v_step: the voltage resolution in V (1 / divisor); 0 = not known (no rounding).
+  explicit Guard(const Limits& hardware, float i_step = 0.001f, float v_step = 0.0f);
 
   // The model was detected (or changed). The user limits stay; the limits in force become
   // min(user limit, new hardware limit).
-  void set_hardware(const Limits& hardware, float i_step);
+  // The limits in force are rounded DOWN to these steps: a limit between two register steps
+  // (12.006 V on a 10 mV supply) would otherwise let a setpoint encode above it, and the
+  // corrective lowering would never reach a value at or below the limit.
+  void set_hardware(const Limits& hardware, float i_step, float v_step = 0.0f);
   bool hardware_known() const { return hardware_known_; }
   const Limits& hardware() const { return hardware_; }
   // The limits in force (all 0 while the model is not known).
@@ -145,6 +149,7 @@ class Guard {
   UserLimits user_;
   Limits limits_;  // in force: min(user, hardware)
   float i_step_ = 0.001f;
+  float v_step_ = 0.0f;
   std::optional<float> budget_w_;
   bool stop_latched_ = false;
   bool local_ = false;
