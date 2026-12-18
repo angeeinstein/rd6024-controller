@@ -1893,10 +1893,7 @@ bool psu_service_start(void) {
             new (meta) ChargeMeta();
             stored = charge_store_load(saved, meta, why, sizeof(why));
         } else {
-            size_t n = 0;
-            stored = store_blob_size("charger", "state", &n) || store_blob_size("charger", "meta", &n)
-                         ? StoredSession::invalid
-                         : StoredSession::none;
+            stored = charge_store_exists() ? StoredSession::invalid : StoredSession::none;
             snprintf(why, sizeof(why), "The charge was not resumed: the controller has no memory for it.");
         }
         if (void *mem = mem_calloc_ext(1, sizeof(ChargeCtx))) {

@@ -38,6 +38,10 @@ bool charge_store_start(void);
 // why. The blob stays until charge_store_erase() (the refused session's end erases it).
 StoredSession charge_store_load(rdc::SessionState *state, ChargeMeta *meta, char *why, size_t why_len);
 
+// True when a session is stored (in any format). Needs no memory: the low-memory boot path uses it,
+// so a stored charge is still refused (output off) when it cannot be read.
+bool charge_store_exists(void);
+
 // Queue the newest session state for NVS (replaces an older save not yet written).
 void charge_store_save(const rdc::SessionState &state, const ChargeMeta &meta);
 // True when the newest charge_store_save() is written to NVS (false while it waits in the worker,

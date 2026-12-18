@@ -261,6 +261,11 @@ void charge_store_session(const char *battery_id, const rdc::SessionSummary &sum
     wake();
 }
 
+bool charge_store_exists(void) {
+    size_t n = 0;
+    return store_blob_size(kNs, kKeySession, &n);
+}
+
 bool charge_store_committed(void) {
     return g_committed_seq.load() == g_save_seq.load();
 }
