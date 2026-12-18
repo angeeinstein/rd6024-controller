@@ -112,9 +112,22 @@ Results go into `docs/hardware/rd6024.md`, like `RIGOL_MHO900.md` in benchlink.
 | **ESP32-S3, 8–16 MB flash, PSRAM (recommended)** | RAM for TLS (benchlink), several WebSocket clients and long chart buffers; native USB for the console while UART1 talks to the supply; LittleFS space for logs | Larger board, so it sits outside the supply or in a small case |
 | ESP32-C3 / ESP-12F-shaped ESP32 module inside the dongle | Fits in the original slot, nothing outside | 400 KB RAM without PSRAM and 4 MB flash: tight with TLS, a rich UI and logging; antenna inside a metal case |
 
-Recommendation: an **external ESP32-S3** wired to the module header, in a small case. It can also
-hold extras: a status LED, a physical STOP button, and later perhaps a small display or a relay
-for the battery side. The firmware also builds for the C3, but features are sized for the S3.
+**Decided (D1):** a **plain ESP32-S3 board**, not the VibraShock board. Typical choice: ESP32-S3-DevKitC-1
+N16R8 or N8R8, i.e. 8–16 MB flash and 8 MB PSRAM. The firmware needs at least 8 MB flash and
+PSRAM.
+
+| Function | Pins / part | Note |
+|---|---|---|
+| Supply UART (UART1) | two free GPIOs to TX/RX of the module header, GND shared | 3.3 V logic (verify, phase 0) |
+| Power | 5 V from the header, or the board's own USB | depends on how much the header can supply (phase 0) |
+| Console and first flash | native USB of the S3 | UART0 stays free |
+| Status LED | the board's WS2812 (GPIO48 on DevKitC-1 v1.0, GPIO38 on v1.1; set in `pins.h`) | VibraShock's LED module: events, not colours |
+| STOP button | BOOT (GPIO0) as a STOP while running, plus an optional external button | STOP = output off and every engine aborted |
+| SD card (optional) | SDMMC 4-bit or SPI on free GPIOs, card-detect optional | pins chosen with the board in hand; `pins.h` is the only place |
+| External temperature probe | the RD6024's own probe input (registers 34–35); optionally a DS18B20 on one GPIO | |
+
+All pins live in one `pins.h` (VibraShock pattern). It sits in a small case outside the supply.
+The firmware also builds for the C3, but features are sized for the S3.
 
 ---
 
@@ -470,9 +483,9 @@ rd6024-controller/
 The firmware runs without a card. When one is present, the logger writes to it. Otherwise it writes
 to LittleFS, with a smaller history.
 
-- **Interface:** SDMMC 4-bit on the S3. The pins come from VibraShock `pins.h` if the same board
-  or layout is used (Q1). Card-detect is polled every 200 ms, with debounce and remount, plus a
-  Remount button.
+- **Interface:** SDMMC 4-bit on free GPIOs of the S3, or SPI for a simple breakout. The pins go
+  in `pins.h` (D1). Card-detect, if present, is polled every 200 ms, with debounce and remount,
+  plus a Remount button.
 - **Layout:**
   - recordings in `/sdcard/rd/rec/`, charge sessions in `/sdcard/rd/charge/`
   - base name `YYYY-MM-DD_HHMMSS[_name]` in UTC
@@ -514,13 +527,19 @@ to LittleFS, with a smaller history.
 
 ---
 
-## 11. Open questions for the owner
+## 11. Decisions so far
 
-1. **Board:** a plain ESP32-S3 board (8–16 MB flash, PSRAM), or a **VibraShock board**? It
-   already has an S3, an SD slot, an RGB LED and a button, so its `pins.h`, LED and recorder code
-   would fit directly.
-   **Placement:** an external case, or inside in the module slot?
-   **Dongle:** an original ESP-12F dongle, or a newer ESP8684 one?
+| # | Date | Decision | Reason |
+|---|---|---|---|
+| D1 | 2026-12-18 | A plain ESP32-S3 board (8–16 MB flash, PSRAM) in its own case outside the supply, not the VibraShock board | Owner's choice. The VibraShock patterns (LED, recorder, OTA, Wi-Fi) are taken as code, not as hardware. |
+
+These move to `docs/decisions.md` with the first code.
+
+## 12. Open questions for the owner
+
+1. ~~Board~~: decided, a plain ESP32-S3 board (D1). Still open:
+   - Which exact board and how much flash: N8R8 or N16R8?
+   - Is the dongle an original ESP-12F or a newer ESP8684 one? Is it kept as a spare?
 2. **Firmware version** on the RD6024 (shown at boot)?
 3. **Web UI stack:** vanilla JS as in VibraShock, split into files and gzipped (recommended), or
    Preact + Vite?
