@@ -384,6 +384,7 @@ class Charger {
   float last_v_ = NAN, last_i_ = NAN;
   int64_t last_sample_t_ = 0;
   bool last_on_ = false;
+  bool last_cv_ = false;  // the last sample was in CV
   ChargePhase last_phase_ = ChargePhase::idle;
   float last_v_set_ = 0, last_i_set_ = 0;
   int64_t missing_since_ = -1;

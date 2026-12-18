@@ -1274,6 +1274,18 @@ TEST(codex_a_current_plateau_checks_the_live_current) {
   CHECK(s.ch.status().done != DoneReason::current_plateau);
 }
 
+TEST(codex_the_supply_cutoff_counts_only_after_cv) {
+  // Green terminal: into CV at 16.80 V, then the supply falls back to CC at 0.20 A, 15.80 V (an
+  // input limit), then the output goes off. That is no "charged" by the supply's cut-off.
+  Syn s(false, Terminal::battery);
+  REQUIRE(s.into_cc());
+  for (int k = 0; k < 120; ++k) s.tick(on(16.0f, 5.0f));
+  for (int k = 0; k < 6; ++k) s.tick(on(16.8f, 1.0f, OutputMode::cv));
+  REQUIRE(s.ch.phase() == ChargePhase::cv);
+  s.tick(on(15.8f, 0.20f, OutputMode::cc));
+  CHECK(aborted_with(s.tick(rest(15.7f)), AbortReason::output_off));
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

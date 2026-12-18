@@ -326,7 +326,7 @@ Each is checked every tick, on its own. Each switches the output off and gives i
 | `stop` | STOP (`Charger::stop()`), from any source, always. |
 | `protection` | The supply reports OVP/OCP/OTP. |
 | `front_panel` | The firmware saw setpoints or the output change without a write. |
-| `output_off` | The output went off without a command. Checked after the voltage and the temperature, so a stop with either out of range is that abort, never "charged". Exception: on the battery terminal, in CV, with the last current at most 2 × the supply's cut-off + 50 mA, this is **done** (`supply_cutoff`): the supply's own cut-off ended the charge. |
+| `output_off` | The output went off without a command. Checked after the voltage and the temperature, so a stop with either out of range is that abort, never "charged". Exception: on the battery terminal, in the CV phase, with the last sample in CV (at the voltage) and its current at most 2 × the supply's cut-off + 50 mA, this is **done** (`supply_cutoff`): the supply's own cut-off ended the charge. |
 | `over_voltage` | Above `cells × abort_v` + the supply's accuracy (0.3 % + 30 mV). |
 | `over_current` | Above 110 % of the setpoint + the supply's accuracy (the higher of the old and new setpoint for 3 s after a change). |
 | `over_temperature`, `under_temperature` | Probe outside `temp_min_c` … `temp_max_c`. |

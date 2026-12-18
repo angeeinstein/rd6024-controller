@@ -761,6 +761,7 @@ ChargeCommand Charger::tick(int64_t now_ms, const Measurement& m) {
   last_i_ = *m.i;
   last_sample_t_ = t;
   last_on_ = *m.output_on;
+  last_cv_ = in_cv(m);
   last_phase_ = phase_;
   last_v_set_ = v_in_effect;
   last_i_set_ = i_in_effect;
@@ -854,7 +855,9 @@ bool Charger::check_aborts(int64_t t, const Measurement& m) {
     }
   } else if (on_ && !out_on && output_seen_on_) {
     const bool end_phase = phase_ == ChargePhase::cv || phase_ == ChargePhase::stage;
-    if (opt_.terminal == Terminal::battery && backstop_.cutoff_current_a && end_phase && have_last_ &&
+    // Only when the last sample was in CV, at the voltage: a low current in CC (a power limit)
+    // before the output went off says nothing about a full battery.
+    if (opt_.terminal == Terminal::battery && backstop_.cutoff_current_a && end_phase && have_last_ && last_cv_ &&
         last_i_ <= 2.0f * *backstop_.cutoff_current_a + s.i_acc.abs) {
       tb.s("Charged: the supply's own cut-off ended the charge at about ").f(last_i_, 2).s(" A.");
       finish_done(t, DoneReason::supply_cutoff, text);
