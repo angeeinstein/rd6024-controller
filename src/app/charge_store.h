@@ -1,10 +1,12 @@
 #pragma once
 
 // Persistence of the charge session (C++ only):
-//  - NVS namespace "charger" (store.h key table): the engine's SessionState ("state") and the
-//    firmware's ChargeMeta ("meta": wall time of the save, battery, the request, the summary
-//    tracker, OVP/OCP before the session). Saved after the start, on every phase change and
-//    every 5 minutes; erased when the session ends. Read once at boot for the resume.
+//  - NVS namespace "charger" (store.h key table), key "session": ONE blob with the engine's
+//    SessionState and the firmware's ChargeMeta (wall time of the save, battery, the request, the
+//    summary tracker, OVP/OCP before the session) and a CRC over both, so a reset or a failed
+//    write can never pair the state of one save with the meta of another. Saved before the
+//    output goes on, on every phase change and every 5 minutes; erased once the end's "off" is
+//    read back. Read once at boot for the resume.
 //  - The session summaries of the battery library (battery_lib.h).
 //
 // Flash writes never run in the psu task (they would delay the bus and STOP) or under the
@@ -24,7 +26,7 @@ using ChargeMeta = rdc::SessionMeta;
 
 enum class StoredSession : uint8_t {
     none,    // nothing stored
-    valid,   // state and meta read, of this firmware's format
+    valid,   // state and meta read, of this firmware's format, CRC correct
     invalid, // a session was stored but cannot be resumed (incomplete, another format or size,
              // larger than this firmware's): it is refused like any other resume
 };
@@ -33,7 +35,7 @@ enum class StoredSession : uint8_t {
 bool charge_store_start(void);
 
 // Reads a stored session (boot). `invalid`: why_len bytes of the sentence for the refusal go to
-// why. The blobs stay until charge_store_erase() (the refused session's end erases them).
+// why. The blob stays until charge_store_erase() (the refused session's end erases it).
 StoredSession charge_store_load(rdc::SessionState *state, ChargeMeta *meta, char *why, size_t why_len);
 
 // Queue the newest session state for NVS (replaces an older save not yet written).

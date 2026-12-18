@@ -25,8 +25,7 @@
 // | psu       | pname1..9    | str, < 25 chars      | names of presets M1..M9 (the supply has none) | no name               | 0.1.0 |
 // | psu       | sim_load     | u8 (0/1)             | simulated load: 0 resistor (sim_mohm), 1 battery (sim_batt) | 0 (resistor) | next  |
 // | psu       | sim_batt     | blob, SimBatteryBlob v1 (psu_service.cpp): version, cells, profile_id, capacity_ah, soc, probe | simulated battery | li-ion-nmc-4v20, 1 cell, 2 Ah, 30 % | next |
-// | charger   | state        | blob, rdc::SessionState (core/charger.h; its own version and size fields) | the running charge session, for the resume after a reboot | no session to resume | next |
-// | charger   | meta         | blob, rdc::SessionMeta v1 (core/charge_session.h; version and size fields) | wall time of the save (Unix ms), battery id and name, the request's options, the summary tracker, M0 OVP/OCP before the session | no session to resume | next |
+// | charger   | session      | blob: StoredBlob v1 (charge_store.cpp): version, size, CRC-32, then rdc::SessionState (core/charger.h) and rdc::SessionMeta v1 (core/charge_session.h), each with its own version and size | the charge session for the resume after a reboot: the engine state, wall time of the save (Unix ms), battery id and name, the request's options, the summary tracker, M0 OVP/OCP before the session | no session to resume | next |
 // | limits    | v_max_mv     | (retired, never reuse) was u32 mV; too coarse                          | -                     | -     |
 // | limits    | i_max_ma     | (retired, never reuse) was u32 mA; too coarse for 0.1 mA models        | -                     | -     |
 // | limits    | v_max_uv     | u32, µV (0 = none)   | user voltage limit                            | the model's rating    | 0.1.0 |
@@ -34,10 +33,11 @@
 // | limits    | p_max_mw     | u32, mW              | user power limit                              | the model's rating    | 0.1.0 |
 //
 // "next": added after 0.1.0, in the next release.
-// The two "charger" keys are written together (state first): before the output goes on, on every
-// phase change, every 5 minutes, and once more (as ended) when the session ends; they are erased
-// only after a status read shows the output off. A blob of another version or size (or only one of
-// the two) is never resumed: it is refused at boot like any other resume (output off).
+// "charger/session" is one blob, so it is written as a whole (NVS keeps the old one until the new
+// one is complete): before the output goes on, on every phase change, every 5 minutes, and once
+// more (as ended) when the session ends; it is erased only after a status read shows the output
+// off. A blob of another version or size, or with a wrong CRC, is never resumed: it is refused at
+// boot like any other resume (output off).
 //
 // Namespaces reserved for later: "bench".
 

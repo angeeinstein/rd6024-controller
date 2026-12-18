@@ -9,6 +9,7 @@
 
 #include "battery_lib.h"
 #include "esp_log.h"
+#include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -21,8 +22,25 @@ namespace {
 
 const char *TAG = "chg_store";
 constexpr const char *kNs = "charger";
-constexpr const char *kKeyState = "state";
-constexpr const char *kKeyMeta = "meta";
+// One blob holds the engine's state and the firmware's meta together, with a CRC: NVS writes a
+// blob as a whole (the old one stays valid until the new one is complete), so a reset or a failed
+// write can never pair the state of one save with the meta (time, battery) of another.
+constexpr const char *kKeySession = "session";
+
+struct StoredBlob {
+    static constexpr uint16_t kVersion = 1;
+    uint16_t version = kVersion;
+    uint16_t size = sizeof(StoredBlob);
+    uint32_t crc = 0; // CRC-32 of state and meta, as stored
+    rdc::SessionState state;
+    ChargeMeta meta;
+};
+static_assert(std::is_trivially_copyable<StoredBlob>::value, "StoredBlob is stored as bytes");
+
+uint32_t blob_crc(const StoredBlob &b) {
+    uint32_t c = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(&b.state), sizeof(b.state));
+    return esp_rom_crc32_le(c, reinterpret_cast<const uint8_t *>(&b.meta), sizeof(b.meta));
+}
 
 // Writes flash: the stack must be in internal RAM. Low priority: below the psu task (10), httpd
 // (5) and the Wi-Fi tasks; a session save may wait a moment.
@@ -37,8 +55,7 @@ enum class NvsOp : uint8_t { none, save, erase };
 struct NvsRequest {
     NvsOp op = NvsOp::none;
     uint32_t seq = 0; // of a save
-    rdc::SessionState state;
-    ChargeMeta meta;
+    StoredBlob blob;
 };
 
 struct SessionJob {
@@ -67,16 +84,12 @@ bool g_hwm_logged = false;
 void run_nvs(const NvsRequest &r) {
     bool ok = true;
     if (r.op == NvsOp::save) {
-        // State first, then meta: a reset between the two leaves a meta of the previous save,
-        // whose saved_unix_ms is older; the resume then only errs towards "off for longer".
-        ok = store_set_blob(kNs, kKeyState, &r.state, sizeof(r.state));
-        ok = store_set_blob(kNs, kKeyMeta, &r.meta, sizeof(r.meta)) && ok;
+        ok = store_set_blob(kNs, kKeySession, &r.blob, sizeof(r.blob)); // one write: all or nothing
         if (ok) {
             g_committed_seq.store(r.seq);
         }
     } else if (r.op == NvsOp::erase) {
-        ok = store_erase(kNs, kKeyState);
-        ok = store_erase(kNs, kKeyMeta) && ok;
+        ok = store_erase(kNs, kKeySession);
     }
     if (!ok) {
         ESP_LOGW(TAG, "%s the session in NVS failed", r.op == NvsOp::save ? "saving" : "erasing");
@@ -163,30 +176,35 @@ bool charge_store_start(void) {
 }
 
 StoredSession charge_store_load(rdc::SessionState *state, ChargeMeta *meta, char *why, size_t why_len) {
-    size_t a_size = 0, b_size = 0;
-    const bool have_state = store_blob_size(kNs, kKeyState, &a_size);
-    const bool have_meta = store_blob_size(kNs, kKeyMeta, &b_size);
-    if (!have_state && !have_meta) {
+    size_t stored = 0;
+    if (!store_blob_size(kNs, kKeySession, &stored)) {
         return StoredSession::none;
     }
     const char *problem = nullptr;
-    if (!have_state || !have_meta) {
-        problem = "The charge was not resumed: it was stored incompletely.";
-    } else if (a_size != sizeof(*state) || b_size != sizeof(*meta)) {
+    StoredBlob *b = static_cast<StoredBlob *>(mem_calloc_ext(1, sizeof(StoredBlob)));
+    if (b == nullptr) {
+        problem = "The charge was not resumed: the controller had no memory to read it.";
+    } else if (stored != sizeof(StoredBlob)) {
         problem = "The charge was not resumed: it was stored by another firmware version.";
     } else {
-        size_t a = sizeof(*state);
-        size_t b = sizeof(*meta);
-        if (!store_get_blob(kNs, kKeyState, state, &a) || !store_get_blob(kNs, kKeyMeta, meta, &b)) {
+        size_t n = sizeof(StoredBlob);
+        if (!store_get_blob(kNs, kKeySession, b, &n) || n != sizeof(StoredBlob)) {
             problem = "The charge was not resumed: it could not be read from the controller's memory.";
-        } else if (state->version != rdc::SessionState::kVersion || state->size != sizeof(*state) ||
-                   meta->version != ChargeMeta::kVersion || meta->size != sizeof(*meta)) {
+        } else if (b->version != StoredBlob::kVersion || b->size != sizeof(StoredBlob) ||
+                   b->state.version != rdc::SessionState::kVersion || b->state.size != sizeof(rdc::SessionState) ||
+                   b->meta.version != ChargeMeta::kVersion || b->meta.size != sizeof(ChargeMeta)) {
             problem = "The charge was not resumed: it was stored by another firmware version.";
+        } else if (b->crc != blob_crc(*b)) {
+            problem = "The charge was not resumed: its stored record is damaged.";
+        } else {
+            *state = b->state;
+            *meta = b->meta;
         }
     }
+    free(b);
     if (problem != nullptr) {
-        ESP_LOGW(TAG, "a stored charge session cannot be resumed (state %u B, meta %u B)", static_cast<unsigned>(a_size),
-                 static_cast<unsigned>(b_size));
+        ESP_LOGW(TAG, "a stored charge session cannot be resumed (%u B stored, %u B expected)",
+                 static_cast<unsigned>(stored), static_cast<unsigned>(sizeof(StoredBlob)));
         snprintf(why, why_len, "%s", problem);
         return StoredSession::invalid;
     }
@@ -201,10 +219,13 @@ void charge_store_save(const rdc::SessionState &state, const ChargeMeta &meta) {
     xSemaphoreTake(g_mtx, portMAX_DELAY);
     g_pending->op = NvsOp::save;
     g_pending->seq = g_save_seq.fetch_add(1) + 1;
-    g_pending->state = state;
-    g_pending->meta = meta;
-    g_pending->meta.version = ChargeMeta::kVersion;
-    g_pending->meta.size = static_cast<uint16_t>(sizeof(ChargeMeta));
+    StoredBlob &b = g_pending->blob;
+    b = StoredBlob();
+    b.state = state;
+    b.meta = meta;
+    b.meta.version = ChargeMeta::kVersion;
+    b.meta.size = static_cast<uint16_t>(sizeof(ChargeMeta));
+    b.crc = blob_crc(b);
     xSemaphoreGive(g_mtx);
     wake();
 }
