@@ -1058,7 +1058,9 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
     }
 
     case ChargePhase::cv: {
-      const bool below = ph >= kEndHoldMs && i_filt_ < term_a_ && i < term_a_;
+      // Only while the supply holds the voltage: a current that falls in CC (a power or input
+      // limit) says nothing about the battery being full.
+      const bool below = ph >= kEndHoldMs && cv_mode && i_filt_ < term_a_ && i < term_a_;
       if (prof_.method == ChargeMethod::lead) {
         const bool timed = ph >= static_cast<int64_t>(prof_.lead.absorption_max_s * 1000.0f);
         if (below || timed) {

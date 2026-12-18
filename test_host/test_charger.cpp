@@ -1210,6 +1210,19 @@ TEST(codex_the_finishing_timer_restarts_when_the_current_rises) {
   CHECK(s.ch.outcome() != ChargeOutcome::done);
 }
 
+TEST(codex_the_cv_phase_ends_by_current_only_in_cv) {
+  // NMC 4S 10 Ah at about 85 %: into CV, then the supply falls back to CC at 0.20 A (an input
+  // power limit), 15.80 V. That current is below the end current, but no end.
+  Syn s;
+  REQUIRE(s.start(16.3f));
+  s.tick(on(16.4f, 5.0f));
+  for (int k = 0; k < 6; ++k) s.tick(on(16.8f, 1.0f, OutputMode::cv));
+  REQUIRE(s.ch.phase() == ChargePhase::cv);
+  for (int k = 0; k < 120; ++k) s.tick(on(15.8f, 0.20f, OutputMode::cc));
+  CHECK(s.ch.active());
+  CHECK(s.ch.outcome() != ChargeOutcome::done);
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

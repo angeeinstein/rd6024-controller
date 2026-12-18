@@ -290,7 +290,8 @@ any phase → aborted (output off)
 - **cc → cv:** when the supply reports CV (or, without the flag, the voltage is at the setpoint)
   and the current is below 98 % of its setpoint, twice in a row, at least 3 s into the phase.
 - **End by current:** the current, filtered with a 20 s time constant and as read, both below the
-  end current, at least 30 s into the phase.
+  end current, at least 30 s into the phase, while the supply is in CV (a current that falls in CC,
+  e.g. at a power or input limit, is no end).
 - **Voltage setpoint:** never above the final voltage of the session (cccv: `cells × v_cell` or
   the storage voltage; lead: the compensated absorption voltage, or equalize when asked; stages:
   the stage's voltage). Rounded **down** to the supply's 10 mV step.
