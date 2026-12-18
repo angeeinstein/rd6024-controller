@@ -130,6 +130,17 @@ static void copy_str(char *dst, size_t len, const char *src) {
     dst[len - 1] = '\0';
 }
 
+// The SDK's SSID (32 bytes) and password (64 bytes) fields are fixed-width and need no
+// terminator when the value fills them: a 32-character SSID or a 64-character hex key must be
+// copied whole, which copy_str() would cut by one byte.
+static void copy_sdk_field(uint8_t *dst, size_t len, const char *src) {
+    memset(dst, 0, len);
+    if (src != NULL) {
+        const size_t n = strnlen(src, len);
+        memcpy(dst, src, n);
+    }
+}
+
 static void emit(wifi_mgr_event_t ev, const char *detail) {
     if (s_event_cb != NULL) {
         s_event_cb(ev, detail != NULL ? detail : "");
@@ -317,8 +328,8 @@ static void remove_net(const char *ssid) {
 
 static bool apply_personal_config(const wifi_net_rec_t *net) {
     wifi_config_t cfg = {0};
-    copy_str((char *)cfg.sta.ssid, sizeof(cfg.sta.ssid), net->ssid);
-    copy_str((char *)cfg.sta.password, sizeof(cfg.sta.password), net->pass);
+    copy_sdk_field(cfg.sta.ssid, sizeof(cfg.sta.ssid), net->ssid);
+    copy_sdk_field(cfg.sta.password, sizeof(cfg.sta.password), net->pass);
     return esp_wifi_set_config(WIFI_IF_STA, &cfg) == ESP_OK;
 }
 
@@ -326,7 +337,7 @@ static bool apply_personal_config(const wifi_net_rec_t *net) {
 // clock check is off because we connect before SNTP (the clock reads 1970).
 static bool apply_enterprise_config(const wifi_net_rec_t *net) {
     wifi_config_t cfg = {0};
-    copy_str((char *)cfg.sta.ssid, sizeof(cfg.sta.ssid), net->ssid);
+    copy_sdk_field(cfg.sta.ssid, sizeof(cfg.sta.ssid), net->ssid);
     cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_ENTERPRISE;
     if (esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) {
         return false;
@@ -663,9 +674,9 @@ static bool ap_password_valid(const char *p) {
 
 static bool apply_ap_config(void) {
     wifi_config_t ap = {0};
-    copy_str((char *)ap.ap.ssid, sizeof(ap.ap.ssid), s_ap_ssid);
+    copy_sdk_field(ap.ap.ssid, sizeof(ap.ap.ssid), s_ap_ssid);
     ap.ap.ssid_len = (uint8_t)strlen(s_ap_ssid);
-    copy_str((char *)ap.ap.password, sizeof(ap.ap.password), s_ap_pass);
+    copy_sdk_field(ap.ap.password, sizeof(ap.ap.password), s_ap_pass);
     ap.ap.channel = AP_CHANNEL;
     ap.ap.max_connection = AP_MAX_CLIENTS;
     ap.ap.authmode = WIFI_AUTH_WPA2_PSK;

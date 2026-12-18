@@ -36,7 +36,7 @@ target_include_directories(rdc_core PUBLIC ${CORE_DIR})
 
 enable_testing()
 
-set(TESTS modbus_rtu rd_models sim_rd60xx modbus_master poll_scheduler guard history events
+set(TESTS modbus_rtu rd_models sim_rd60xx modbus_master poll_scheduler guard pending history events
           integration)
 foreach(t IN LISTS TESTS)
   add_executable(test_${t} test_${t}.cpp test_main.cpp)

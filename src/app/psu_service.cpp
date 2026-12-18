@@ -37,6 +37,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "guard.h"
+#include "pending.h"
 #include "history.h"
 #include "mem.h"
 #include "modbus_master.h"
@@ -105,6 +106,9 @@ constexpr size_t kEventCapacity = 128; // 128 x ~200 B: above the PSRAM malloc t
 constexpr size_t kSnapshotEvents = 20;
 constexpr size_t kPresetNameLen = 25;
 constexpr int64_t kStopRepeatMs = 2000;
+// Status reads after which an accepted write that still does not show is given up (it was lost or
+// refused); the read values count again.
+constexpr int kPendingMaxReads = 3;
 // M0's OVP ceiling: 62 V on the 60 V models (RD60xx menu range), i.e. v_max x 62/60.
 constexpr float kOvpCeilingFactor = 62.0f / 60.0f;
 constexpr float kOcpCeilingFactor = 1.05f;
@@ -188,6 +192,10 @@ struct Service {
     LinkState last_link = LinkState::none;
     bool wrote_since_read = false; // a write to 8..19 since the last status read
     bool check_limits = false;     // enforce the limits after the next status read
+    // Setpoints we accepted and queued but have not yet seen in a status read. Every new request
+    // is checked against the read values overlaid with these, so two requests between two reads
+    // (e.g. 30 V, then 10 A) cannot together pass a limit that each passes alone.
+    rdc::PendingSetpoints pending;
     bool unknown_reported = false;
     int64_t cc_cv_since_ms = -1;
     int64_t last_stop_ms = -1;
@@ -232,6 +240,8 @@ void wake_task() {
     }
 }
 
+void clear_pending_locked(); // below
+
 // Applies a pending STOP. Caller holds g_mtx.
 void apply_pending_stop_locked() {
     if (g_svc == nullptr || !g_stop_req.exchange(false)) {
@@ -243,7 +253,11 @@ void apply_pending_stop_locked() {
     const bool repeat = g_svc->guard.stop_latched() ||
                         (g_svc->last_stop_ms >= 0 && now - g_svc->last_stop_ms < kStopRepeatMs);
     g_svc->guard.stop();
-    g_svc->sched.request_stop();
+    g_svc->sched.request_stop(); // drops queued writes
+    clear_pending_locked();
+    Setpoints off;
+    off.on = false; // the STOP write itself
+    g_svc->pending.accept(off);
     g_svc->state_seq++;
     g_svc->last_stop_ms = now;
     if (repeat) {
@@ -274,12 +288,21 @@ class HistLock {
     HistLock &operator=(const HistLock &) = delete;
 };
 
+// The setpoints in effect: the last read values, overlaid with accepted writes that have not been
+// confirmed by a status read yet. Every check uses this, never the read values alone.
 Setpoints current_locked() {
     Setpoints s;
     s.v_set = g_svc->state.v_set;
     s.i_set = g_svc->state.i_set;
     s.on = g_svc->state.output;
-    return s;
+    return g_svc->pending.effective(s);
+}
+
+// Forget writes that will not happen (STOP, Local mode, a failed write, a mode switch): the read
+// values are the truth again, and the limits are checked on them after the next read.
+void clear_pending_locked() {
+    g_svc->pending.clear();
+    g_svc->check_limits = true;
 }
 
 double round_to(float v, int decimals) {
@@ -430,6 +453,9 @@ int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
         const uint16_t on = *sp.on ? 1 : 0;
         status = queue_locked(rdc::reg::kOutput, &on, 1, err, len);
     }
+    if (status == 200) {
+        s.pending.accept(sp);
+    }
     return status;
 }
 
@@ -508,6 +534,7 @@ void preset_key(int n, char *key, size_t len) {
 void apply_mode_locked() {
     Service &s = *g_svc;
     s.switch_pending = false;
+    s.pending.clear(); // writes for the old transport will not happen
     s.master.reset();
     s.sim_transport.reset();
     s.sim.reset();
@@ -627,7 +654,28 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
             s.check_limits = true;
         }
     }
+    // Backstop: after our own writes, check the limits on what the supply actually reports, so a
+    // combination of writes can never leave it above them unnoticed.
+    if (s.wrote_since_read) {
+        s.check_limits = true;
+    }
     s.wrote_since_read = false;
+
+    // Pending setpoints the supply now reports are confirmed. If they do not show up within a few
+    // reads (lost or refused write), forget them and trust the read values.
+    if (!s.pending.empty()) {
+        // Tolerance: a little more than half a raw step of this model.
+        const float v_tol = s.model ? 0.6f / static_cast<float>(s.model->v_div) : 0.006f;
+        const std::optional<uint16_t> i_div = s.model ? rdc::current_divisor(*s.model, st.current_range) : std::nullopt;
+        const float i_tol = i_div ? 0.6f / static_cast<float>(*i_div) : 0.006f;
+        Setpoints read;
+        read.v_set = st.v_set;
+        read.i_set = st.i_set;
+        read.on = st.output;
+        if (s.pending.on_status(read, v_tol, i_tol, kPendingMaxReads)) {
+            s.check_limits = true; // a write was lost or refused: check the read values
+        }
+    }
 
     // Protection trips.
     if (st.protection && *st.protection != rdc::Protection::none &&
@@ -746,7 +794,10 @@ void psu_task(void *arg) {
             }
             s.state_seq++;
         }
-        s.sched.on_result(tx, r.result, now);
+        if (s.sched.on_result(tx, r.result, now) == rdc::TxOutcome::failed &&
+            (tx.kind == PollKind::write || tx.kind == PollKind::stop)) {
+            clear_pending_locked(); // the write will not happen
+        }
         s.stats = master->stats();
         check_link_locked(now);
     }
@@ -1447,7 +1498,10 @@ int psu_service_set_local(psu_source_t src, bool on, char *err, size_t err_len) 
         snprintf(err, err_len, "%s", d.text());
         return d.http();
     }
-    s.sched.set_local(on, now_ms());
+    s.sched.set_local(on, now_ms()); // Local mode drops queued writes
+    if (on) {
+        clear_pending_locked();
+    }
     s.state_seq++;
     wake_task();
     char text[120];
