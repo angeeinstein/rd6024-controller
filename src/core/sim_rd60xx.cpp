@@ -68,12 +68,18 @@ void SimRd60xx::update(int64_t now_ms) {
   const Model& m = model_;
   const uint16_t idiv = current_divisor(m, r[20]).value_or(m.i_div);
   OperatingPoint p;
+  LoadModel* load = load_ != nullptr ? load_ : &resistor_;
   if (r[18]) {
     const float v_set = static_cast<float>(r[8]) / m.v_div;
     const float i_set = static_cast<float>(r[9]) / idiv;
-    LoadModel* load = load_ != nullptr ? load_ : &resistor_;
     p = load->solve(v_set, i_set, now_ms);
   }
+  if (load->has_own_voltage()) {
+    const float v_bat = r[18] ? p.v : load->idle_voltage(now_ms);
+    r[reg::kBatteryMode] = 1;
+    r[reg::kVBattery] = to_raw(v_bat, m.v_div);
+  }
+  if (const std::optional<float> t = load->probe_temp_c()) set_external_temp_c(*t);
   r[10] = to_raw(p.v, m.v_div);
   r[11] = to_raw(p.i, idiv);
   r[17] = p.cc ? 1 : 0;
@@ -82,6 +88,15 @@ void SimRd60xx::update(int64_t now_ms) {
   r[12] = static_cast<uint16_t>((pw >> 16) & 0xFFFF);
   r[13] = static_cast<uint16_t>(pw & 0xFFFF);
   r[15] = (accessed_ && now_ms - last_access_ms_ < kKeypadReleaseMs) ? 1 : 0;
+}
+
+void SimRd60xx::set_external_temp_c(float c) {
+  if (!std::isfinite(c)) return;
+  const float f = c * 9.0f / 5.0f + 32.0f;
+  regs_[reg::kExtTempCSign] = c < 0 ? 1 : 0;
+  regs_[reg::kExtTempC] = to_raw(std::fabs(c), 1);
+  regs_[reg::kExtTempFSign] = f < 0 ? 1 : 0;
+  regs_[reg::kExtTempF] = to_raw(std::fabs(f), 1);
 }
 
 uint8_t SimRd60xx::write(uint16_t r, uint16_t value) {

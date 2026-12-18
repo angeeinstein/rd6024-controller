@@ -45,6 +45,10 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `guard` | Limits, power budget, STOP latch, Local, output owner: accept or refuse a setpoint, with a sentence |
 | `history` | Ring buffer of samples per channel, `since` queries and min/max/mean buckets |
 | `events` | Ring of events with increasing ids |
+| `charge_profile` | Charge profiles (data for one of four methods), batteries, validation, OCV helpers, the built-in profiles |
+| `charger` | The charge engine: pre-check, phases, end of charge, abort conditions, IR, state of charge, resume |
+| `battery_model` | A battery for the simulated supply (a `LoadModel`) |
+| `text_buf` | Plain sentences in fixed buffers (numbers without float printf, durations) |
 
 ### `modbus_rtu.h` (`rdc::modbus`)
 
@@ -94,8 +98,11 @@ pieces fit together, as the firmware's `psu` task will use them.
   preset recall via register 19 (copies Mn into the setpoints and M0), exception 4 for writes to
   55–62 and 256, exception 2 for reads past register 299, exception 1 for unknown functions and,
   with `refuse_write_multiple = true`, for function 16.
-- `LoadModel` interface (`OperatingPoint solve(v_set, i_set, now_ms)`), `ResistiveLoad`;
-  `set_load(LoadModel*)` (not owned; a battery model comes later).
+- `LoadModel` interface (`OperatingPoint solve(v_set, i_set, now_ms)`; optional
+  `has_own_voltage()` / `idle_voltage(now_ms)` for a battery, which then fills registers 32/33 also
+  with the output off, and `probe_temp_c()`, which fills the probe registers 34..37),
+  `ResistiveLoad`; `set_load(LoadModel*)` (not owned; `BatteryModel` is one).
+- `set_external_temp_c(c)`: the probe registers (sign and whole degrees, °C and °F).
 - `reg(r)`, `set_reg(r, v)` (front-panel changes in tests), `update(now_ms)`, counters.
 
 ### `transport.h`
@@ -175,3 +182,61 @@ pieces fit together, as the firmware's `psu` task will use them.
   `last_id()`, `oldest_id()`.
 - `Event { id, t_ms, level (info/warning/alarm), name[32], text[160] }`; texts are cut at a
   UTF-8 character boundary.
+
+### `charge_profile.h`
+
+The format and every field are documented in [`docs/spec/charging.md`](../../docs/spec/charging.md).
+
+- `Profile { id, name, family, chemistry, method, notes, sources[], cell, current, limits, ocv,
+  cccv | lead | nickel | stages }`: SI units **per cell** (V/cell, C-rates, s, °C); optional
+  values are `std::optional`. `notes` and `sources` point to text the profile does not own
+  (static for built-ins).
+- `ChargeMethod { cccv, lead, nickel, stages }`, `ChemFamily { lithium, sodium, lead_acid, nickel,
+  capacitor, custom }`, `StageKind { cc, cv, cccv }`, with `*_name()` / `*_from_name()`.
+- `Battery { name, profile_id, cells, capacity_ah, max_charge_a?, has_bms, temp_probe }`.
+- `size_t validate_profile(const Profile&, ProfileProblem* out, size_t max)`: ranges and the rules
+  between fields, one sentence per problem; the same rules as `tools/gen_profiles.py`. Returns the
+  number of problems (0 = valid).
+- `ocv_voltage(table, soc)`, `soc_from_ocv(table, v_cell)` (linear, clamped), `final_v_cell(p,
+  storage)`, `max_setpoint_v_cell(p, equalize)` (lead: compensated at the coldest clamp).
+- `builtin_profile_count()`, `builtin_profile_id(i)`, `builtin_profile_name(i)`,
+  `builtin_profile(i, out)`, `find_builtin_profile(id, out)`: from `profiles_builtin.inc`,
+  generated from `profiles/*.json` by `tools/gen_profiles.py` (committed; `--check` in CI). A
+  profile is filled on demand, so no table of profiles sits in RAM.
+
+### `charger.h`
+
+- `Charger`: `precheck(now, battery, profile, options, rest)` (nothing starts),
+  `start(...)`, `ChargeCommand tick(now, Measurement)` at 1-2 Hz, `stop(now)` (STOP, always),
+  `abort(now, reason, text)` (e.g. the guard refused a setpoint), `last_command()`,
+  `status()`, `save(now)` → `SessionState`, `resume(now, state, profile, measurement, off_ms)`.
+- `ChargeOptions { terminal (battery/output), supply { v_max, i_max, p_available, i_floor = 0.15 A,
+  steps, accuracies }, current_a?, storage, equalize, finish_by_ms?, ir_interval_ms, link_timeout_ms,
+  settle_ms, floor_extra_max_ms, resume_max_gap_ms, maintain }`.
+- `Measurement { v?, i?, mode?, output_on?, temp_c?, v_set?, i_set?, link_ok, front_panel_change,
+  protection_tripped }`: missing values hold the session; they are never 0.
+- `ChargeCommand { setpoints {v_set, i_set, on}, setpoints_changed, backstop {cutoff_current_a?,
+  cutoff_temp_c?, max_power_w, ovp_v, ocp_a}, backstop_changed, phase, outcome, done, abort,
+  status (sentence), events[4] }`. Write the backstop before the setpoints; pass the setpoints
+  through the guard as `Source::charger`.
+- `CheckResult { ok, message, plausible (cell counts), soc?, first_phase, i_charge_a, v_final_v,
+  term_a, term_raised, notes[4] }`; `plausible_cell_counts(v, profile, supply)`.
+- `ChargeStatus`: phase, elapsed, Ah/Wh counted by the engine, SoC estimate, IR and its
+  uncertainty, time remaining, end current in force (raised or not), stage, temperature.
+- `SessionState`: trivially copyable, versioned (`kVersion`, `size`), times as session-elapsed ms.
+- Sizes (64-bit host): `Charger` about 4.3 KB, `Profile` 1.1 KB, `SessionState` 370 B,
+  `ChargeCommand` 740 B, `CheckResult` 880 B. Keep the `Charger` in static memory (not on a task
+  stack); `start()`/`resume()` need about 2.5 KB of stack.
+- No heap, no clock reads, not thread-safe.
+
+### `battery_model.h`
+
+- `BatteryModelParams::for_profile(profile, cells, capacity_ah, soc)`: typical resistance by
+  capacity, the profile's OCV table, thermal mass, nickel and lead effects; every field can be
+  changed (e.g. `load_a`, `probe`, `ambient_c`).
+- `BatteryModel : LoadModel`: OCV(SoC) + R0 + one R1‖C branch; near-full charge overpotential
+  (only while charging); coulomb counting; heating (I²R and unstored energy) and cooling; nickel
+  −ΔV from heating after full; lead gassing current (voltage and temperature dependent); a load on
+  the battery; `set_connected(false)` for "battery removed". Time is passed in.
+- Plugged into `SimRd60xx::set_load()`; `test_host/charge_bench.h` ticks the charger against it
+  through the simulator's registers (10 mV / 10 mA steps).

@@ -1,0 +1,39 @@
+{
+  "format": 1,
+  "id": "nimh",
+  "name": "NiMH",
+  "family": "nickel",
+  "chemistry": "NiMH",
+  "method": "nickel",
+  "notes": "Nickel-metal hydride cells and packs: constant current with a voltage cap of 1.60 V per cell, ended by the voltage drop at full charge (-dV), a voltage that stops rising (zero-dV) or the temperature rise (dT/dt, with the probe), then a top-off at C/10 for 30 min. A constant current does not stop by itself: this method is the exception to 'the supply stays safe on its own'. Charging faster than C/10 therefore needs the temperature probe on the battery; without it the charge runs at C/10 and ends by the timer (15 h). The RD6024 measures the voltage in 10 mV steps, so -dV is reliable only from about 5 cells in series. No trickle charge: the usual C/300 is below the RD6024's 10 mA current step for most cells. To verify: -dV is 4 mV per cell here (Battery University: 5 mV or less; the LTC4011 uses 10 mV), the zero-dV plateau, the top-off (C/10 for 30 min; charger ICs use C/16 and less) and the OCV table must be checked against the cell maker's data; the Energizer handbook could not be read from this session.",
+  "sources": [
+    "Energizer Nickel Metal Hydride (NiMH) Handbook and Application Manual: standard charge C/10 for 12-16 h, fast charge ended by dT/dt of 1 °C/min or -dV, temperature cut-off, top-off at C/10",
+    "Analog Devices (Linear Technology) LTC4011 FAQ: NiMH dT/dt termination at a rise above 1 °C/min for 2 min, -dV threshold 10 mV/cell, reduced-current top-off after a dT/dt end",
+    "Battery University BU-408: Charging Nickel-metal-hydride (NiMH -dV of 5 mV/cell or less, 0.1C standard charge, no trickle above 0.05C)"
+  ],
+  "cell": { "nominal_v": 1.2, "floor_v": 0.8, "full_v": 1.45, "abort_v": 1.65 },
+  "current": { "charge_c": 0.5, "max_c": 1.0, "max_a": null },
+  "limits": {
+    "temp_min_c": 10,
+    "temp_max_c": 50,
+    "temp_rise_abort_c_per_min": null,
+    "max_time_s": 86400,
+    "timer_factor": 1.5,
+    "max_ah_factor": 1.6,
+    "coulomb_eff": 0.8
+  },
+  "ocv": [
+    [0.0, 1.1], [0.1, 1.2], [0.2, 1.23], [0.4, 1.26], [0.6, 1.28], [0.8, 1.31], [0.9, 1.34], [1.0, 1.4]
+  ],
+  "nickel": {
+    "v_cap": 1.6,
+    "minus_dv_v": 0.004,
+    "holdoff_s": 300,
+    "plateau_v": 0.002,
+    "plateau_s": 600,
+    "dtdt_c_per_min": 1.0,
+    "top_off": { "c": 0.1, "time_s": 1800 },
+    "trickle_c": null,
+    "probe_required_above_c": 0.1
+  }
+}

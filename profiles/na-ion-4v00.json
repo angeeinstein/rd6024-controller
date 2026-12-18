@@ -1,0 +1,35 @@
+{
+  "format": 1,
+  "id": "na-ion-4v00",
+  "name": "Sodium-ion, 4.00 V",
+  "family": "sodium",
+  "chemistry": "Na-ion",
+  "method": "cccv",
+  "notes": "Sodium-ion cells (layered oxide / hard carbon, e.g. HiNa NaCR32140, Jauch NaCR-18650): constant current, then 4.00 V per cell until the current falls to C/20; no trickle charge. Makers lower the charge voltage in the cold (HiNa: 3.90 V at -10 to 0 °C) and above 45 °C; this profile charges only from 0 to 45 °C instead. Sodium-ion cells differ more between makers than lithium-ion: edit the profile to the cell's datasheet. Packs need a BMS: this firmware cannot see single cells. No precharge and no storage voltage: no source for them was found. To verify: the HiNa and Enepower values are from search excerpts of their specifications; the maximum current is kept at 1C here although HiNa allows 3C for its cell; the OCV table is a typical curve, not from a datasheet; the floor (1.5 V, Jauch's lower limit; Enepower discharges to 2.0 V), the abort voltage (4.10 V) and temp_rise_abort_c_per_min are our choices.",
+  "sources": [
+    "HiNa Battery NaCR32140-MP10 product specification HINA-SPE-013: standard charge 0.5C CC to 4.0 V, then CV until 0.05C; charge cut-off 4.0 V at 0-45 °C (3.95 V above 45 °C, 3.9 V at -10-0 °C); maximum charge 3C",
+    "Enepower NACR32140-MP10 datasheet: charge cut-off 4.0 V at 0-45 °C, discharge cut-off 2.0 V",
+    "Jauch NaCR-18650 sodium-ion cell flyer and product page: voltage range 1.5-4.0 V, nominal 3.0 V"
+  ],
+  "cell": { "nominal_v": 3.0, "floor_v": 1.5, "full_v": 4.0, "abort_v": 4.1 },
+  "current": { "charge_c": 0.5, "max_c": 1.0, "max_a": null },
+  "limits": {
+    "temp_min_c": 0,
+    "temp_max_c": 45,
+    "temp_rise_abort_c_per_min": 2.0,
+    "max_time_s": 86400,
+    "timer_factor": 2.5,
+    "max_ah_factor": 1.2,
+    "coulomb_eff": 0.99
+  },
+  "ocv": [
+    [0.0, 2.0], [0.05, 2.6], [0.1, 2.8], [0.2, 2.95], [0.3, 3.05], [0.4, 3.15],
+    [0.5, 3.25], [0.6, 3.35], [0.7, 3.47], [0.8, 3.6], [0.9, 3.77], [1.0, 3.95]
+  ],
+  "cccv": {
+    "v_cell": 4.0,
+    "term_c": 0.05,
+    "precharge": null,
+    "storage_v": null
+  }
+}

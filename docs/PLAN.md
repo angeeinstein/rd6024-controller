@@ -382,6 +382,10 @@ each profile is parameters for one of them:
 Every value is from a datasheet or a manufacturer's guide, with the source written in the file.
 The guard clamps every profile to the hard limits.
 
+**Built in now:** 23 profiles in [`profiles/`](../profiles), listed in
+[`docs/spec/charging.md`](spec/charging.md#reference-profiles). Most values were read from
+datasheet excerpts, not the full documents; each file lists in `notes` what is still to verify.
+
 ### 6.3 Charge state machine
 
 ```
@@ -407,9 +411,10 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
   setpoint, temperature above the profile limit (probe), dT/dt, maximum time, maximum Ah (e.g.
   120 % of capacity), voltage drop (battery removed), lost link to the supply, front-panel change,
   STOP, and the supply's own protection trip.
-- **Restart after an ESP32 reboot:** the session state is kept in NVS. When the reboot was short
-  and the battery voltage fits, the session continues where it was (the supply kept the safe
-  setpoints anyway). Otherwise the output goes off and an alarm is raised. To decide (D-list).
+- **Restart after an ESP32 reboot (D12):** the session state is kept in NVS. When the reboot was
+  short (at most 10 min, by the wall clock) and everything still fits, the session continues where
+  it was (the supply kept the safe setpoints anyway). Otherwise the output goes off and an alarm
+  is raised. The rules are in [`docs/spec/charging.md`](spec/charging.md).
 - **Measurement limits of the RD6024:** current ±(0.5 % + 50 mA) with 10 mA steps. A termination
   current below about 150 mA is not reliable.
   - The charger raises the termination current to a reliable value, adds a timer and a
@@ -419,7 +424,9 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
   - Batteries whose voltage can exceed 60 V are refused (manual: it damages the supply).
 - **NiMH/NiCd is the exception to "safe on its own":** constant current does not stop by itself.
   Mitigation: the voltage cap, the supply's own OCP and OVP, timers, and a default rate. Fast
-  charging (above C/10) requires the temperature probe. This is stated in the UI.
+  charging (above C/10) requires the temperature probe, and no profile can raise that threshold
+  (D13). A fast charge also needs an end the supply can see (−ΔV above two voltage steps, dT/dt
+  or zero-ΔV). This is stated in the UI.
 
 ### 6.4 The "smart" part
 
@@ -704,7 +711,9 @@ changing the core.
 | 0 | Tools ready (`tools/`, `docs/hardware/phase0.md`); measurements by the owner pending |
 | 1 | Built: core (tested on the PC), web UI (tested against a mock), firmware (builds with 0 warnings, includes a simulated supply). **The firmware has not been started on a board yet.** |
 | 2 | Partly built with phase 1: Control and Supply screens, live chart, presets, settings, limits. Waits for phase 0 for the transport (TTL/RS485), the speed and the new settings registers. |
-| 3–6 | Not started |
+| 3–4 | Not started |
+| 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot; hardened after an independent review. Not yet in the firmware or the UI; never run on a real battery. |
+| 6 | Not started |
 
 ## 11. Decisions so far
 
@@ -722,6 +731,8 @@ changing the core.
 | D9 | 2026-12-18 | The ESP32-S3 sits in the owner's enclosure on the supply's 8-pin communication module connector, in place of the Wi-Fi module. The firmware does not use USB. | Owner |
 | D10 | 2026-12-18 | Input power budget: step-up converter and USB-C PD input, so output power is limited to what the source delivers, in the supply's Max Power and in the guard. A PD controller over I²C comes later. | Owner: the whole unit must not shut down from overload |
 | D11 | 2026-12-18 | Expansions (SD card, balance input, PD controller, sensors, relay, fan) are optional modules, detected at boot and never blocking | Owner plans to add hardware later |
+| D12 | 2026-12-18 | A charge resumes after a controller reboot only when the gap is known and at most 10 min, the output and setpoints are as the charger left them, the battery voltage is within 5 % of the last reading, and the profile still gives the same plan; otherwise the output goes off with a reason | The supply keeps safe setpoints during a reboot, so a short one should not end a charge; anything that may have changed (another battery, an edited profile, a knob) ends it |
+| D13 | 2026-12-18 | Nickel faster than C/10 always needs the temperature probe; the profile format cannot allow more | A constant current does not stop by itself; the review showed a 1 C charge on the timer alone overheating the model battery |
 
 These move to `docs/decisions.md` with the first code.
 

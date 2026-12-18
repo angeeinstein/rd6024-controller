@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "id": "nicd",
+  "name": "NiCd",
+  "family": "nickel",
+  "chemistry": "NiCd",
+  "method": "nickel",
+  "notes": "Nickel-cadmium cells and packs: constant current with a voltage cap of 1.60 V per cell, ended by the voltage drop at full charge (-dV, 20 mV per cell), a voltage that stops rising (zero-dV) or the temperature rise (dT/dt, with the probe), then a top-off at C/10 for 30 min and, with 'maintain' on, a trickle charge at C/50. A constant current does not stop by itself: this method is the exception to 'the supply stays safe on its own'. Charging faster than C/10 therefore needs the temperature probe on the battery; without it the charge runs at C/10 and ends by the timer (16 h, Panasonic's standard charge). The RD6024 measures the voltage in 10 mV steps, so -dV is visible from one cell on. To verify: the trickle current (C/50), the top-off (C/10 for 30 min), the zero-dV plateau, the 0-45 °C charge range (Panasonic's handbook could not be read here) and the OCV table must be checked against the cell maker's data; -dV of 20 mV per cell is ADI's charger setting, Battery University names 10-30 mV.",
+  "sources": [
+    "Analog Devices (Linear Technology) LTC4010/LTC4011 FAQ: -dV termination at 20 mV per cell for NiCd (10 mV for NiMH)",
+    "Panasonic P-400DH Ni-Cd cell data sheet: capacity rated after a 0.1 It charge for 16 h",
+    "Panasonic Nickel Cadmium Technical Handbook (2005), section Charge Methods: -dV cut-off charge, trickle charge (values to verify; not read in this session)",
+    "Battery University BU-407: Charging Nickel-cadmium (-dV recommended from 0.3C; dT/dt about 1 °C/min; secondary source)"
+  ],
+  "cell": { "nominal_v": 1.2, "floor_v": 0.8, "full_v": 1.45, "abort_v": 1.65 },
+  "current": { "charge_c": 0.5, "max_c": 1.0, "max_a": null },
+  "limits": {
+    "temp_min_c": 0,
+    "temp_max_c": 45,
+    "temp_rise_abort_c_per_min": null,
+    "max_time_s": 86400,
+    "timer_factor": 1.6,
+    "max_ah_factor": 1.7,
+    "coulomb_eff": 0.8
+  },
+  "ocv": [
+    [0.0, 1.1], [0.1, 1.2], [0.3, 1.24], [0.5, 1.26], [0.7, 1.28], [0.9, 1.32],
+    [1.0, 1.38]
+  ],
+  "nickel": {
+    "v_cap": 1.6,
+    "minus_dv_v": 0.02,
+    "holdoff_s": 300,
+    "plateau_v": 0.002,
+    "plateau_s": 600,
+    "dtdt_c_per_min": 1.0,
+    "top_off": { "c": 0.1, "time_s": 1800 },
+    "trickle_c": 0.02,
+    "probe_required_above_c": 0.1
+  }
+}

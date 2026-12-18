@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "id": "li-ion-nmc-4v10-longlife",
+  "name": "Li-ion NMC/NCA/LCO, 4.10 V long life",
+  "family": "lithium",
+  "chemistry": "NMC",
+  "method": "cccv",
+  "notes": "Standard lithium-ion cells (NMC, NCA, LCO) charged to 4.10 V per cell instead of 4.20 V, for a longer life: the cell stores roughly 10-15 % less, and Battery University reports about twice the cycle life for each 0.10 V less. Constant current, then 4.10 V per cell until the current falls to C/20; no trickle charge. The state of charge shown is against the rated capacity at 4.20 V, so a finished charge rests at about 85-90 % of it. full_v stays at 4.20 V so that a cell charged elsewhere to 4.20 V is still recognised. Single cells, or packs with a BMS: this firmware cannot see single cells. To verify: no cell maker's datasheet that recommends 4.10 V was found, the value follows BU-808 (secondary); the OCV table is a typical NMC curve, not from one datasheet; the deep-discharge floor (2.0 V) and the precharge limit (30 min) follow common charger ICs; temp_rise_abort_c_per_min is our own safety margin.",
+  "sources": [
+    "Battery University BU-808: How to Prolong Lithium-based Batteries (above 4.10 V/cell counts as high voltage; each 0.10 V/cell less roughly doubles the cycle life; each 70 mV less stores about 10 % less; secondary source)",
+    "Samsung SDI INR18650-25R datasheet: standard charge 0.5C CC/CV to 4.20 V, charge temperature 0-45 °C (the cell's limits; 4.10 V stays below them)",
+    "Panasonic NCR18650B datasheet: charge 4.20 V CC/CV at 0.5C, cut-off current 65 mA",
+    "Texas Instruments bq2407x datasheet: precharge at 10 % of the charge current below 3.0 V (to verify)",
+    "Battery University BU-702: How to Store Batteries (lithium-ion at about 40 % state of charge, 3.80-3.85 V/cell; secondary source)"
+  ],
+  "cell": { "nominal_v": 3.6, "floor_v": 2.0, "full_v": 4.2, "abort_v": 4.25 },
+  "current": { "charge_c": 0.5, "max_c": 1.0, "max_a": null },
+  "limits": {
+    "temp_min_c": 0,
+    "temp_max_c": 45,
+    "temp_rise_abort_c_per_min": 2.0,
+    "max_time_s": 86400,
+    "timer_factor": 2.5,
+    "max_ah_factor": 1.2,
+    "coulomb_eff": 0.99
+  },
+  "ocv": [
+    [0.0, 3.0], [0.05, 3.45], [0.1, 3.55], [0.2, 3.62], [0.3, 3.68], [0.4, 3.74],
+    [0.5, 3.8], [0.6, 3.87], [0.7, 3.95], [0.8, 4.03], [0.9, 4.11], [1.0, 4.2]
+  ],
+  "cccv": {
+    "v_cell": 4.1,
+    "term_c": 0.05,
+    "precharge": { "below_v": 3.0, "c": 0.1, "max_s": 1800 },
+    "storage_v": 3.8
+  }
+}

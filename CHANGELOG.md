@@ -56,6 +56,30 @@ turns that section into its notes.
     - the update check runs in the background, and uploads are refused while the output is on;
     - a PIN lockout that grows each round;
     - a restart timer that rolls back a firmware that hangs at boot.
+- Battery charging engine (phase 5, in the portable core; not yet in the firmware or the UI, and
+  not yet tried on a real battery):
+  - 23 charge profiles as JSON files in `profiles/`, one per chemistry and charge voltage:
+    Li-ion NMC (4.20 V and 4.10 V long life), NCA, LCO, LMO, LiHV 4.35/4.40 V, LiFePO4 (3.60,
+    3.65 and 3.45 V long life), LTO, Na-ion, lead-acid (AGM, spiral AGM, gel, flooded, deep-cycle
+    flooded, calcium), NiMH, NiCd, NiZn, supercapacitor, and an example stage list; each with its
+    sources and the values still to verify; `tools/gen_profiles.py` checks them and builds
+    them into the firmware. The format is in `docs/spec/charging.md`.
+  - four charge methods: CC/CV with precharge and storage, lead-acid bulk/absorption/float with
+    temperature compensation and equalize, nickel with −ΔV, zero-ΔV, dT/dt and timer, and a
+    free stage list;
+  - a pre-check that refuses wrong cell counts (and names the plausible ones), packs without a
+    BMS, batteries above 60 V, and charges whose end the supply cannot measure;
+  - every abort of PLAN 6.3, each with a plain sentence, and the supply's own cut-off, OVP, OCP
+    and Max Power set as a backstop if the controller stops;
+  - internal resistance, state of charge and time remaining, "finish by", storage mode, maintain
+    (float, trickle), and resume after a short controller reboot;
+  - hardened after an independent review: no profile can allow nickel above C/10 without the
+    temperature probe, the internal-resistance step no longer ends a NiMH charge early, the
+    charge is counted across missing samples, the precharge current stays within the charge
+    current, a missing output state holds the charge instead of counting as "off", an
+    over-temperature stop is never reported as charged, an empty terminal is never reported as
+    charged, resume checks the profile again, and the first lead-acid setpoint is already
+    temperature-compensated.
 
 ### Fixed
 - `rd_probe.py`:

@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "id": "li-hv-4v40",
+  "name": "LiHV (high voltage), 4.40 V",
+  "family": "lithium",
+  "chemistry": "LiHV",
+  "method": "cccv",
+  "notes": "High-voltage lithium cells rated 4.40 V per cell (LCO/graphite, nominal about 3.85 V; many phone and tablet cells): constant current, then 4.40 V per cell until the current falls to C/20; no trickle charge. ONLY for cells whose datasheet gives 4.40 V: anything else is overcharged. Single cells, or packs with a BMS: this firmware cannot see single cells. To verify: the end current (C/20) was cut off in the GAC copy read; the maximum current (1C), the charge temperature range (0-45 °C), the OCV table (a typical curve shifted to 4.40 V), the floor (2.0 V), the precharge (3.0 V, 30 min) and the storage voltage (3.85 V) are not from these sources; temp_rise_abort_c_per_min is our own safety margin.",
+  "sources": [
+    "CALCE (University of Maryland) battery data, LiCoO2/graphite cell (calce.umd.edu/node/1571): nominal 3.82 V, charge cut-off 4.4 V",
+    "GAC LSN SP454292SF cell specification, 2020-12-14 (copy on the TI E2E forum): CC 0.5C until 4.4 V, then CV at 4.4 V while the current tapers",
+    "Battery University BU-409: Charging Lithium-ion (CC/CV, end at 3-5 % of the rated current, no trickle charge; secondary source)",
+    "Texas Instruments bq2407x datasheet: precharge at 10 % of the charge current below 3.0 V (to verify)",
+    "Battery University BU-702: How to Store Batteries (lithium-ion at about 40 % state of charge, 3.80-3.85 V/cell; secondary source)"
+  ],
+  "cell": { "nominal_v": 3.82, "floor_v": 2.0, "full_v": 4.4, "abort_v": 4.45 },
+  "current": { "charge_c": 0.5, "max_c": 1.0, "max_a": null },
+  "limits": {
+    "temp_min_c": 0,
+    "temp_max_c": 45,
+    "temp_rise_abort_c_per_min": 2.0,
+    "max_time_s": 86400,
+    "timer_factor": 2.5,
+    "max_ah_factor": 1.2,
+    "coulomb_eff": 0.99
+  },
+  "ocv": [
+    [0.0, 3.0], [0.05, 3.5], [0.1, 3.6], [0.2, 3.68], [0.3, 3.74], [0.4, 3.8],
+    [0.5, 3.87], [0.6, 3.96], [0.7, 4.06], [0.8, 4.17], [0.9, 4.28], [1.0, 4.38]
+  ],
+  "cccv": {
+    "v_cell": 4.4,
+    "term_c": 0.05,
+    "precharge": { "below_v": 3.0, "c": 0.1, "max_s": 1800 },
+    "storage_v": 3.85
+  }
+}

@@ -20,8 +20,7 @@
 namespace rdc {
 
 // What the output terminals are connected to. The simulator asks it for the operating point
-// each time the registers are updated. A battery model comes later; it implements the same
-// interface.
+// each time the registers are updated. BatteryModel (battery_model.h) implements it too.
 struct OperatingPoint {
   float v = 0;      // V at the output
   float i = 0;      // A out of the supply
@@ -33,6 +32,19 @@ class LoadModel {
   virtual ~LoadModel() = default;
   // The operating point for the setpoints. Called only while the output is on.
   virtual OperatingPoint solve(float v_set, float i_set, int64_t now_ms) = 0;
+  // A load with a voltage of its own (a battery, battery_model.h). The simulator then shows it
+  // in the battery registers (32 = 1, 33 = the voltage), also while the output is off.
+  virtual bool has_own_voltage() const { return false; }
+  // The voltage at the terminals while the output is off; also tells the load that no current
+  // flows since the last call. Called only while the output is off, and only when
+  // has_own_voltage().
+  virtual float idle_voltage(int64_t now_ms) {
+    (void)now_ms;
+    return 0.0f;
+  }
+  // The temperature the supply's probe reads on this load; nullopt = no probe on it (the
+  // probe registers keep their value).
+  virtual std::optional<float> probe_temp_c() const { return std::nullopt; }
 };
 
 // A fixed resistor: CV while V set / R is within the current limit, else CC at I set.
@@ -64,9 +76,15 @@ class SimRd60xx {
   // Recomputes the measured values and the keypad lock for `now_ms` (as before each answer).
   void update(int64_t now_ms);
 
-  // The load on the output (not owned; nullptr = the internal resistor).
+  // The load on the output (not owned; nullptr = the internal resistor). A load with its own
+  // voltage (a battery) also fills the battery registers 32/33, and a load with a probe
+  // temperature the probe registers 34..37, at every update.
   void set_load(LoadModel* load) { load_ = load; }
   ResistiveLoad& internal_load() { return resistor_; }
+
+  // The external probe temperature (registers 34..37: sign and value in °C, then in °F,
+  // whole degrees as the supply reports them).
+  void set_external_temp_c(float c);
 
   // Direct register access for tests and "someone turned the knob on the front panel".
   uint16_t reg(uint16_t r) const { return r < kRegisterCount ? regs_[r] : 0; }

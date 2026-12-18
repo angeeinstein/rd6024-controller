@@ -1,0 +1,39 @@
+{
+  "format": 1,
+  "id": "lead-agm-spiral",
+  "name": "Lead-acid AGM spiral-wound (e.g. OPTIMA)",
+  "family": "lead-acid",
+  "chemistry": "AGM spiral",
+  "method": "lead",
+  "notes": "Spiral-wound AGM batteries (e.g. OPTIMA RedTop, YellowTop, BlueTop): bulk at 0.2C but at most 10 A, absorption at 2.40 V per cell (14.4 V for 12 V, at 25 °C) until the current falls to C/50 or 4 h pass, then float at 2.25 V per cell (13.5 V) with at most C/50 (OPTIMA: 1 A). The voltages follow the probe temperature by -4 mV per °C per cell (only with the probe on the battery); at 0 °C that gives 15.0 V, OPTIMA's upper limit. No equalize. To verify: OPTIMA gives ranges (13.8-15.0 V charge, 13.2-13.8 V float) and no temperature coefficient; 14.4 V, 13.5 V and -4 mV/°C (Victron's value for its own VRLA batteries) are our choices within them; the float limit C/50 equals 1 A for a 50 Ah battery; the end current, the absorption time, the -15 to 50 °C range and temp_rise_abort_c_per_min are common practice; the OCV table is a typical AGM table.",
+  "sources": [
+    "OPTIMA Batteries charging guidelines (optimabatteries.com, charging and FAQ pages): regular charging 13.8-15.0 V at most 10 A; float 13.2-13.8 V at most 1 A; gel charger settings may not fully charge an OPTIMA battery",
+    "Victron Energy GEL and AGM Deep Cycle battery datasheet (copies read via search): Gel absorption 14.1-14.4 V, float 13.5-13.8 V for 12 V; temperature compensation about -4 mV/°C per cell from 25 °C, needed below 10 °C, above 30 °C or above 0.2C",
+    "Battery University BU-403: Charging Lead Acid (constant current, topping charge until the current is low or a time has passed, float; secondary source)"
+  ],
+  "cell": { "nominal_v": 2.0, "floor_v": 1.5, "full_v": 2.25, "abort_v": 2.55 },
+  "current": { "charge_c": 0.2, "max_c": 0.3, "max_a": 10 },
+  "limits": {
+    "temp_min_c": -15,
+    "temp_max_c": 50,
+    "temp_rise_abort_c_per_min": 1.0,
+    "max_time_s": 86400,
+    "timer_factor": 3.0,
+    "max_ah_factor": 1.3,
+    "coulomb_eff": 0.9
+  },
+  "ocv": [[0.0, 1.967], [0.25, 2.008], [0.5, 2.05], [0.75, 2.092], [1.0, 2.142]],
+  "lead": {
+    "absorption_v": 2.4,
+    "absorption_end_c": 0.02,
+    "absorption_max_s": 14400,
+    "float_v": 2.25,
+    "float_c": 0.02,
+    "tc_v_per_c": -0.004,
+    "tc_ref_c": 25,
+    "tc_min_c": 0,
+    "tc_max_c": 40,
+    "equalize_allowed": false,
+    "equalize": null
+  }
+}

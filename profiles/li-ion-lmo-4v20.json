@@ -1,0 +1,36 @@
+{
+  "format": 1,
+  "id": "li-ion-lmo-4v20",
+  "name": "Li-ion LMO (manganese), 4.20 V",
+  "family": "lithium",
+  "chemistry": "LMO",
+  "method": "cccv",
+  "notes": "Lithium manganese oxide cells (LMO, spinel; often blended with NMC, e.g. some 'IMR' cells and older EV cells): constant current, then 4.20 V per cell until the current falls to C/20; no trickle charge. Single cells, or packs with a BMS: this firmware cannot see single cells. To verify: no LMO cell maker's datasheet could be read in this session, so every value here is from Battery University (secondary) and common practice: the nominal voltage (3.7 V), the charge rate (0.5C, at most 1C), the OCV table (a typical LMO curve), the floor (2.0 V), the precharge (3.0 V, 30 min), the storage voltage (3.85 V, about 40 %) and the 0-45 °C range; check them against the cell's datasheet.",
+  "sources": [
+    "Battery University BU-205: Types of Lithium-ion (LMO: nominal 3.70 V, charge 0.7-1C to 4.20 V, discharge cut-off 2.50 V; secondary source)",
+    "Battery University BU-409: Charging Lithium-ion (CC/CV, end at 3-5 % of the rated current, no trickle charge; secondary source)",
+    "Texas Instruments bq2407x datasheet: precharge at 10 % of the charge current below 3.0 V (to verify)",
+    "Battery University BU-702: How to Store Batteries (lithium-ion at about 40 % state of charge, 3.80-3.85 V/cell; secondary source)"
+  ],
+  "cell": { "nominal_v": 3.7, "floor_v": 2.0, "full_v": 4.2, "abort_v": 4.25 },
+  "current": { "charge_c": 0.5, "max_c": 1.0, "max_a": null },
+  "limits": {
+    "temp_min_c": 0,
+    "temp_max_c": 45,
+    "temp_rise_abort_c_per_min": 2.0,
+    "max_time_s": 86400,
+    "timer_factor": 2.5,
+    "max_ah_factor": 1.2,
+    "coulomb_eff": 0.99
+  },
+  "ocv": [
+    [0.0, 3.0], [0.05, 3.5], [0.1, 3.65], [0.2, 3.75], [0.3, 3.82], [0.4, 3.88],
+    [0.5, 3.93], [0.6, 3.97], [0.7, 4.01], [0.8, 4.06], [0.9, 4.12], [1.0, 4.2]
+  ],
+  "cccv": {
+    "v_cell": 4.2,
+    "term_c": 0.05,
+    "precharge": { "below_v": 3.0, "c": 0.1, "max_s": 1800 },
+    "storage_v": 3.85
+  }
+}

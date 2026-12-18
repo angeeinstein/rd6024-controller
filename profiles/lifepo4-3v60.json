@@ -1,0 +1,35 @@
+{
+  "format": 1,
+  "id": "lifepo4-3v60",
+  "name": "LiFePO4, 3.60 V",
+  "family": "lithium",
+  "chemistry": "LFP",
+  "method": "cccv",
+  "notes": "Lithium iron phosphate (LFP, LiFePO4) cells and packs: constant current, then 3.60 V per cell until the current falls to C/20. No float. The resting voltage is almost flat between 20 and 90 %, so the state-of-charge estimate from it is rough. Single cells, or packs with a BMS: this firmware cannot see single cells. To verify: the OCV table is a typical LFP curve; the precharge threshold of 2.5 V and the floor of 2.0 V (the A123 discharge cut-off) must be checked against the cell's datasheet; the storage voltage of 3.30 V gives roughly 40-60 % and is not from a datasheet.",
+  "sources": [
+    "A123 Systems ANR26650M1-B datasheet: recommended charge 3.6 V CC/CV, discharge cut-off 2.0 V",
+    "Battery University BU-409: Charging Lithium-ion (LiFePO4 3.65 V/cell maximum)",
+    "Battery University BU-205: Types of Lithium-ion (LFP nominal 3.2-3.3 V/cell)"
+  ],
+  "cell": { "nominal_v": 3.2, "floor_v": 2.0, "full_v": 3.6, "abort_v": 3.7 },
+  "current": { "charge_c": 0.5, "max_c": 1.0, "max_a": null },
+  "limits": {
+    "temp_min_c": 0,
+    "temp_max_c": 45,
+    "temp_rise_abort_c_per_min": 2.0,
+    "max_time_s": 86400,
+    "timer_factor": 2.5,
+    "max_ah_factor": 1.2,
+    "coulomb_eff": 0.99
+  },
+  "ocv": [
+    [0.0, 2.5], [0.05, 3.0], [0.1, 3.2], [0.2, 3.25], [0.3, 3.28], [0.4, 3.29], [0.5, 3.3],
+    [0.6, 3.31], [0.7, 3.32], [0.8, 3.33], [0.9, 3.34], [0.95, 3.36], [1.0, 3.4]
+  ],
+  "cccv": {
+    "v_cell": 3.6,
+    "term_c": 0.05,
+    "precharge": { "below_v": 2.5, "c": 0.1, "max_s": 1800 },
+    "storage_v": 3.3
+  }
+}
