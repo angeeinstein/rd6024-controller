@@ -336,6 +336,29 @@ bool require_link_ok_locked(char *err, size_t len) {
     return true;
 }
 
+// Rounds requested setpoints to what their registers will actually hold (the encoders round to
+// the nearest step), so the guard checks, and the pending overlay keeps, the values that will
+// apply: 0.016 A on a 10 mA supply is 0.02 A, and at 60 V that is 1.2 W, not 0.96 W. A value
+// that cannot be encoded is left as it is; queueing refuses it later with the right sentence.
+void normalize_to_registers_locked(Setpoints &sp) {
+    const Service &s = *g_svc;
+    if (s.model == nullptr) {
+        return;
+    }
+    if (sp.v_set) {
+        if (const std::optional<uint16_t> raw = rdc::encode_voltage(*s.model, *sp.v_set)) {
+            sp.v_set = static_cast<float>(*raw) / static_cast<float>(s.model->v_div);
+        }
+    }
+    if (sp.i_set) {
+        const std::optional<uint16_t> div = rdc::current_divisor(*s.model, s.state.current_range);
+        const std::optional<uint16_t> raw = rdc::encode_current(*s.model, *sp.i_set, s.state.current_range);
+        if (div && raw) {
+            sp.i_set = static_cast<float>(*raw) / static_cast<float>(*div);
+        }
+    }
+}
+
 // The sentence (and status) when a value cannot be encoded: a range model whose current range is
 // not read yet (409), or a value too large for the 16-bit register (422).
 int encode_failed_locked(const char *what, float value, const char *unit, bool is_current, char *err, size_t len) {
@@ -1572,7 +1595,9 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
         } else if (!off_only && !require_link_ok_locked(err, err_len)) {
             status = 409;
         } else {
-            const rdc::Decision d = s.guard.check(rdc::Source::manual, req, current_locked());
+            Setpoints normalized = req;
+            normalize_to_registers_locked(normalized); // check what the registers will hold
+            const rdc::Decision d = s.guard.check(rdc::Source::manual, normalized, current_locked());
             if (!d.ok()) {
                 snprintf(err, err_len, "%s", d.text());
                 status = d.http();
