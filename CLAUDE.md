@@ -32,11 +32,32 @@ sources of lessons, not templates to copy.
 ## Checks before pushing
 
 ```bash
-python -m unittest discover -s tools/tests -v        # tools: probe, simulator, Modbus framing
+python -m unittest discover -s tools/tests -v        # tools: probe, simulator, embed script
 ```
 
-**A change is done only when it builds and its tests pass.** Firmware and web UI commands are added
-here when they exist.
+```bash
+cmake -S test_host -B build/host && cmake --build build/host -j && ctest --test-dir build/host --output-on-failure
+```
+
+The second line builds and tests the portable core (`src/core`) on the PC, with sanitizers.
+
+```bash
+(cd web && npm ci && npm run typecheck && npm test && npm run build && npm run e2e)
+```
+
+The third line covers the web UI: types, unit tests, build, and browser tests against the mock.
+
+```bash
+pio run -e esp32s3
+```
+
+The last line builds the firmware. It also builds the web UI and embeds it, through
+`tools/embed_web.py`.
+
+**A change is done only when it builds and its tests pass.**
+- `src/core` stays portable: no ESP-IDF or Arduino includes, no exceptions, no RTTI. Time is
+  passed in, never read.
+- The firmware build must have 0 warnings.
 
 ## Hardware safety
 

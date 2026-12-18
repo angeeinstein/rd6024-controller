@@ -4,4 +4,14 @@ ESP32 firmware (ESP-IDF, PlatformIO) that controls a Riden RD6024 bench power su
 Wi-Fi module port: web interface, live charts and recording, automation, battery charging
 profiles, OTA updates, and benchlink integration.
 
-Status: phase 0, measuring the supply. Plan: [docs/PLAN.md](docs/PLAN.md); steps for the measurements: [docs/hardware/phase0.md](docs/hardware/phase0.md); tools: [tools/](tools).
+Status: phase 1 built (firmware, web UI, core library). The core and the web UI are tested; the
+firmware builds but has not been started on a board yet. Phase 0 measurements are pending.
+
+| Part | Where | Build and test |
+|---|---|---|
+| Firmware (ESP32-S3, ESP-IDF via PlatformIO) | `platformio.ini`, `src/` | `pio run -e esp32s3` |
+| Portable core (Modbus, models, guard, scheduler) | `src/core/` | `cmake -S test_host -B build/host && cmake --build build/host && ctest --test-dir build/host` |
+| Web UI (React + TypeScript + Vite) | `web/` | `cd web && npm ci && npm test && npm run e2e` |
+| Phase 0 tools (probe, simulator) | `tools/` | `python -m unittest discover -s tools/tests` |
+
+Plan: [docs/PLAN.md](docs/PLAN.md) · Device API: [docs/spec/api.md](docs/spec/api.md) · Phase 0 steps: [docs/hardware/phase0.md](docs/hardware/phase0.md) · Releases: [RELEASING.md](RELEASING.md)

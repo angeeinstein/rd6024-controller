@@ -697,6 +697,15 @@ changing the core.
 
 ---
 
+### Status
+
+| Phase | Status |
+|---|---|
+| 0 | Tools ready (`tools/`, `docs/hardware/phase0.md`); measurements by the owner pending |
+| 1 | Built: core (tested on the PC), web UI (tested against a mock), firmware (builds with 0 warnings, includes a simulated supply). **The firmware has not been started on a board yet.** |
+| 2 | Partly built with phase 1: Control and Supply screens, live chart, presets, settings, limits. Waits for phase 0 for the transport (TTL/RS485), the speed and the new settings registers. |
+| 3–6 | Not started |
+
 ## 11. Decisions so far
 
 | # | Date | Decision | Reason |
