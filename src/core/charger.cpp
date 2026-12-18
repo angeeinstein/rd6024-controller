@@ -1104,6 +1104,14 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
         event(ChargeEventKind::info, text);
         return;
       }
+      // The estimate holds only for a current that keeps falling in CV. When the supply leaves CV
+      // or the current rises past the end again (a load came on), start over.
+      if (floor_reached_ >= 0 && (!cv_mode || (i_filt_ >= term_a_ && i >= term_a_))) {
+        floor_reached_ = -1;
+        floor_extra_ms_ = 0;
+        event(ChargeEventKind::info, "The current rose again; the end of the charge is decided anew.");
+        return;
+      }
       if (floor_reached_ >= 0 && t - floor_reached_ >= floor_extra_ms_) {
         tb.s("Charged: the current fell below ").f(term_a_, 2).s(" A, then the estimated time to reach ").n(term_true_)
             .s(" A ran out.");

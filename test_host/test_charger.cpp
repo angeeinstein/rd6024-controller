@@ -1185,6 +1185,31 @@ TEST(codex_resume_in_check_validates_the_first_phase) {
   CHECK(c.resume(s.t + 5000, st, s.p, m, 5000).ok);
 }
 
+TEST(codex_the_finishing_timer_restarts_when_the_current_rises) {
+  // NMC 4S 2 Ah: the end current (C/20 = 0.1 A) is raised to the 0.15 A floor, so a timer runs
+  // after the current falls below it. A load then pulls the supply into CC at 1 A: no "charged".
+  Syn s;
+  s.b = battery("li-ion-nmc-4v20", 4, 2.0f, true, false);
+  REQUIRE(s.start(14.8f));
+  REQUIRE(s.r.term_raised);
+  for (int k = 0; k < 600; ++k) s.tick(on(16.0f, 1.0f));  // 0.17 Ah in CC
+  for (int k = 0; k < 6; ++k) s.tick(on(16.8f, 0.9f, OutputMode::cv));
+  REQUIRE(s.ch.phase() == ChargePhase::cv);
+  bool timer = false;  // until the finishing timer starts
+  float i_cv = 0.9f;  // falls gradually, as a real battery's (a sudden drop reads as removal)
+  for (int k = 0; k < 600 && s.ch.active() && !timer; ++k) {
+    i_cv = std::fmax(0.14f, i_cv * 0.97f);
+    const ChargeCommand& c = s.tick(on(16.8f, i_cv, OutputMode::cv));
+    for (size_t e = 0; e < c.event_count; ++e)
+      if (std::strstr(c.events[e].text, "more (estimated")) timer = true;
+  }
+  REQUIRE(timer);
+  REQUIRE(s.ch.active());
+  for (int k = 0; k < 3600 && s.ch.active(); ++k) s.tick(on(15.8f, 1.0f, OutputMode::cc));
+  CHECK(s.ch.status().done != DoneReason::current_floor);
+  CHECK(s.ch.outcome() != ChargeOutcome::done);
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

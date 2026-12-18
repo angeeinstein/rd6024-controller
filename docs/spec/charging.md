@@ -305,7 +305,8 @@ The RD6024 measures current to ±(0.5 % + 50 mA) in 10 mA steps, so currents bel
 - **cccv:** after the current falls below the floor, the charge continues for the time the
   current needs to fall on to the profile's end current: `τ × ln(floor / end)`, with τ from the
   current's decay over the last up to 10 minutes of CV (or, if it fell faster, from the time
-  since CV began). At most `floor_extra_max_ms` (60 min). The status counts it down.
+  since CV began). At most `floor_extra_max_ms` (60 min). The status counts it down. When the supply leaves CV or the current rises past the raised end current again (a load
+  came on), the timer is cancelled and the end is decided anew.
 - **cccv:** it also ends when the current **stops falling** near the floor: below 2 × the floor
   and no more than max(2 %, 10 mA) lower than 10 minutes before (a load on the battery, a
   self-discharging cell).
