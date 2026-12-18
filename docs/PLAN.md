@@ -18,7 +18,7 @@ from memory and must be checked on the real RD6024 first (phase 0).
 3. **Smart battery charging:** a profile per chemistry, a battery library, a charge state machine
    with several independent safety stops, and a history per battery.
 4. **A web interface** that works offline on the LAN, on a phone and on a desktop. It uses the
-   design language of can-tool and windtunnel-controller.
+   shell and design of VibraShock.
 5. **benchlink** as the remote and Claude interface, built with the benchlink ESP32 library and
    the existing `power_supply` conventions (`power_output/1`, `limits/1`, `telemetry/1`,
    `sequencer/1`).
@@ -134,7 +134,7 @@ for the battery side. The firmware also builds for the C3, but features are size
 ├───────────────────────────────────────────────────────────────────────────────────────────────┤
 │ rd_modbus    Modbus RTU master on UART1 · register map and scaling per model · simulated RD6024 │
 └───────────────────────────────────────────────────────────────────────────────────────────────┘
- system: Wi-Fi (from can-tool) · OTA with rollback · NVS config · LittleFS · health/coredump · time
+ system: Wi-Fi (VibraShock) · OTA with rollback · NVS config · LittleFS · health/coredump · time
 ```
 
 Guiding rules:
@@ -169,9 +169,9 @@ Guiding rules:
 | `psu` | high | Poll scheduler, write queue, state cache, connection supervision |
 | `control` | high | Guard, ownership, watchdogs, engines' ticks (1–5 Hz), STOP handling |
 | `safety` | highest | Physical STOP button, latched STOP, loss-of-supply-link reaction |
-| `httpd` + `web_tx` | normal | Web UI, WebSocket fan-out in batches (can-tool pattern) |
+| `httpd` + `ws_push` | normal | Web UI, WebSocket push in batches (VibraShock pattern) |
 | `benchlink` | normal | `bl.loop()`, TLS needs an 8 KB stack |
-| `logger` | low | Recording to LittleFS, history buckets |
+| `logger` + `sd_writer` | low | Recording to SD or LittleFS, history buckets |
 | `main` | low | Wi-Fi state machine, OTA confirm, health, LED |
 
 ---
@@ -217,7 +217,7 @@ With about 5–10 transactions per second (measured in phase 0):
 | Constant power (software) | Adjusts V (or I) to hold P; a slow loop at 2–5 Hz, enough for heaters, lamps and Peltier elements | engines |
 | Sequences / list mode | Steps: set, ramp, hold, wait until, repeat, `abort_if`; editor in the UI; benchlink `sequencer/1` | engines |
 | Sweeps | Step V or I, settle, measure, then plot and CSV: I-V curves of LEDs, diodes, motors, zener checks, "lowest voltage at which it starts" | engines |
-| Recording | Every channel into a ring buffer in RAM (full rate, last ~30 min) and min/max/mean buckets on LittleFS (days); named recordings; CSV export with the windtunnel export choices. With an SD card (optional, section 9.1): full-rate logs for weeks, and charge sessions kept forever. | logger |
+| Recording | Every channel into a ring buffer in RAM (full rate, last ~30 min) and min/max/mean buckets on LittleFS (days); named recordings; CSV export with the windtunnel export choices. With an SD card (optional, section 9.2): full-rate logs for weeks, and charge sessions kept forever. | logger |
 | Events | Protection trips, limit refusals, front-panel changes, link loss, charge phases; shown as toasts, in a log, and sent to benchlink | control |
 | Notifications | Browser notification; optional ntfy/MQTT/benchlink alarm for "charge done" or "protection tripped" | later |
 
@@ -300,43 +300,69 @@ Check ──► Precharge ──► CC (bulk) ──► CV (absorption) ──�
 
 ## 7. Web interface
 
+The model is **VibraShock**: it is the owner's most worked-out ESP32 interface. Its shell, look and
+connection handling are taken over. Only the content is new.
+
 ### 7.1 Technology
 
-| Choice | Reason |
+| Choice | From | Reason |
+|---|---|---|
+| UI embedded in the firmware image (no SD card or LittleFS for the UI) | VibraShock `tools/gen_html_c.py`, can-tool `embed_web.py` | One OTA image updates both the firmware and the UI. A UI hash in `/api/status` makes the page reload after an update. |
+| Vanilla JavaScript, no framework, no npm, charts drawn by hand on `<canvas>` | VibraShock | No toolchain beside PlatformIO. It is proven on the ESP32 and can be edited directly. |
+| Split into `web/*.html/css/js`; the build script joins them, gzips them and makes a C array | new | The RD6024 UI has more screens than VibraShock (charger, profiles, sequences). One 4,000-line file gets hard to work on, and gzip keeps the image small. |
+| `/api/status` polled every 1 s for all slow-changing state, plus a server-push WebSocket `/ws` for live samples and events. Commands go over REST, and errors come back as plain sentences that the UI shows. | VibraShock | The connection dot follows the poll ("offline" after 3.5 s), so one WebSocket hiccup does not make it flap. The chart redraws on `requestAnimationFrame`, not per message. WebSocket sends go through `httpd_queue_work`, at most 8 in flight. |
+| Chart: VibraShock's canvas chart, with the interaction ideas of windtunnel's `TimeChart.ts` | both | Live follow, pan/zoom, min/max per pixel, two axes (V and A), markers, an expand-to-fullscreen overlay that also works on iOS |
+| httpd: `max_open_sockets` 7, LRU purge, header and URI limits 2048, `max_uri_handlers` raised as needed | VibraShock | Known pitfalls: blank pages with modern browser headers; endpoints that silently 404 above the handler cap |
+
+**Open (Q3):** vanilla JS as in VibraShock (recommended), or Preact + Vite if the UI grows a lot.
+
+### 7.2 Look and screens
+
+The VibraShock shell:
+- **Look:** dark, GitHub-dark style palette, system font with tabular monospace numbers, cards
+  with a header strip, key/value rows, and `ok`/`warn`/`bad`/`live` pills.
+- **Status bar, always visible:**
+  - brand and live/offline dot
+  - Wi-Fi bars and SSID, and the UTC clock
+  - supply link (OK / stale / lost), output state and CV/CC
+  - charger phase when a charge is running
+  - SD state with a Remount button
+  - a big red **STOP**
+- **Navigation:** top tabs on a desktop, a bottom tab bar below 760 px.
+- **Settings** has a sub-navigation.
+- **Rule** (VibraShock README): one-time and diagnostic cards go into Settings, so the main
+  screens stay uncluttered.
+- **Details:** toasts, the ⋯ quick-action menu, modal detail sheets, `confirm()` before anything
+  destructive, `prefers-reduced-motion`.
+
+| Tab | Content |
 |---|---|
-| **Preact + TypeScript + Vite**, gzipped and embedded in the firmware image | The windtunnel-controller UI is React. Preact has the same model at about 4 KB instead of about 45 KB. The UI has many screens (charger, profile editor, battery library, sequence editor), which a single 1100-line vanilla file (can-tool) would not handle well. |
-| Embedded via a build script, no filesystem for the UI | can-tool pattern (`tools/embed_web.py`): one OTA image updates firmware and UI together, a UI hash triggers the page reload after an update |
-| Chart: windtunnel's `TimeChart.ts` (canvas, about 650 lines) | Already has live follow, pan/zoom, min/max decimation, two axes by unit and markers, and is the owner's own UX; no chart library needed |
-| One WebSocket for live data + commands, a few REST routes (info, OTA upload, CSV export) | can-tool and windtunnel mix: request IDs with exactly one reply, broadcast `state`/`samples`/`event`, `snapshot` on connect, replay of missed samples after a reconnect |
-
-Expected size: 80–150 KB gzipped, well within the app partition.
-
-### 7.2 Screens
-
-The layout follows windtunnel-controller: a header with status chips, a connection dot, a clock and
-a big red **STOP**; a left rail that becomes a bottom bar on phones; light and dark themes; fixed
-colours per quantity (V, I, P); tabular numbers.
-
-| Screen | Content |
-|---|---|
-| **Control** | Large V/I/P readouts with CV/CC/OFF; setpoints as slider plus ±step plus a keypad (windtunnel D38); output switch; OVP/OCP; preset buttons; live chart below |
-| **Chart / Record** | Full chart, channels selectable, pan/zoom, markers, start/stop recording, recordings list, CSV export |
-| **Battery** | Library, start a charge (battery → profile → check → start), running session with phase, curves, ETA, SoC, IR; history per battery |
-| **Profiles** | Edit, copy and create profiles, with the limits visible |
+| **Control** | Large V/I/P readouts with CV/CC/OFF; setpoints as a slider plus ±step plus a keypad (windtunnel D38); output switch; OVP/OCP; preset buttons; live chart below |
+| **Battery** | Library, start a charge (battery → profile → check → start), running session with phase, curves, time remaining, SoC and IR; history per battery |
 | **Automation** | Ramps, timers, auto-off conditions, constant power, sequences (editor plus progress), sweeps (plot plus CSV) |
-| **Supply** | Settings of the RD6024, presets M1–M9, clock, info, calibration (read only), Modbus statistics |
-| **System** | Wi-Fi (saved networks, scan; from can-tool), hard limits (admin PIN), benchlink connection, OTA with version, health (reset reason, coredump, heap), logs, backup and restore of the configuration as JSON |
+| **Files** | Recordings and charge sessions "as objects, not raw files" (VibraShock): name, cover curve, `clean ✓` / `⚠ gaps` badges, parts grouped, rename, delete, download, CSV |
+| **Settings** › Supply | RD6024 settings, presets M1–M9, clock, info, calibration (read only), Modbus statistics |
+| **Settings** › Profiles | Edit, copy and create charge profiles, with the limits visible |
+| **Settings** › Limits | Hard limits (admin PIN) |
+| **Settings** › Wi-Fi | VibraShock Wi-Fi card: saved networks, scan, enterprise |
+| **Settings** › benchlink | Hub URL, device ID, key, connection state |
+| **Settings** › Device & firmware | Version, "Running from <partition>", OTA upload and "Check for updates", health (reset reason, coredump, heap), configuration backup and restore |
 
-Help pages per screen as in windtunnel-controller (D66), in Markdown, with a "?" button.
+Help pages per screen as in windtunnel-controller (D66), as a "?" button that opens a sheet.
 
-### 7.3 Access
+### 7.3 Connection and access
 
-- Admin PIN (windtunnel D37/D48) for changes to limits, Wi-Fi, OTA and configuration. Reading and
-  normal control need no PIN.
-- Optional login for the whole UI (HTTP Basic, as in can-tool), with the default-credential
-  warning.
-- The access point is always on, as a fallback: `rd6024-xxxx` at 192.168.4.1 (can-tool). mDNS
-  name `rd6024.local`.
+- **Wi-Fi:** VibraShock's `wifi_manager` is taken over almost unchanged.
+  - The access point is always on: `RD6024-XXXXXX`, http://192.168.4.1.
+  - Up to 8 saved networks (personal and enterprise), tried last-connected-first.
+  - One reconnect task, which never gives up. Its backoff grows while the device is in use.
+  - Disconnect reasons in plain words.
+  - TX power is lowered only after brownouts.
+- **mDNS:** `rd6024-xxxxxx.local` and a shared `rd6024.local` that can be turned off.
+- **Time:** SNTP, with the browser's clock as a fallback. The supply's clock follows.
+- **Admin PIN** (windtunnel D37/D48) for limits, Wi-Fi, OTA and configuration. Reading and normal
+  control need no PIN.
+- **Optional login** for the whole UI (HTTP Basic), with a default-credential warning (can-tool).
 
 ---
 
@@ -361,7 +387,7 @@ Help pages per screen as in windtunnel-controller (D66), in Markdown, with a "?"
   `charge_done`, `charge_aborted`, `front_panel_change`.
 - `onEmergencyStop`: output off and every engine aborted. `onConnectionLost`: configurable; the
   default is to keep running, because the local UI and the charger have their own watchdogs.
-- Hub URL, device ID and key in NVS, set in the System screen (no recompile).
+- Hub URL, device ID and key in NVS, set under Settings › benchlink (no recompile).
 - The benchlink library still plans a Limits module, a `PowerOutput` trait helper and the
   `rd60xx_power_supply` example. This project is their first real user. Open question: build them
   here first and move them into benchlink later, or build them in benchlink right away (Q4).
@@ -378,65 +404,99 @@ Help pages per screen as in windtunnel-controller (D66), in Markdown, with a "?"
 
 ## 9. Repository, build, release
 
+Build and release follow **VibraShock**: PlatformIO pinned to `espressif32@6.7.0` (ESP-IDF 5.2.1,
+the same as can-tool), on Windows with PowerShell. Releases are built locally, never on GitHub.
+
 ```
 rd6024-controller/
-├── platformio.ini            espidf, envs: esp32s3 (main), esp32c3, esp32 · native (tests)
-├── CMakeLists.txt            PROJECT_VER from firmware/VERSION
-├── partitions.csv            nvs · otadata · ota_0 · ota_1 · littlefs · coredump
-├── sdkconfig.defaults(.<chip>)  every option with a comment why
+├── platformio.ini            espidf, pinned platform; envs: esp32s3 (main), esp32c3 · native (tests)
+├── CMakeLists.txt
+├── partitions_ota.csv        nvs · otadata · phy_init · ota_0 · ota_1 · littlefs · coredump
+├── sdkconfig.defaults(.<chip>)  every block with a comment why
 ├── components/benchlink      git submodule → benchlink/firmware/benchlink
 ├── src/
+│   ├── version.h             FIRMWARE_NAME / FIRMWARE_VERSION (manual semver, single source)
+│   ├── ota_token.h           per-project OTA token ("RDC1-…")
 │   ├── core/                 pure C++: modbus, regmap, guard, charger, profiles, sequencer, battery model
-│   ├── app/                  psu, control, engines, api, web, logger, net, ota, store, health
-│   └── main.cpp
-├── web/                      Preact + TS + Vite; built and embedded by tools/embed_web.py
+│   ├── app/                  psu, control, engines, api, web, logger, recorder (SD), wifi_manager, ota, ota_cloud, led, store, health
+│   └── main.c(pp)
+├── web/                      html/css/js → tools/gen_web.py → embedded, gzipped
 ├── test/                     Unity tests of core/ on the PC (pio test -e native)
-├── tools/                    embed_web.py · rd_probe.py (phase 0) · rd_sim.py (Modbus RTU simulator on a serial port)
+├── tools/                    gen_web.py · rd_probe.py (phase 0) · rd_sim.py (Modbus RTU simulator on a serial port)
+├── pkg_firmware.py           dist/rd6024-v<ver>.bin; `pio run -t release` → GitHub release
+├── provisioning/             make_image.py (full-flash image) · flasher.pyw (Tkinter, esptool)
+├── CHANGELOG.md · ARCHITECTURE.md · RELEASING.md · CLAUDE.md
 └── docs/                     PLAN.md · decisions.md · status.md · hardware/rd6024.md · help/
 ```
 
-- **Partitions, 8 MB:**
-  - `ota_0` and `ota_1`, 3 MB each
-  - `littlefs`, about 1.8 MB, for profiles, the battery library, recordings and sessions
-  - `coredump`, 64 KB
-- **Partitions, 16 MB:** the same, with a larger `littlefs`.
-- **OTA:**
-  - by upload in the UI or with `curl`, plus a check for the latest GitHub release from the UI
-  - checks before writing: magic byte, chip ID and project name (can-tool)
-  - the new image starts as pending-verify and confirms itself after 30–45 s of normal operation,
-    otherwise the bootloader rolls back
-- **Safe boot:** the output state is not touched at boot. A reboot must not switch a running
-  supply off or on. A boot-loop guard (windtunnel) is included.
-- **Optional SD card** (section 9.1).
-- **Simulated RD6024:**
-  - in the firmware (a runtime switch) and in `core/` tests: register level, with a resistive load
-    or a battery model
-  - the UI, benchlink and the charger can be built and tested before the wiring exists (as `sim_psu`
-    did for benchlink)
-- **Flashing:** `pio run -t upload` over USB the first time, OTA after that. The tool question
-  (VS Code or a script) does not matter for the code: PlatformIO and `idf.py` both build it.
+### 9.1 OTA (VibraShock, nearly as is)
 
-### 9.1 Optional SD card
+- **Partitions (8 MB):**
+  - `nvs` at 0x9000. It never moves again (VibraShock rule).
+  - `ota_0` and `ota_1`, 3 MB each.
+  - `littlefs`, about 1.8 MB, for profiles, the battery library and sessions.
+  - `coredump`, 64 KB.
+  - 16 MB flash: the same layout with a larger `littlefs`.
+- **The OTA core does not care where the image comes from:** `ota_begin`/`write`/`end`, and the
+  reboot 1.5 s after the answer.
+  - The **project token** check rejects images of other projects ("not an RD6024 controller
+    build"). This is obscurity, not Secure Boot, and is documented as such.
+  - `esp_ota_end` checks the image (magic, segments, SHA-256).
+- **Refused while a charge or sequence owns the output:** stop it first. The supply would keep its
+  safe setpoints anyway, but the session's watchdog would be gone for the reboot.
+- **Upload:** Settings › Device & firmware, by choose or drop, with a progress bar. Then
+  `waitForReboot()` polls `/api/status` and reloads the page.
+- **Pull:** "Check for updates" → "Install vX".
+  - The repository is public, so the device can read GitHub Releases directly (`releases/latest`
+    and the asset). No Worker in front is needed, unlike VibraShock's private repository.
+  - TLS with the CA bundle. The whole download is retried 3×.
+- **Rollback:**
+  - `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, with `ota_mark_valid()` as the last line of
+    `app_main`. Every init before it warns and continues on missing hardware.
+  - **A supply that is not connected or does not answer must never roll back an update.** It is
+    shown as "supply not found" instead.
+- **Releases:**
+  - `FIRMWARE_VERSION` is bumped only on purpose.
+  - The CHANGELOG `## [Unreleased]` becomes the release notes.
+  - `pio run -t release` runs `gh release create`, with the same guards as VibraShock: clean tree,
+    HEAD pushed, tag new.
+- **First flash:** a full-flash image plus `flasher.pyw` (or esptool-js in the browser). After that
+  only OTA.
+- **Safe boot:** the output state is not touched at boot, so a reboot never switches a running
+  supply on or off. Heap is printed at each boot stage.
 
-Taken over from the VibroShock project, where SD logging already exists. The firmware runs
-without a card. When a card is present:
-- the logger writes full-rate CSV/binary logs and charge sessions to it, in daily files;
-- the UI lists, downloads and deletes the files;
-- LittleFS keeps only the configuration, profiles and the battery library.
+### 9.2 SD card (optional, VibraShock recorder)
 
-Card missing or full: logging falls back to LittleFS, and the UI shows a warning. Nothing stops.
-The interface (SDMMC on the S3, or SPI) and the pins come from VibroShock.
+The firmware runs without a card. When one is present, the logger writes to it. Otherwise it writes
+to LittleFS, with a smaller history.
 
-### 9.2 Patterns from VibroShock (to review)
+- **Interface:** SDMMC 4-bit on the S3. The pins come from VibraShock `pins.h` if the same board
+  or layout is used (Q1). Card-detect is polled every 200 ms, with debounce and remount, plus a
+  Remount button.
+- **Layout:**
+  - recordings in `/sdcard/rd/rec/`, charge sessions in `/sdcard/rd/charge/`
+  - base name `YYYY-MM-DD_HHMMSS[_name]` in UTC
+  - per recording: `.csv` (data), `.log` (start, stop, rotate, error, with device ID and firmware),
+    `.mark` (markers)
+  - a `FORMAT.md` on the card, kept in step with the firmware (VibraShock rule)
+- **Writing:**
+  - One writer task owns the files. Other tasks append whole lines to a PSRAM ring.
+  - fsync every 5 s; `.log` and `.mark` at once.
+  - Rotation below the FAT32 limit.
+  - A full card is a clean stop with a notice, not an error.
+  - Dropped lines are counted and shown, never silent.
+- **Data rate:** about 5 lines/s (the poll rate) is tiny. CSV is enough, and no binary format is
+  needed (unlike VibraShock's 26 kHz accelerometer data).
+- **Download:** an async worker streams one file at a time and rejects paths with `..`.
 
-VibroShock is the owner's most worked-out ESP32 project: OTA, the web interface, and how the
-connection behaves. It is not reachable from this session yet (not in the GitHub repositories
-visible here). When it is, compare it with this plan and adopt its patterns where they differ from
-can-tool and windtunnel-controller:
-- OTA flow and UX
-- web UI look and layout
-- connection handling and reconnects
-- SD card driver and file layout
+### 9.3 Simulated RD6024 and tests
+
+- **Simulated supply:** the RD6024 at register level, with a resistive load or a battery model.
+  It runs in the firmware (a runtime switch) and in the `core/` tests. The UI, benchlink and the
+  charger can be built and tested before the wiring exists, as `sim_psu` was for benchlink.
+- **Logic without a board:** Unity tests of `core/` on the PC, and the UI in jsdom with a mocked
+  API (VibraShock).
+- **Done means built:** every change is built before it is reported done.
 
 ---
 
@@ -445,7 +505,7 @@ can-tool and windtunnel-controller:
 | Phase | Content | Done when |
 |---|---|---|
 | 0. Hardware check | Section 2.3 with a USB-TTL adapter and `tools/rd_probe.py`; header pinout; ESP32 board chosen | `docs/hardware/rd6024.md` written; poll budget known |
-| 1. Skeleton | PlatformIO/ESP-IDF project, Wi-Fi, web server with the embedded UI pipeline, OTA with rollback, NVS, health, simulated RD6024 | UI shows simulated values on a phone; OTA works |
+| 1. Skeleton | PlatformIO/ESP-IDF project with VibraShock's Wi-Fi, OTA, release script and UI shell taken over; NVS, health, simulated RD6024 | UI shows simulated values on a phone; OTA works |
 | 2. Supply control | Modbus driver, poll scheduler, guard and limits, Control and Supply screens, live chart, presets, settings, clock | Everything the Riden software does, on the real supply |
 | 3. benchlink | Manifest, traits, telemetry, events, STOP, NVS provisioning | Passes `benchlink-agent conform`; controllable from the dashboard and by Claude |
 | 4. Automation and recording | Ramps, timers, auto-off, constant power, sequences, recordings, CSV | |
@@ -456,15 +516,24 @@ can-tool and windtunnel-controller:
 
 ## 11. Open questions for the owner
 
-1. **ESP32 board** (S3 recommended), and **placement** (external case, or inside in the module
-   slot)? Do you have one of the original ESP-12F dongles or a newer ESP8684 one?
+1. **Board:** a plain ESP32-S3 board (8–16 MB flash, PSRAM), or a **VibraShock board**? It
+   already has an S3, an SD slot, an RGB LED and a button, so its `pins.h`, LED and recorder code
+   would fit directly.
+   **Placement:** an external case, or inside in the module slot?
+   **Dongle:** an original ESP-12F dongle, or a newer ESP8684 one?
 2. **Firmware version** on the RD6024 (shown at boot)?
-3. **Web UI stack:** Preact + TypeScript + Vite (recommended), or a single vanilla file as in
-   can-tool?
+3. **Web UI stack:** vanilla JS as in VibraShock, split into files and gzipped (recommended), or
+   Preact + Vite?
 4. **benchlink library:** build the Limits module, the `PowerOutput` helper and `sequencer/1`
    here first, or in the benchlink repository right away?
 5. **Batteries** you actually want to charge (chemistry, voltage, size), so the first profiles are
    the ones you need.
-6. **VibroShock:** where is the repository? (another GitHub account, GitLab, or only local?)
-7. **Working rules:** the same as windtunnel-controller (branches, draft PRs, Codex review,
-   decisions log, status doc, help pages)? Then a `CLAUDE.md` comes with the first code.
+6. **Working rules:** VibraShock's `CLAUDE.md` rules are the base:
+   - build before done
+   - CHANGELOG, ARCHITECTURE and README kept current
+   - version bumps only on purpose
+   - NVS keys and the `nvs` offset never change
+   - OTA rollback safety
+
+   On top of them, the branch, pull request and review flow of windtunnel-controller? Then
+   `CLAUDE.md` comes with the first code.
