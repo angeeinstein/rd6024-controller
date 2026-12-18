@@ -256,6 +256,17 @@ void wake_task() {
 
 void clear_pending_locked(); // below
 
+// Forgets the cached presets and settings, which the status read does not cover: after Local mode
+// or a lost link they may have been changed at the front panel, and a preset recall must never be
+// checked against old values. Recalls are refused ("not read yet") until the scheduler has read
+// them again (it reads every group fresh after Local mode and after a lost link).
+void invalidate_slow_cache_locked() {
+    for (auto &p : g_svc->state.presets) {
+        p.reset();
+    }
+    g_svc->state.settings.reset();
+}
+
 // Applies a pending STOP. Caller holds g_mtx.
 void apply_pending_stop_locked() {
     if (g_svc == nullptr || !g_stop_req.exchange(false)) {
@@ -268,9 +279,12 @@ void apply_pending_stop_locked() {
                         (g_svc->last_stop_ms >= 0 && now - g_svc->last_stop_ms < kStopRepeatMs);
     if (g_svc->sched.local()) {
         // The scheduler ends Local mode when it sends this STOP; the front panel may have changed
-        // anything meanwhile, so requests (after a release) wait for a fresh status read.
-        g_svc->fresh_read_after_ms = now;
+        // anything meanwhile (presets and settings included).
+        invalidate_slow_cache_locked();
     }
+    // STOP forgets the pending overlay, which may hold the only record of a write that already
+    // succeeded: requests (after a release) wait for a fresh status read, as after a failed write.
+    g_svc->fresh_read_after_ms = now;
     g_svc->guard.stop();
     g_svc->sched.request_stop(); // drops queued writes
     clear_pending_locked();
@@ -862,8 +876,10 @@ void check_link_locked(int64_t now) {
         add_event_locked(rdc::EventLevel::warning, "link_lost", "The supply stopped answering.");
     } else if (link == LinkState::ok && s.last_link == LinkState::lost) {
         add_event_locked(rdc::EventLevel::info, "link_restored", "The supply answers again.");
-        // Anything may have changed while it did not answer: wait for a fresh status read.
+        // Anything may have changed while it did not answer: wait for a fresh status read, and
+        // forget the presets and settings until they are read again.
         s.fresh_read_after_ms = now;
+        invalidate_slow_cache_locked();
     }
     s.last_link = link;
     s.state_seq++;
@@ -1680,8 +1696,10 @@ int psu_service_set_local(psu_source_t src, bool on, char *err, size_t err_len) 
         clear_pending_locked();
     } else {
         // The front panel may have changed anything during Local mode: requests wait for a status
-        // read sent from now on (the scheduler reads everything fresh at once).
+        // read sent from now on, and presets and settings count as unknown until they are read
+        // again (the scheduler reads everything fresh at once).
         s.fresh_read_after_ms = now_ms();
+        invalidate_slow_cache_locked();
     }
     s.state_seq++;
     wake_task();
