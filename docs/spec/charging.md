@@ -311,7 +311,8 @@ The RD6024 measures current to ±(0.5 % + 50 mA) in 10 mA steps, so currents bel
 - **cccv:** it also ends when the current **stops falling** near the floor: below 2 × the floor
   and no more than max(2 %, 10 mA) lower than 10 minutes before (a load on the battery, a
   self-discharging cell), over a window the supply spent entirely in CV (a flat current in CC is a
-  power or input limit, not an end).
+  power or input limit, not an end); the live and filtered currents must be near the floor too and not
+  rising (the minute averages lag behind a load that just came on).
 - **lead:** absorption ends below the floor or at `absorption_max_s`.
 - When even the raised end current is at least half the charge current, the charge is refused
   ("too small for this supply").

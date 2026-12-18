@@ -1246,6 +1246,34 @@ TEST(codex_a_current_plateau_counts_only_in_cv) {
   CHECK(s.ch.status().done == DoneReason::current_plateau);
 }
 
+TEST(codex_a_current_plateau_checks_the_live_current) {
+  // NMC 4S 2 Ah: a flat 0.20 A in CV, then a load raises the current to 0.90 A (still CV) just
+  // before the plateau window qualifies. The minute averages lag; the live current says no.
+  Syn s;
+  s.b = battery("li-ion-nmc-4v20", 4, 2.0f, true, false);
+  REQUIRE(s.start(14.8f));
+  for (int k = 0; k < 600; ++k) s.tick(on(16.0f, 1.0f));
+  float i_cv = 1.0f;
+  for (int k = 0; k < 120; ++k) {
+    i_cv = std::fmax(0.20f, i_cv * 0.97f);
+    s.tick(on(16.8f, i_cv, OutputMode::cv));
+  }
+  REQUIRE(s.ch.phase() == ChargePhase::cv);
+  // Hold 0.20 A until one tick before the plateau would end the charge (found by a dry run).
+  Syn dry = s;
+  int ticks = 0;
+  while (dry.ch.active() && ticks < 3600) {
+    dry.tick(on(16.8f, 0.20f, OutputMode::cv));
+    ++ticks;
+  }
+  REQUIRE(dry.ch.status().done == DoneReason::current_plateau);
+  for (int k = 0; k < ticks - 5; ++k) s.tick(on(16.8f, 0.20f, OutputMode::cv));
+  REQUIRE(s.ch.active());
+  for (int k = 0; k < 10 && s.ch.active(); ++k) s.tick(on(16.8f, 0.90f, OutputMode::cv));
+  CHECK(s.ch.active());
+  CHECK(s.ch.status().done != DoneReason::current_plateau);
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

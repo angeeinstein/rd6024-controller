@@ -1132,7 +1132,11 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
       if (cv_mode && cv_since_ >= 0 && t - cv_since_ >= static_cast<int64_t>(kPlateauMinutes + 1) * 60000 &&
           minutes_in_phase() > kPlateauMinutes) {
         const auto i0 = minute_i(0), ik = minute_i(kPlateauMinutes);
-        if (i0 && ik && *i0 < 2.0f * term_a_ && *i0 >= *ik - std::fmax(0.02f * *ik, s.i_step)) {
+        // The minute averages lag: the live and filtered currents must be near the floor too, and
+        // not rising above the last minute (a load that just came on).
+        const bool live_ok = i < 2.0f * term_a_ && i_filt_ < 2.0f * term_a_ &&
+                             i0 && i <= *i0 + std::fmax(0.05f * *i0, 2.0f * s.i_step);
+        if (live_ok && ik && *i0 < 2.0f * term_a_ && *i0 >= *ik - std::fmax(0.02f * *ik, s.i_step)) {
           tb.s("Charged: the current stopped falling at ").f(*i0, 2).s(" A, near what the supply measures reliably.");
           finish_done(t, DoneReason::current_plateau, text);
         }
