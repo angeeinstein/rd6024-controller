@@ -510,6 +510,19 @@ TEST(battery_fast_mode_skips_the_battery_rotation_slot) {
   CHECK(count_group(later, GroupId::battery) >= 8);  // back in the rotation
 }
 
+TEST(battery_fast_mode_holds_on_a_saturated_bus) {
+  // Status reads that take longer than the status period (e.g. 1200 baud, 350 ms each) leave
+  // no spare time between them; the battery reads must still come (found by Codex).
+  Started t;
+  t.run(2000, Result::ok, 350);
+  t.s.set_battery_fast(true, t.now);
+  const auto txs = t.run(t.now + 30000, Result::ok, 350);
+  const size_t battery = count_group(txs, GroupId::battery);
+  const size_t status = count_group(txs, GroupId::status);
+  CHECK(battery >= 25);  // about one per second
+  CHECK(status >= 50);   // the status reads keep most of the bus
+}
+
 TEST(battery_fast_mode_holds_against_a_stream_of_writes) {
   Started t;
   t.run(2000);

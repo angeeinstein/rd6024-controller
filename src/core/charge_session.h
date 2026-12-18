@@ -187,6 +187,7 @@ class ChargeSession {
   void save(ChargePort& port, int64_t now);
   void end(ChargePort& port, int64_t now);
   void begin_ending(ChargePort& port, int64_t now);
+  void resend_off(ChargePort& port);
   void release(ChargePort& port);
   void refuse(ChargePort& port, int64_t now, const char* text, bool switch_off);
   void resume_step(ChargePort& port, const LinkSnapshot& snap);

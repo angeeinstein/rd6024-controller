@@ -22,7 +22,9 @@
 //   4. Battery fast mode only (set_battery_fast, while a charge runs): the battery group
 //      (registers 32..41: battery mode and voltage, probe temperature, Ah, Wh) on its own timer,
 //      once per battery_fast_ms (1 s), or with every status read when the back-off makes the
-//      status slower than that. Its reads count as due reads, so writes cannot starve them.
+//      status slower than that. Its reads count as due reads, so writes cannot starve them, and
+//      on a saturated but error-free bus (always status-due) a due battery read goes first once
+//      after each status read, so status reads cannot starve them either.
 //   5. One slow group per cycle, in rotation: temperature, battery (skipped in fast mode),
 //      clock, settings, presets, and the identity every tenth rotation. Groups marked by
 //      refresh_all() go first.
@@ -196,6 +198,7 @@ class PollScheduler {
   uint32_t rotations_ = 0;
   bool identity_ok_ = false;
   bool battery_fast_ = false;
+  bool last_read_status_ = false;  // the last read was the status block (saturated-bus fairness)
   int64_t next_battery_ms_ = 0;
 
   bool battery_due(int64_t now_ms) const;

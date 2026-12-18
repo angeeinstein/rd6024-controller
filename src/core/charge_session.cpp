@@ -195,6 +195,13 @@ void ChargeSession::begin_ending(ChargePort& port, int64_t now) {
   stop_done_ms_ = -1;
 }
 
+void ChargeSession::resend_off(ChargePort& port) {
+  // The off again, within the same end: the 30 s deadline of begin_ending() keeps running, so
+  // retries can never postpone the STOP latch.
+  port.stop_write();
+  stop_done_ms_ = -1;
+}
+
 void ChargeSession::release(ChargePort& port) {
   port.release_output();
   port.battery_fast(false);
@@ -246,9 +253,8 @@ void ChargeSession::poll_ending(ChargePort& port, const LinkSnapshot& snap, bool
     return;
   }
   if (read_after && *snap.state->output) {
-    // Confirmed, but on again (switched on at the supply): the off again, and wait anew.
-    begin_ending(port, now);
-    return;
+    // Confirmed, but on again (switched on at the supply): the off again, within the same deadline.
+    resend_off(port);
   }
   if (now - ending_since_ >= kEndConfirmMs) {
     // Never left on unwatched: STOP is latched (the person releases it), and the stored session
@@ -286,8 +292,9 @@ void ChargeSession::write_failed(ChargePort& port, int64_t now) {
 
 void ChargeSession::abort(ChargePort& port, int64_t now, AbortReason reason, const char* text) {
   if (mode_ == Mode::ending) {
-    // The off again (e.g. "output off" or "stop" while the end waits for its read-back).
-    begin_ending(port, now);
+    // The off again (e.g. "output off" or "stop" while the end waits for its read-back), within
+    // the same deadline.
+    resend_off(port);
     return;
   }
   if (mode_ == Mode::running && await_commit_) {

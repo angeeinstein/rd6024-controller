@@ -209,8 +209,19 @@ PollTx PollScheduler::next(int64_t now_ms) {
     return tx;
   }
 
+  // A saturated but healthy bus (status reads that take longer than their period, no errors) is
+  // always status-due. A due battery read then goes first once after each status read, so it is
+  // never starved; it is due at most once per battery period, so the status reads keep nearly
+  // all of the bus. A bus with errors (back-off) gets no extra traffic.
+  if (battery_now && status_due && last_read_status_ && backoff_ == 0) {
+    writes_in_a_row_ = 0;
+    last_read_status_ = false;
+    return battery_tx(now_ms);
+  }
+
   if (status_due) {
     writes_in_a_row_ = 0;
+    last_read_status_ = true;
     const int64_t period = status_period_ms();
     if (!status_started_) {
       status_started_ = true;
@@ -226,6 +237,7 @@ PollTx PollScheduler::next(int64_t now_ms) {
 
   if (battery_now) {
     writes_in_a_row_ = 0;
+    last_read_status_ = false;
     return battery_tx(now_ms);
   }
 

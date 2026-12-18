@@ -770,6 +770,34 @@ TEST(ending_sends_the_off_again_when_the_output_reads_on_after_the_confirmation)
   CHECK_EQ(e.port.latches, 0);
 }
 
+TEST(off_retries_keep_the_end_deadline) {
+  // The supply acknowledges every off but keeps reading on (found by Codex): the retries must
+  // not restart the 30 s, so STOP latches and the alarm comes.
+  Ended e;
+  const int64_t t0 = e.now;
+  int rounds = 0;
+  while (e.s.mode() == ChargeSession::Mode::ending && e.now - t0 < 2 * ChargeSession::kEndConfirmMs) {
+    e.confirm();
+    e.now += 200;
+    e.s.poll(e.port, snap_of(e.st, e.now), true, true);  // a fresh read: still on
+    ++rounds;
+  }
+  CHECK(rounds > 10);  // the off was sent again many times
+  CHECK_EQ(e.port.latches, 1);
+  CHECK(e.now - t0 <= ChargeSession::kEndConfirmMs + 1000);
+  bool alarm = false;
+  for (const Ev& ev : e.port.events) alarm = alarm || ev.name == "charge_off_unconfirmed";
+  CHECK(alarm);
+  // "output off" during the end does not restart the deadline either.
+  Ended f;
+  for (int k = 0; k < 40; ++k) {
+    f.now += 1000;
+    f.s.abort(f.port, f.now, AbortReason::stop, "Stopped again.");
+    f.s.poll(f.port, snap_of(f.st, f.now), true, false);
+  }
+  CHECK_EQ(f.port.latches, 1);
+}
+
 TEST(abort_while_ending_sends_the_off_again) {
   Ended e;
   e.confirm();
