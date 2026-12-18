@@ -1132,6 +1132,34 @@ TEST(codex_a_distant_finish_by_deadline_still_starts) {
   CHECK(r.i_charge_a > 2.0f * r.term_a);
 }
 
+TEST(codex_a_stage_ends_by_current_only_in_cv) {
+  // One CC/CV stage at 2.45 V/cell ending below C/50 (0.4 A on 20 Ah), but the supply gives only
+  // 0.2 A: the current is below the end in CC, far below the voltage. That is no end.
+  Profile p = profile("custom-example-lead-3stage");
+  p.stages.list[0] = p.stages.list[1];  // the absorption stage alone
+  p.stages.count = 1;
+  ProfileProblem pp;
+  REQUIRE(validate_profile(p, &pp, 1) == 0);
+  const Battery b = battery("custom-example-lead-3stage", 6, 20.0f, false, false);
+  ChargeOptions o;
+  o.supply.i_max = 0.2f;
+  Charger ch;
+  REQUIRE(ch.start(0, b, p, o, rest(12.5f)).ok);
+  int64_t t = 0;
+  for (int k = 0; k < 120; ++k) {
+    t += 1000;
+    ch.tick(t, on(12.6f, 0.2f, OutputMode::cc));
+  }
+  CHECK(ch.active());
+  CHECK(ch.phase() == ChargePhase::stage);
+  // In CV, the same current ends it.
+  for (int k = 0; k < 60 && ch.active(); ++k) {
+    t += 1000;
+    ch.tick(t, on(14.7f, 0.1f, OutputMode::cv));
+  }
+  CHECK(!ch.active());
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

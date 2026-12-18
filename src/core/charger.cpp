@@ -1157,7 +1157,9 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
       bool end = false;
       if (st.end_below_c) {
         const float thr = std::fmax(i_c(*st.end_below_c), s.i_floor);
-        end = end || (ph >= kEndHoldMs && i_filt_ < thr && i < thr);
+        // Only in CV: a current below the end in CC (the supply's or the power budget's limit)
+        // says nothing about the battery being full.
+        end = end || (ph >= kEndHoldMs && cv_mode && i_filt_ < thr && i < thr);
       }
       if (st.end_time_s) end = end || ph >= static_cast<int64_t>(*st.end_time_s * 1000.0f);
       if (st.end_v) {

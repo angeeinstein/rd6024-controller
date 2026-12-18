@@ -209,7 +209,7 @@ Custom charging. A list of 1–8 stages, run in order; the charge is done after 
 | `stages[].v_cell` | V | > 0 – 5 | yes | The voltage setpoint of the stage (for `cc`, the cap). Below `cell.abort_v`. |
 | `stages[].c` | C | > 0 – 200 | one of c, a | Current as a C-rate (at most `current.max_c`) ... |
 | `stages[].a` | A | > 0 – 1000 | one of c, a | ... or in amperes. |
-| `stages[].end_below_c` | C | > 0 – 10 | at least one end | Ends when the current falls below this (raised to the measurement floor). |
+| `stages[].end_below_c` | C | > 0 – 10 | at least one end | Ends when the current falls below this (raised to the measurement floor) while the supply is in CV; in CC a low current (a supply or power limit) is no end. |
 | `stages[].end_time_s` | s | 1 – 604800 | at least one end | Ends after this time in the stage. |
 | `stages[].end_v` | V | > 0 – 5 | at least one end | Ends when the voltage reaches this per cell (two readings in a row); at most `v_cell`. |
 
