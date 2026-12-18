@@ -97,6 +97,8 @@ void PollScheduler::push_front(const Entry& e) {
   ++size_;
 }
 
+void PollScheduler::cancel_writes() { clear_queue(); }
+
 void PollScheduler::request_stop() {
   stop_pending_ = true;
   clear_queue();

@@ -386,3 +386,27 @@ TEST(link_state_names) {
   CHECK_EQ(link_state_name(LinkState::lost), "lost");
   CHECK_EQ(link_state_name(LinkState::local), "local");
 }
+
+// Review finding: from 30 V / 3 A with a 100 W limit, "1 A" then "60 V" are both accepted; if the
+// 1 A write fails, the 60 V write must not go out on its own. The service cancels the queue.
+TEST(cancel_writes_drops_dependent_writes_but_keeps_stop) {
+  Started t;
+  t.s.queue_write(9, 100);    // I = 1 A
+  t.s.queue_write(8, 6000);   // V = 60 V, accepted only because of the 1 A
+  PollTx tx = next_write(t);
+  CHECK_EQ(tx.start, 9);
+  CHECK_EQ(t.s.on_result(tx, Result::exception, t.now), TxOutcome::failed);
+  t.s.cancel_writes();
+  CHECK_EQ(t.s.pending_writes(), 0u);
+  // Only reads come next, no write to register 8.
+  for (int k = 0; k < 5; ++k) {
+    PollTx n = t.s.next(t.now);
+    CHECK(n.kind != PollKind::write);
+    if (n.kind != PollKind::none) t.s.on_result(n, Result::ok, t.now);
+    t.now += 50;
+  }
+  // A pending STOP survives a cancel.
+  t.s.request_stop();
+  t.s.cancel_writes();
+  CHECK_EQ(t.s.next(t.now).kind, PollKind::stop);
+}

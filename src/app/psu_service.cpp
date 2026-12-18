@@ -904,7 +904,16 @@ void psu_task(void *arg) {
         }
         if (s.sched.on_result(tx, r.result, now) == rdc::TxOutcome::failed &&
             (tx.kind == PollKind::write || tx.kind == PollKind::stop)) {
-            clear_pending_locked(); // the write will not happen
+            // The write will not happen. Writes queued after it were checked on the assumption
+            // that it would (lower I, then raise V): cancel them all, so no later write goes out
+            // on its own, and check everything again on fresh read values. A STOP stays.
+            const bool had_more = s.sched.pending_writes() > 0;
+            s.sched.cancel_writes();
+            clear_pending_locked();
+            add_event_locked(rdc::EventLevel::warning, "write_failed",
+                             had_more ? "A write to the supply failed, so the changes queued after it were cancelled. "
+                                        "Check the values and try again."
+                                      : "A write to the supply failed. Check the values and try again.");
         }
         s.stats = master->stats();
         check_link_locked(now);

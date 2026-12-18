@@ -113,6 +113,10 @@ class PollScheduler {
   bool local() const { return local_; }
   // Read every slow group (and the identity) again soon, one per cycle, ahead of the rotation.
   void refresh_all();
+  // Drops every queued write (a pending STOP stays). For when a write failed: later writes were
+  // checked on the assumption that it would apply (e.g. lower I, then raise V), so they must not
+  // go out on their own. A write in flight is not put back after a failure.
+  void cancel_writes();
 
   // The next transaction, or kind none when nothing is due yet.
   PollTx next(int64_t now_ms);
