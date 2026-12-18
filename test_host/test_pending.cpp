@@ -72,3 +72,18 @@ TEST(a_later_request_replaces_an_earlier_pending_value) {
   CHECK(pending.empty());
   CHECK(*pending.effective(kRead).v_set == 1.0f);
 }
+
+// Review finding: with slow answers and a backlog, the overlay expired after 3 reads while its
+// writes were still queued. Nothing expires while writes are outstanding.
+TEST(nothing_expires_while_writes_are_outstanding) {
+  PendingSetpoints pending;
+  pending.accept(sp(std::nullopt, 1.0f));
+  for (int k = 0; k < 10; ++k) {
+    CHECK(!pending.on_status(sp(30.0f, 3.0f), 0.006f, 0.006f, 3, true));
+  }
+  CHECK(*pending.effective(sp(30.0f, 3.0f)).i_set == 1.0f);  // still pending
+  // Once every write went out, the count starts: three reads without it, then it is given up.
+  CHECK(!pending.on_status(sp(30.0f, 3.0f), 0.006f, 0.006f, 3, false));
+  CHECK(!pending.on_status(sp(30.0f, 3.0f), 0.006f, 0.006f, 3, false));
+  CHECK(pending.on_status(sp(30.0f, 3.0f), 0.006f, 0.006f, 3, false));
+}

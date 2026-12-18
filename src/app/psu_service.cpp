@@ -477,7 +477,7 @@ int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
     // All or nothing: a request must not change the supply in part. Make sure every write it
     // needs fits before queueing the first (coalescing may need fewer slots; never more).
     const size_t needed = ((v || i) ? 1u : 0u) + (sp.on ? 1u : 0u);
-    if (s.sched.pending_writes() + needed > rdc::kWriteQueueSize) {
+    if (needed > s.sched.free_slots()) {
         snprintf(err, len, "The supply is busy. Try again in a moment.");
         return 503;
     }
@@ -747,7 +747,8 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
         read.v_set = st.v_set;
         read.i_set = st.i_set;
         read.on = st.output;
-        if (s.pending.on_status(read, v_tol, i_tol, kPendingMaxReads)) {
+        const bool outstanding = s.sched.pending_writes() > 0 || s.sched.write_in_flight();
+        if (s.pending.on_status(read, v_tol, i_tol, kPendingMaxReads, outstanding)) {
             s.check_limits = true; // a write was lost or refused: check the read values
         }
     }

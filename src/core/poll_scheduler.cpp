@@ -74,7 +74,9 @@ QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, s
       return QueueResult::coalesced;
     }
   }
-  if (size_ >= kWriteQueueSize) return QueueResult::full;
+  // A write on the wire has left the queue but may need its slot back for a retry: count it, so
+  // new writes can never fill the queue and push a retry out.
+  if (size_ + (in_flight_ ? 1u : 0u) >= kWriteQueueSize) return QueueResult::full;
   Entry& e = at(size_);
   e.start = start;
   e.count = static_cast<uint16_t>(count);
@@ -90,11 +92,12 @@ void PollScheduler::clear_queue() {
   ++generation_;  // a write in flight is not put back after a failure
 }
 
-void PollScheduler::push_front(const Entry& e) {
-  if (size_ >= kWriteQueueSize) return;  // cannot happen: it left the queue for this attempt
+bool PollScheduler::push_front(const Entry& e) {
+  if (size_ >= kWriteQueueSize) return false;  // cannot happen: its slot stays reserved
   head_ = (head_ + kWriteQueueSize - 1) % kWriteQueueSize;
   queue_[head_] = e;
   ++size_;
+  return true;
 }
 
 void PollScheduler::cancel_writes() { clear_queue(); }
@@ -256,8 +259,8 @@ TxOutcome PollScheduler::on_result(const PollTx& tx, Result result, int64_t now_
       if (result == Result::ok) return TxOutcome::done;
       if (bus_error && still_wanted) {
         Entry e = in_flight_entry_;
-        if (++e.attempts < config_.write_attempts) {
-          push_front(e);
+        // A retry that cannot be queued counts as failed, so the caller cancels what depends on it.
+        if (++e.attempts < config_.write_attempts && push_front(e)) {
           return TxOutcome::retry;
         }
       }

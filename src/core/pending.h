@@ -24,7 +24,12 @@ class PendingSetpoints {
   // step or a little more) are confirmed and dropped. Returns true when something was still
   // missing after `max_reads` reads; then everything pending is forgotten (the write was lost or
   // refused) and the caller should check the limits on the read values.
-  bool on_status(const Setpoints& read, float v_tol, float i_tol, int max_reads);
+  //
+  // writes_outstanding: writes are still queued or on the wire. Then nothing expires: the values
+  // may simply not have been sent yet (slow answers, a backlog), and forgetting them would let new
+  // requests be checked against read values that do not include them.
+  bool on_status(const Setpoints& read, float v_tol, float i_tol, int max_reads,
+                 bool writes_outstanding = false);
 
   void clear();
   bool empty() const;

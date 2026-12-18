@@ -410,3 +410,22 @@ TEST(cancel_writes_drops_dependent_writes_but_keeps_stop) {
   t.s.cancel_writes();
   CHECK_EQ(t.s.next(t.now).kind, PollKind::stop);
 }
+
+// Review finding: a write on the wire has left the queue; new writes must not fill its slot, or
+// its retry is pushed out silently (reported as "retry", so nothing that depends on it is cancelled).
+TEST(a_write_in_flight_keeps_its_slot_for_a_retry) {
+  Started t;
+  t.s.queue_write(9, 100);  // I = 1 A
+  PollTx tx = next_write(t);
+  CHECK(t.s.write_in_flight());
+  size_t queued = 0;
+  for (uint16_t k = 0; k < kWriteQueueSize + 4; ++k) {
+    // Different registers, so nothing coalesces (66..72 settings, 84+ presets).
+    const uint16_t reg = static_cast<uint16_t>(k < 7 ? 66 + k : 84 + (k - 7) * 4);
+    if (t.s.queue_write(reg, 1) == QueueResult::queued) ++queued;
+  }
+  CHECK_EQ(queued, kWriteQueueSize - 1);  // one slot stays reserved
+  CHECK_EQ(t.s.free_slots(), 0u);
+  CHECK_EQ(t.s.on_result(tx, Result::timeout, t.now), TxOutcome::retry);
+  CHECK_EQ(next_write(t).start, 9);  // the retry comes first, nothing was lost
+}

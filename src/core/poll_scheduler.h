@@ -131,6 +131,10 @@ class PollScheduler {
   bool identity_known() const { return identity_ok_; }
 
   size_t pending_writes() const { return size_; }
+  bool write_in_flight() const { return in_flight_; }
+  // Room for new writes: the queue size minus queued writes and a write on the wire (whose slot
+  // stays reserved for a retry).
+  size_t free_slots() const { return kWriteQueueSize - size_ - (in_flight_ ? 1u : 0u); }
   uint8_t backoff() const { return backoff_; }
   int64_t status_period_ms() const;  // with the back-off
   float effective_status_hz() const { return 1000.0f / static_cast<float>(status_period_ms()); }
@@ -147,7 +151,7 @@ class PollScheduler {
   void clear_queue();
   PollTx read_tx(GroupId g) const;
   GroupId pick_slow();
-  void push_front(const Entry& e);
+  bool push_front(const Entry& e);
 
   SchedulerConfig config_;
   const Model* model_ = nullptr;
