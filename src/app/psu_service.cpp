@@ -204,8 +204,10 @@ struct Service {
     // Bit n: preset n was written and no presets read has confirmed it yet. A recall would apply
     // the new values while the cache still holds the old ones, so it waits (see preset_recall).
     uint16_t presets_unconfirmed = 0;
-    // After a failed write: the cached setpoints may be from before writes that did succeed, so
-    // power-relevant requests wait for a status read SENT after this time (-1: no wait).
+    // When the cached setpoints may not be what the supply holds, power-relevant requests wait
+    // for a status read SENT after this time (-1: no wait). Set after a failed write (writes
+    // before it may have succeeded since the last read), when leaving Local mode (the front panel
+    // may have changed anything) and when the link comes back after being lost.
     int64_t fresh_read_after_ms = -1;
     bool unknown_reported = false;
     int64_t cc_cv_since_ms = -1;
@@ -264,6 +266,11 @@ void apply_pending_stop_locked() {
     const int64_t now = now_ms();
     const bool repeat = g_svc->guard.stop_latched() ||
                         (g_svc->last_stop_ms >= 0 && now - g_svc->last_stop_ms < kStopRepeatMs);
+    if (g_svc->sched.local()) {
+        // The scheduler ends Local mode when it sends this STOP; the front panel may have changed
+        // anything meanwhile, so requests (after a release) wait for a fresh status read.
+        g_svc->fresh_read_after_ms = now;
+    }
     g_svc->guard.stop();
     g_svc->sched.request_stop(); // drops queued writes
     clear_pending_locked();
@@ -329,8 +336,8 @@ bool require_link_ok_locked(char *err, size_t len) {
         return false;
     }
     if (g_svc->fresh_read_after_ms >= 0) {
-        snprintf(err, len, "A write to the supply just failed. Changes are accepted again after a fresh "
-                           "reading, in about a second.");
+        snprintf(err, len, "Waiting for a fresh reading of the supply (after Local mode, a lost link or a "
+                           "failed write). Changes are accepted again in about a second.");
         return false;
     }
     return true;
@@ -855,6 +862,8 @@ void check_link_locked(int64_t now) {
         add_event_locked(rdc::EventLevel::warning, "link_lost", "The supply stopped answering.");
     } else if (link == LinkState::ok && s.last_link == LinkState::lost) {
         add_event_locked(rdc::EventLevel::info, "link_restored", "The supply answers again.");
+        // Anything may have changed while it did not answer: wait for a fresh status read.
+        s.fresh_read_after_ms = now;
     }
     s.last_link = link;
     s.state_seq++;
@@ -1669,6 +1678,10 @@ int psu_service_set_local(psu_source_t src, bool on, char *err, size_t err_len) 
     s.sched.set_local(on, now_ms()); // Local mode drops queued writes
     if (on) {
         clear_pending_locked();
+    } else {
+        // The front panel may have changed anything during Local mode: requests wait for a status
+        // read sent from now on (the scheduler reads everything fresh at once).
+        s.fresh_read_after_ms = now_ms();
     }
     s.state_seq++;
     wake_task();
