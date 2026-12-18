@@ -1096,6 +1096,29 @@ TEST(codex_resume_during_an_ir_step_is_not_read_as_minus_dv) {
   CHECK(b.model.soc() < 0.8f);  // still mid-charge, so a -dV end here would have been false
 }
 
+TEST(codex_nickel_voltage_cap_without_the_mode_flag) {
+  // NiMH 6S 10 Ah with the probe at 8.04 V, then 9.60 V at 0.20 A: at the cap. Without the CV/CC
+  // flag the cap must still end the charge (from the voltage at the setpoint).
+  const Profile ni = profile("nimh");
+  Battery bat = battery("nimh", 6, 10.0f, false, true);
+  for (bool with_mode : {true, false}) {
+    Charger ch;
+    REQUIRE(ch.start(0, bat, ni, ChargeOptions{}, rest(8.04f, 25.0f)).ok);
+    ChargeCommand c;
+    int64_t t = 0;
+    for (int k = 0; k < 120 && ch.active(); ++k) {
+      t += 1000;
+      Measurement m = on(9.60f, 0.20f, OutputMode::cv, 25.0f);
+      if (!with_mode) m.mode.reset();
+      c = ch.tick(t, m);
+    }
+    CHECK(!ch.active());
+    CHECK(c.outcome == ChargeOutcome::done);
+    CHECK(c.done == DoneReason::voltage_cap);
+    CHECK(c.setpoints.on == false);
+  }
+}
+
 TEST(phase_names_depend_on_the_method) {
   CHECK_EQ(phase_name(ChargePhase::cc, ChargeMethod::lead), "bulk");
   CHECK_EQ(phase_name(ChargePhase::cv, ChargeMethod::lead), "absorption");

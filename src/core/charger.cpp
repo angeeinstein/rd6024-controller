@@ -998,6 +998,13 @@ float Charger::lead_comp_cell(float v_ref_cell) const {
   return v_ref_cell + l.tc_v_per_c * (tc - l.tc_ref_c);
 }
 
+// CV from the supply's flag, or, when the flag is missing, from the voltage at the setpoint.
+bool Charger::in_cv(const Measurement& m) const {
+  if (m.mode) return *m.mode == OutputMode::cv;
+  const SupplyCaps& s = opt_.supply;
+  return *m.v >= v_set_ - (s.v_acc.of(v_set_) + 2.0f * s.v_step);
+}
+
 void Charger::run_phase(int64_t t, const Measurement& m) {
   char text[160];
   TextBuf tb(text, sizeof text);
@@ -1006,7 +1013,7 @@ void Charger::run_phase(int64_t t, const Measurement& m) {
   const float v = *m.v;
   const float i = *m.i;
   const int64_t ph = t - phase_start_;
-  const bool cv_mode = m.mode ? *m.mode == OutputMode::cv : v >= v_set_ - (s.v_acc.of(v_set_) + 2.0f * s.v_step);
+  const bool cv_mode = in_cv(m);
   const bool out_on = *m.output_on;
 
   switch (phase_) {
@@ -1180,7 +1187,7 @@ void Charger::run_nickel_cc(int64_t t, const Measurement& m) {
     nickel_full(t, DoneReason::timer);
     return;
   }
-  if (m.mode && *m.mode == OutputMode::cv) {
+  if (in_cv(m)) {
     if (cap_since_ < 0) cap_since_ = t;
     if (t - cap_since_ >= kCapHoldMs) {
       nickel_full(t, DoneReason::voltage_cap);

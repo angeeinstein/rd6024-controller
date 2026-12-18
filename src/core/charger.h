@@ -318,6 +318,7 @@ class Charger {
   static bool session_rules(const Battery& b, const Profile& p, const ChargeOptions& o, TextBuf& msg);
   static bool phase_fits(const Profile& p, const ChargeOptions& o, ChargePhase phase, uint8_t stage);
   bool abort_if_nothing_connected(int64_t t);
+  bool in_cv(const Measurement& m) const;
   void finish_done(int64_t t, DoneReason reason, const char* text);
   void finish_abort(int64_t t, AbortReason reason, const char* text);
   void event(ChargeEventKind kind, const char* text);
