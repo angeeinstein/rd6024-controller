@@ -1,0 +1,183 @@
+// Decides which bus transaction comes next (PLAN 4.2). Pure logic: it sends nothing and reads
+// no clock. The psu task asks it what to do, runs the transaction on the ModbusMaster and
+// reports the result:
+//
+//   for (;;) {
+//     PollTx tx = sched.next(now_ms);
+//     if (tx.kind == PollKind::none) { wait until sched.next_due_ms(now_ms) or a new write; continue; }
+//     Reply r = run(tx);                      // read_holding / write_single / write_multiple
+//     sched.on_result(tx, r.result, now_ms);  // exactly once per transaction from next()
+//   }
+//
+// Priorities, highest first:
+//   1. STOP (output off). Always sent, also in Local mode (it ends Local mode), retried until
+//      the supply confirms it.
+//   2. Other writes, first in first out. A write to the same registers as the newest queued
+//      write replaces its values, so a slider sends only its last value. Only the newest entry
+//      is replaced: merging further back would change the order against writes queued in
+//      between (e.g. a new voltage would overtake "output off"), and the order is a safety
+//      property.
+//   3. The status block (8..18, or 8..20 on range models) once per cycle, at the target rate
+//      (default 5 Hz). Until the identity (model) is known, the identity block is read instead.
+//   4. One slow group per cycle, in rotation: temperature, battery, clock, settings, presets,
+//      and the identity every tenth rotation. Groups marked by refresh_all() go first.
+//
+// Adaptive: every timeout, CRC or frame error halves the rate (down to 1/8); ten good
+// transactions in a row undo one step. Local mode: no traffic at all, so the supply's keypad
+// unlocks within 3 s; only a pending STOP is sent.
+//
+// Not thread-safe: the firmware guards it with a mutex if several tasks queue writes.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+#include "modbus_rtu.h"
+#include "rd_models.h"
+
+namespace rdc {
+
+enum class LinkState : uint8_t {
+  none,   // no answer since start ("no supply found")
+  ok,     // a good answer within stale_after_ms
+  stale,  // no good answer for more than stale_after_ms (1 s)
+  lost,   // no good answer for more than lost_after_ms (5 s)
+  local,  // Local mode: no traffic on purpose
+};
+const char* link_state_name(LinkState s);  // "none", "ok", "stale", "lost", "local"
+
+enum class PollKind : uint8_t { none, read, write, stop };
+
+constexpr size_t kMaxWriteRegs = 8;     // a write covers at most 8 registers (clock: 6, preset: 4)
+constexpr size_t kWriteQueueSize = 16;  // writes waiting
+
+// One transaction to run.
+struct PollTx {
+  PollKind kind = PollKind::none;
+  GroupId group = GroupId::status;  // for reads
+  uint16_t start = 0;               // first register
+  uint16_t count = 0;               // registers to read or write
+  std::array<uint16_t, kMaxWriteRegs> values{};  // for writes and STOP (STOP: register 18 = 0)
+  uint32_t seq = 0;                 // identifies a write for on_result()
+
+  bool none() const { return kind == PollKind::none; }
+  // Writes of one register use function 6, longer ones function 16.
+  bool single() const { return count == 1; }
+};
+
+struct SchedulerConfig {
+  float status_hz = 5.0f;          // target rate of the status block
+  int64_t stale_after_ms = 1000;
+  int64_t lost_after_ms = 5000;
+  uint8_t max_backoff = 3;         // the rate halves per step: 5, 2.5, 1.25, 0.625 Hz
+  uint16_t ok_to_recover = 10;     // good transactions in a row to undo one step
+  uint8_t identity_every = 10;     // identity in the slow rotation every n-th rotation
+  uint8_t write_attempts = 3;      // tries per write after timeouts or CRC errors (not STOP)
+  uint8_t writes_before_status = 2;  // writes in a row while the status read is overdue
+};
+
+enum class QueueResult : uint8_t {
+  queued,     // added at the end
+  coalesced,  // replaced the values of the newest queued write to the same registers
+  full,       // the queue is full: try again later (busy)
+  refused,    // never-write register, empty or too long, or Local mode
+};
+
+enum class TxOutcome : uint8_t {
+  done,   // the transaction did its job
+  retry,  // a write or STOP failed and will be sent again
+  failed, // a read failed, or a write was refused by the device or failed too often (dropped)
+};
+
+class PollScheduler {
+ public:
+  explicit PollScheduler(const SchedulerConfig& config = SchedulerConfig());
+
+  // The model decides the length of the status block (nullptr: unknown, 8..18).
+  void set_model(const Model* model) { model_ = model; }
+  // Target status rate, clamped to 0.1..50 Hz.
+  void set_status_hz(float hz);
+  const SchedulerConfig& config() const { return config_; }
+
+  QueueResult queue_write(uint16_t start, const uint16_t* values, size_t count);
+  QueueResult queue_write(uint16_t reg, uint16_t value) { return queue_write(reg, &value, 1); }
+  // STOP: output off ahead of everything else. Drops every queued write (they belong to what
+  // STOP aborts). Works in every state.
+  void request_stop();
+  bool stop_pending() const { return stop_pending_; }
+
+  // Local mode on: no traffic, queued writes are dropped. Off: reads everything fresh.
+  void set_local(bool on, int64_t now_ms);
+  bool local() const { return local_; }
+  // Read every slow group (and the identity) again soon, one per cycle, ahead of the rotation.
+  void refresh_all();
+
+  // The next transaction, or kind none when nothing is due yet.
+  PollTx next(int64_t now_ms);
+  // The latest time at which next() has something to do (now_ms when it has something now;
+  // INT64_MAX in Local mode without a STOP). A new write or STOP makes it "now".
+  int64_t next_due_ms(int64_t now_ms) const;
+  // Reports how the transaction from next() ended. Call it exactly once per transaction.
+  TxOutcome on_result(const PollTx& tx, modbus::Result result, int64_t now_ms);
+
+  LinkState link(int64_t now_ms) const;
+  std::optional<int64_t> last_answer_ms() const;
+  bool identity_known() const { return identity_ok_; }
+
+  size_t pending_writes() const { return size_; }
+  uint8_t backoff() const { return backoff_; }
+  int64_t status_period_ms() const;  // with the back-off
+  float effective_status_hz() const { return 1000.0f / static_cast<float>(status_period_ms()); }
+
+ private:
+  struct Entry {
+    uint16_t start = 0;
+    uint16_t count = 0;
+    std::array<uint16_t, kMaxWriteRegs> values{};
+    uint8_t attempts = 0;
+  };
+
+  Entry& at(size_t k) { return queue_[(head_ + k) % kWriteQueueSize]; }
+  void clear_queue();
+  PollTx read_tx(GroupId g) const;
+  GroupId pick_slow();
+  void push_front(const Entry& e);
+
+  SchedulerConfig config_;
+  const Model* model_ = nullptr;
+  float status_hz_;
+
+  std::array<Entry, kWriteQueueSize> queue_{};
+  size_t head_ = 0;
+  size_t size_ = 0;
+  uint32_t seq_ = 0;
+  uint32_t generation_ = 0;  // bumped when STOP or Local drop the queue
+  bool in_flight_ = false;
+  Entry in_flight_entry_{};
+  uint32_t in_flight_seq_ = 0;
+  uint32_t in_flight_generation_ = 0;
+  uint8_t writes_in_a_row_ = 0;
+
+  bool stop_pending_ = false;
+  bool local_ = false;
+
+  bool status_started_ = false;
+  int64_t next_status_ms_ = 0;
+  bool slow_allowed_ = false;
+  uint32_t due_mask_ = 0;  // bit per GroupId: read again soon
+  size_t rotation_pos_ = 0;
+  uint32_t rotations_ = 0;
+  bool identity_ok_ = false;
+
+  uint8_t backoff_ = 0;
+  uint16_t ok_streak_ = 0;
+
+  bool ever_answered_ = false;
+  int64_t last_answer_ms_ = 0;
+  bool remote_since_set_ = false;
+  int64_t remote_since_ms_ = 0;
+};
+
+}  // namespace rdc

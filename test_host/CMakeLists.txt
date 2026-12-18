@@ -1,0 +1,46 @@
+# Host tests of src/core: the pure C++ logic, built and run on the PC.
+#
+#   cmake -S test_host -B build/host && cmake --build build/host -j && ctest --test-dir build/host --output-on-failure
+#
+# Built with the firmware's constraints (C++17, no exceptions, no RTTI) and with
+# AddressSanitizer and UndefinedBehaviorSanitizer (turn them off with -DRDC_SANITIZE=OFF, e.g.
+# on a compiler without them).
+cmake_minimum_required(VERSION 3.16)
+project(rdc_host_tests CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+option(RDC_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" ON)
+
+set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
+file(GLOB CORE_SOURCES CONFIGURE_DEPENDS ${CORE_DIR}/*.cpp)
+
+# The firmware constraints: no exceptions, no RTTI. Warnings are errors.
+add_compile_options(-Wall -Wextra -Werror -pedantic -Wshadow -fno-exceptions -fno-rtti)
+
+if(RDC_SANITIZE)
+  # vptr checks need RTTI, which the firmware does not have.
+  set(SANITIZE_FLAGS -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=all
+                     -fno-omit-frame-pointer)
+  add_compile_options(${SANITIZE_FLAGS})
+  add_link_options(${SANITIZE_FLAGS})
+endif()
+
+add_library(rdc_core STATIC ${CORE_SOURCES})
+target_include_directories(rdc_core PUBLIC ${CORE_DIR})
+
+enable_testing()
+
+set(TESTS modbus_rtu rd_models sim_rd60xx modbus_master poll_scheduler guard history events
+          integration)
+foreach(t IN LISTS TESTS)
+  add_executable(test_${t} test_${t}.cpp test_main.cpp)
+  target_include_directories(test_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(test_${t} PRIVATE rdc_core)
+  add_test(NAME ${t} COMMAND test_${t})
+endforeach()
