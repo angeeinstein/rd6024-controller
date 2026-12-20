@@ -61,6 +61,11 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `automation_session` | A program or constant-power run from start to the confirmed end, on an `AutoPort` |
 | `sim_loads` | A lamp, a Peltier element and a diode for the simulated supply |
 | `text_buf` | Plain sentences in fixed buffers (numbers without float printf, durations) |
+| `rec_format` | The recording file format: part header, records, markers, the long history's header and records, CRC-16/CRC-32 |
+| `rec_writer` | Folds readings into the records of a recording part (every reading, or min/max/mean per time step, gaps); no I/O |
+| `rec_reader` | Reads a part through a `ByteSource`: seek by time, bad records, buckets for `max_points`, statistics, the cover curve |
+| `long_history` | The two-tier long history: 1-min and 10-min buckets, the write queue, the pre-clock hold, reading a range back |
+| `rec_csv` | The CSV export: header, rows, markers, file name, the streaming of a part (the same bytes as `tools/rec2csv.py`) |
 
 ### `modbus_rtu.h` (`rdc::modbus`)
 
@@ -389,3 +394,40 @@ The reference is `docs/spec/automation.md`. In short:
 - `LampLoad(rated_v, rated_w, cold_ratio = 10, tau_ms = 400)`, `PeltierLoad(ohms, seebeck_v_per_k,
   k_per_a, tau_ms)`, `DiodeLoad(i_s, n_vt, r_series)` (a white LED by default); `LoadModel`s for
   `SimRd60xx::set_load()`.
+
+### Recording: `rec_format.h`, `rec_writer.h`, `rec_reader.h`, `long_history.h`, `rec_csv.h` (`rdc::rec`)
+
+The spec is `docs/spec/recording.md`, the byte format `docs/spec/recording-format.md`. The
+Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold both together
+(regenerate them with `RDC_UPDATE_GOLDEN=1`, see `test_host/rec_samples.h`).
+
+- `rec_format.h`: `crc16_ccitt()`, `crc32()`, `file_crc32()` (the one call the headers use, to
+  switch to the shared `crc32.h`), `utf8_prefix()`; the channel table
+  (`channel_def()`, `channel_index()`); `PartHeader` with `set_text()`, `set_channels()`,
+  `encode_header()`, `decode_header(in, len, out, err, err_size)` (a sentence for a wrong magic,
+  a text-mode copy, an unknown version, a bad CRC); `encode_reading/decode_reading` (kind 1),
+  `encode_step/decode_step` (kind 2, `StepRecord`), `encode_marker/decode_marker`;
+  `encode_long_header/decode_long_header`, `encode_long_record/decode_long_record`,
+  `long_slot()`, `long_offset()`. Non-finite values are written as the NaN 0x7FC00000.
+- `rec_writer.h`: `RecWriter(buffer, capacity)` (at least `kMinWriterBuffer`), `begin(Config)`,
+  `add(t_ms, values[9], fresh[9])` → `AddResult` (`ok`, `dropped_old`, `not_a_read`, `busy`,
+  `part_full`, `closed`), `flush(end_part, end_ms)` → `FlushChunk {data, size, done}`,
+  `consume(n)`, `should_flush(now_ms)` (`kFlushBytes` 4096 or `kFlushIntervalMs` 30 s),
+  `block_aligned(file_size)`, counters. Long gaps come in batches of what the buffer holds.
+  At the 49.7-day limit of "every reading" (`part_full`): `begin_next_part(start_boot_ms)` and
+  `next_part_header(h, start_boot_ms)`.
+- `rec_reader.h`: `ByteSource` (`read_at`, `size`), `MemorySource`; `RecReader` (`open`,
+  `record_count`, `partial_tail`, `read(i, Record&)`, `seek(t_ms)`, `length_ms`), reading in
+  512-byte chunks (`sizeof(RecReader)` about 1 KB); `scan_part()` → `PartStats` (records, bad
+  records, gaps, gap ms, length); `cover(reader, channel, out, points)`; `BucketCursor`
+  (`begin(reader, from_ms, to_ms, max_points)`, `plan()`, `next(Bucket&)`), History's bucket rule;
+  `part_t0_ms()`.
+- `long_history.h`: `LongHistory` (`add`, `set_clock(offset_ms)`, `seed`/`seed_slot` and
+  `current_minute` for the reboot (see the header), `close_all`, the queue
+  `pending/pending_at/run_length/consume/due`, `find`, `held`, `dropped`); `LongAccum`;
+  `plan_long(from, to, now, max_points)` → `LongPlan`; `LongCursor` (`begin(file, ram, plan)`,
+  `next(LongRecord&)`).
+- `rec_csv.h`: `CsvOptions` (with `bom`, default on), `parse_csv_*()`, `csv_options_ok()`, `csv_number()`,
+  `csv_iso_time()`, `csv_header()`, `csv_row()`, `csv_file_name()`; `build_mark_index()`;
+  `CsvPartRows` (`begin(options, reader, t0_ms, from_ms, to_ms, marks, refs, n)`,
+  `fill(buf, size)` in pieces of at most `kCsvMaxPiece`).

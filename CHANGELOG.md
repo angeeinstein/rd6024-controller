@@ -6,6 +6,10 @@ turns that section into its notes.
 ## [Unreleased]
 
 ### Added
+- Recording core (`src/core/rec_*`, `long_history`; firmware integration still to come): the
+  file format of named recordings and the long history, the writer that folds readings into
+  time steps with gaps, a reader with buckets and statistics, and the CSV export. A new tool,
+  `tools/rec2csv.py`, turns the raw part files into the same CSV on a PC.
 - Project plan (`docs/PLAN.md`) and a summary of the RD6024 manual (`docs/hardware/rd6024.md`).
 - Phase 0 tools:
   - `tools/rd_probe.py` identifies any RD60xx; reads and decodes its registers; measures speed;

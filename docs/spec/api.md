@@ -495,6 +495,110 @@ probe), `autooff_unconfirmed` (alarm: the off was not read back within 30 s), `a
 (info, D15), `autooff_not_rearmed` (warning: after a reboot the output or the setpoints had
 changed).
 
+## Recording (PLAN 5, `docs/spec/recording.md`)
+
+Named recordings on the controller's flash, the long history, and the CSV export. The file format
+is in `docs/spec/recording-format.md`.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/recordings` | | `{"recordings": [<recording>...], "running": "r12" \| null, "space": <space>}`, the newest first |
+| `GET /api/recordings/<id>` | | `{"recording": <recording>}`; 404 |
+| `PATCH /api/recordings/<id>` | `{"name"}` | 200 `{"recording"}`; 422 for an empty name or one above 48 characters |
+| `DELETE /api/recordings/<id>` | | 200; 409 while it is recording ("Stop the recording first.") |
+| `POST /api/recordings/start` | `<recording request>` | 200 `{"recording"}`; 409 while one is running, or with 64 recordings; 422 for an unknown channel, a time step not in the list, or a name above 48 characters; 507 when the space is less than 1 minute at this rate |
+| `POST /api/recordings/stop` | none | 200 `{"recording": <recording> \| null}`; always accepted |
+| `GET /api/recordings/<id>/data?from_s&to_s&channels&max_points=2000` | | the data for the chart (below) |
+| `GET /api/recordings/<id>/markers` | | `{"markers": [{"t_s", "part", "kind": "note"\|"event", "level", "name", "text"}...]}` |
+| `POST /api/recordings/<id>/markers` | `{"text", "t_s"?}` | 200; without `t_s` only while it is recording (409 otherwise); 409 at 1,000 markers; 422 for an empty text or one above 214 bytes |
+| `GET /api/recordings/<id>/csv?delimiter&decimal&time&tz_offset_min&values&markers&bom&from_s&to_s` | | `text/csv`, streamed, with `Content-Disposition: attachment; filename="<name>_<YYYY-MM-DD_HHMMSS>.csv"`; 422 for a choice not in the list, or `decimal=comma` with `delimiter=comma` |
+| `GET /api/recordings/<id>/parts/<k>.rec` | | the raw part file (`application/octet-stream`); 404 |
+| `GET /api/history/long?from_utc&to_utc&max_points=2000` | | the long history (below); 409 "The clock is not set." when it is not |
+
+`<recording request>`:
+```json
+{"name": "Bench test", "channels": ["out1.v", "out1.i", "out1.p", "out1.on"], "step_s": 1,
+ "max_duration_s": null}
+```
+- `step_s` is `0` for "every reading", or one of 1, 2, 5, 10, 30, 60.
+- `name`: `null` or missing gives the default (`recording.md`).
+
+`<recording>`:
+```json
+{"id": "r12", "name": "Bench test", "state": "recording"|"done",
+ "source": "manual"|"charge"|"run", "source_name": null,
+ "channels": [<channel>...], "step_s": 1, "started_utc": "..." | null, "duration_s": 11520.4,
+ "bytes": 599040, "parts": 1, "gaps": 2, "gap_s": 41.0, "bad_records": 0, "dropped_readings": 0,
+ "markers": 7, "end": null | "stopped" | "session_ended" | "full" | "max_duration" | "error" | "parts",
+ "text": "Recording: 3 h 12 min, 585 KB.", "max_duration_s": null,
+ "left_s": 23400 | null, "cover": [12.0, 12.1, ...]}
+```
+- `channels` are `<channel>` objects as in the WS `hello`.
+- `duration_s` is the sum of the parts' lengths. Restart gaps do not count.
+- `left_s` is only set while recording: the time left at this rate in the space for recordings
+  (`null` once the recording is done).
+- `cover` holds 64 means of the first channel, for the small curve in the list, with `null` for
+  gaps.
+
+`<space>`:
+`{"total": 1900544, "used": 712000, "reserve": 262144, "free_for_recordings": 926400, "long_history": 374912}`.
+The UI estimates a recording's length from it: records per second × record size
+(`recording-format.md`).
+
+**Chart data:** `GET /api/recordings/<id>/data`.
+- `from_s` and `to_s` count from the recording's start, as `t_s` does. The default is all.
+- `channels` defaults to all of the recording's channels.
+
+```json
+{"parts": [{"k": 1, "t0_s": 0.0, "start_utc": "...", "dt_s": 1.0, "count": 3600,
+            "bucketed": false, "ch": {"out1.v": {"min": [...], "max": [...], "mean": [...]}}}],
+ "markers": [...]}
+```
+- **Each part** has its own `t0_s`. With the clock set it is placed by its real start, with the
+  restart gap in between; without a clock it follows the previous part with no gap, and
+  `start_utc` is `null`.
+- **Buckets:** with more points than `max_points`, buckets of several records are sent
+  (`bucketed: true`, `dt_s` the bucket length). Clients draw each bucket at its middle.
+- **"Every reading" recordings** send `"t": [...]` (seconds from `t0_s`) and `"v": [...]` per
+  channel while not bucketed, and `min`/`max`/`mean` once they are.
+- Gaps and bad records are `null`.
+
+**Long history:** `GET /api/history/long`.
+- The default is the last 2 days.
+- The fine tier answers ranges within the last 2 days; the coarse tier answers older ones and
+  ranges longer than 2 days.
+
+```json
+{"tier": "fine"|"coarse", "t0_utc": "...", "dt_s": 60, "count": 2880,
+ "ch": {"out1.v": {"min": [...], "max": [...], "mean": [...]}, "out1.i": {...},
+        "out1.p": {"max": [...], "mean": [...]}, "out1.on": {"mean": [...]},
+        "temp.int": {"mean": [...]}, "temp.ext": {"mean": [...]}}}
+```
+A bucket without data is `null`. With more buckets than `max_points`, several are merged: the
+minimum of the minima, the maximum of the maxima, and the mean weighted by the sample counts.
+
+**`state.recording`** is in the WS state and in `/api/status`: `null`, or
+`{"id", "name", "source", "elapsed_s", "bytes", "left_s", "step_s"}` while one is running.
+
+**Recording with a session:**
+- `<charge request>` `options.record` is `false`, `null` (the default: on, `recording.md`) or
+  `{"channels", "step_s", "name"}`.
+- `<run request>` takes `"record"` next to its one key: `false` (the default) or the same object.
+- The start answer carries `"recording": "r13" | null` and, when no recording could start, a
+  `"record_note"` sentence.
+- The check carries `"record_estimate_s"`: the length the space allows at this rate.
+
+**Events:**
+
+| Name | Level | Example text |
+|---|---|---|
+| `recording_started` | info | "Recording \"Bench test\" started: 4 channels every 1 s, room for about 6 h 30 min." |
+| `recording_stopped` | info | "Recording \"Bench test\" stopped: 3 h 12 min, 585 KB." |
+| `recording_resumed` | warning | "Recording \"Bench test\" goes on after a restart of the controller (part 2)." |
+| `recording_low_space` | warning | "Recording \"Bench test\": room for only 10 more minutes." |
+| `recording_full` | warning | "Recording \"Bench test\" stopped: the flash is full." |
+| `recording_error` | alarm | "Recording \"Bench test\" stopped: writing to the flash failed (<reason>)." |
+
 ## Wi-Fi (VibraShock's Wi-Fi manager)
 
 | Method and path | What |

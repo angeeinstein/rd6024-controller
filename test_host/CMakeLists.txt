@@ -38,12 +38,16 @@ enable_testing()
 
 set(TESTS modbus_rtu rd_models sim_rd60xx modbus_master poll_scheduler guard pending history events
           integration charge_profile battery_model charger all_profiles charge_link charge_session
-          json program sequencer regulator auto_off automation_session)
+          json program sequencer regulator auto_off automation_session
+          rec_format rec_writer rec_reader long_history rec_csv)
 foreach(t IN LISTS TESTS)
   add_executable(test_${t} test_${t}.cpp test_main.cpp)
   target_include_directories(test_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(test_${t} PRIVATE rdc_core)
   # The example programs (programs/*.json), read by test_program.
   target_compile_definitions(test_${t} PRIVATE RDC_PROGRAMS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../programs")
+  # The golden recordings (tools/tests/data/*.rec, *.csv), written by the rec tests with
+  # RDC_UPDATE_GOLDEN=1 and read by tools/tests/test_rec2csv.py.
+  target_compile_definitions(test_${t} PRIVATE RDC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/data")
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
