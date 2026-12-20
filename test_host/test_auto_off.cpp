@@ -127,6 +127,29 @@ TEST(a_gap_between_samples_restarts_the_time_also_with_cached_values) {
   CHECK(fired);  // 5 s of real samples from 5 s on
 }
 
+TEST(a_condition_counts_its_time_only_from_when_it_started_watching) {
+  // Found by Codex: a watch that began on a cached sample from before it started credited that
+  // earlier time to its "for" duration (a 3 s wait ended after 2 s).
+  Condition c;
+  c.what = Quantity::temp;
+  c.above = true;
+  c.value = 30.0f;
+  c.for_ms = 3000;
+  ConditionWatch w;
+  AutoReading r;
+  r.link_ok = true;
+  r.temp_c = 40.0f;
+  r.temp_ms = 1000;  // read at 1 s
+  r.now_ms = 2000;   // the watch starts at 2 s
+  CHECK(!w.update(c, r, 0, 0));
+  r.temp_ms = 4000;  // the next sample, 2 s after the start
+  r.now_ms = 4000;
+  CHECK(!w.update(c, r, 0, 0));
+  r.temp_ms = 5000;  // 3 s after the start
+  r.now_ms = 5000;
+  CHECK(w.update(c, r, 0, 0));
+}
+
 // ---- the watcher ----------------------------------------------------------------------------------
 
 TEST(auto_off_when_the_current_stays_low) {
@@ -317,6 +340,25 @@ TEST(an_auto_off_that_the_supply_acknowledges_but_ignores_is_sent_again_then_lat
   s.loop_for(30000);
   CHECK_EQ(s.latched_stops, 1);  // after 30 s: STOP latched, with the alarm
   CHECK(s.saw_event("autooff_unconfirmed", EventLevel::alarm));
+}
+
+TEST(arming_again_while_the_off_is_unconfirmed_is_refused) {
+  // Found by Codex: arm() during the off's confirmation reset the watcher, so the STOP retries and
+  // the 30 s deadline were lost, with the output left on.
+  Station s;
+  manual_on(s, 5.0f, 1.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 2000;
+  REQUIRE(arm(s, c));
+  s.swallow_stop_writes = 1000;
+  s.loop_for(3000);  // fired, the off is not confirmed
+  AutoOffConfig longer;
+  longer.on_for_ms = 3600000;
+  char why[160];
+  CHECK(!s.watcher.arm(longer, s.unix_now, s.caps(), why, sizeof why));
+  CHECK(std::strstr(why, "still being switched off") != nullptr);
+  s.loop_for(32000);
+  CHECK_EQ(s.latched_stops, 1);  // the original deadline still ends in the latch
 }
 
 TEST(auto_off_refuses_nonsense) {

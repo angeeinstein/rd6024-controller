@@ -53,7 +53,7 @@ owns it: the guard's single owner decides (PLAN section 3). STOP always works an
 | Temperature age | a reading is used up to 5 s old | The same slow groups. |
 | Status age | up to 1.5 s (`Freshness`, as for the charger) | One missed status read and some delay. |
 | Ah/Wh gaps | trapezoid up to 3 s between samples, the higher of the two up to 10 s, nothing beyond (counted as missed time) | The charger's rule: bridging errs high, so an "Ah above" limit fires early rather than late; a longer gap is not guessed. |
-| A condition's "for" time | starts again after a gap of more than 3 s between real samples (judged by when each value was read: a cached value seen again is not a new sample) | Missing data is not "still below". |
+| A condition's "for" time | starts again after a gap of more than 3 s between real samples (judged by when each value was read: a cached value seen again is not a new sample); it counts from when the condition began watching at the earliest, never from a sample read before that | Missing data is not "still below". |
 | Read-back tolerance | 1.5 register steps | Rounding of the guard and the registers, but less than two steps. |
 | End confirmation | 30 s, then STOP is latched and an alarm says so | As for a charge: the output is never left on unwatched. |
 | Commit wait | the first "on" waits up to 2 s for the stored marker | As for a charge: after a reboot the controller must know a run had the output. |
@@ -335,7 +335,8 @@ switches the output off, once, then it is disarmed. Conditions (any number, at l
   The watcher is done only once a status read sent after that confirmation shows the output off; a
   read that still shows it on (a write the supply acknowledged but ignored) sends the off again.
   STOP is not latched: once off, the person may switch on again. If the output is not read off
-  within 30 s, STOP is latched and an alarm says so (`autooff_unconfirmed`).
+  within 30 s, STOP is latched and an alarm says so (`autooff_unconfirmed`). Arming again is refused
+  until the off is confirmed (the retries and the deadline must finish).
 - **Only in manual control:** while a program, constant power or a charge owns the output, the
   watcher pauses (they have their own conditions), and counts from zero once the output is manual
   and on again.

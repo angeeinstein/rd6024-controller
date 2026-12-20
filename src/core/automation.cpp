@@ -1,5 +1,6 @@
 #include "automation.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -172,7 +173,9 @@ bool ConditionWatch::update(const Condition& c, const AutoReading& r, float ah, 
     since_ = -1;
     return false;
   }
-  if (since_ < 0) since_ = sample;
+  // The "for" time counts from when this watch began at the earliest: a cached sample from before
+  // it started proves nothing about the time since (gaps still use the real sample times).
+  if (since_ < 0) since_ = std::max(sample, first_ms_);
   return sample - since_ >= c.for_ms;
 }
 

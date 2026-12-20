@@ -15,6 +15,11 @@ bool positive(const std::optional<float>& x) { return x && std::isfinite(*x) && 
 
 bool AutoOffWatcher::arm(const AutoOffConfig& c, int64_t now_unix_ms, const SupplyCaps& caps, char* why, size_t len) {
   TextBuf t(why, len);
+  if (state_ == State::off_sent) {
+    // The last auto-off is still being confirmed: its STOP retries and 30 s deadline must finish.
+    t.s("The output is still being switched off by the last auto-off; try again once it reads off.");
+    return false;
+  }
   if (!c.any()) {
     t.s("Choose at least one condition for the auto-off.");
     return false;
