@@ -317,3 +317,17 @@ TEST(constant_power_rounds_its_limits_down_to_the_register_grid) {
   }
   CHECK_NEAR(s.i_set(), 4.99, 1e-4);  // the fixed current limit, rounded down
 }
+
+TEST(constant_power_from_a_tiny_start_value_does_not_hold_at_zero) {
+  // Found by Codex: start at 0.01 V made the resolution allowance exceed 100 %, so 0 W counted
+  // as "holding 10 W". The wide band may only apply where one register step would overshoot.
+  Station s;
+  s.sim.internal_load().set_ohms(10.0f);
+  RegulatorConfig c = cfg(10, 20, 2);
+  c.start = 0.01f;
+  REQUIRE(s.start(c).ok);
+  const Trace tr = run(s, 60000);
+  REQUIRE(s.session.running());
+  CHECK(settled_within(tr, tr.p.size() * 3 / 4, 10.0f, 0.03f));  // 10 W on 10 ohm: 10.0 V, 1.0 A
+  CHECK(std::strstr(s.session.status().text, "Holding 10") != nullptr);
+}

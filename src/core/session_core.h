@@ -79,10 +79,15 @@ class SessionCore {
   // off sends only the off (the charger's end). all_fields = true: every field that differs, also
   // V and I with the output off (a program may set them before it switches on).
   int send(OutputPort& port, const Setpoints& want, char* why, size_t len, bool all_fields = false);
-  void forget_commanded() { have_commanded_ = false; }
+  void forget_commanded() {
+    have_commanded_ = false;
+    commanded_on_.reset();
+  }
   bool have_commanded() const { return have_commanded_; }
   float commanded_v() const { return commanded_v_; }
   float commanded_i() const { return commanded_i_; }
+  // The output state last commanded (nullopt before the first one).
+  std::optional<bool> commanded_on() const { return commanded_on_; }
 
   struct Mismatch {
     float v_read = 0, i_read = 0;
@@ -139,6 +144,7 @@ class SessionCore {
   const char* off_event_;
   bool have_commanded_ = false;
   float commanded_v_ = 0, commanded_i_ = 0;
+  std::optional<bool> commanded_on_;
   bool panel_ = false;
   bool await_commit_ = false;
   int64_t await_since_ = 0;

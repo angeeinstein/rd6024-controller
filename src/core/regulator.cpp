@@ -282,8 +282,20 @@ AutoCommand Regulator::tick(const AutoReading& r, bool write_ready) {
   float nx = x_;
   bool raising = false;
   const float ratio = p > 0 ? target / p : INFINITY;
-  // One register step changes P by about n x step / x: closer than 1.25 steps cannot be held.
-  const float tol = std::fmax(cfg_.tolerance, 1.25f * n * step / std::fmax(x_, step));
+  // One register step changes P by about n x step / x: closer than 1.25 steps cannot be held. That
+  // wider band only applies where a step really would overshoot: near zero it can exceed 100 %,
+  // and 0 W (or several times the target) must never count as "holding".
+  float tol = std::fmax(cfg_.tolerance, 1.25f * n * step / std::fmax(x_, step));
+  if (tol > cfg_.tolerance && x_ > step) {
+    const float up = p * std::pow((x_ + step) / x_, n);    // one step up
+    const float down = p * std::pow((x_ - step) / x_, n);  // one step down
+    const bool below = p < target * (1.0f - cfg_.tolerance);
+    const bool above = p > target * (1.0f + cfg_.tolerance);
+    if ((below && up <= target * (1.0f + cfg_.tolerance)) || (above && down >= target * (1.0f - cfg_.tolerance)))
+      tol = cfg_.tolerance;  // a step brings it nearer without passing: take it
+  } else if (tol > cfg_.tolerance && p < target * (1.0f - cfg_.tolerance)) {
+    tol = cfg_.tolerance;  // at one register step: up is the only way
+  }
   if (p >= target * (1.0f + tol)) {
     // Above the target: down at once. Far above (more than 10 %, e.g. a load that came back after
     // an open circuit): one step to where a resistor would be at the target, from what the load

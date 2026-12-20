@@ -100,7 +100,7 @@ number in the shortest form that reads back as the same value.
 | `name` | text | yes | Shown in the UI and in the sentences. At most 63 bytes. |
 | `notes` | text | no | For people; the controller does not keep it. |
 | `max_duration_s` | number | yes | 1 s to 30 days and 1 hour. The run aborts when it is over. Every program has one, so that none runs forever. |
-| `end` | text | no (`"off"`) | `"off"`: the output goes off at a done end. `"hold"`: the output stays as the program left it and goes back to manual control (soft start). An abort always switches off. |
+| `end` | text | no (`"off"`) | `"off"`: the output goes off at a done end. `"hold"`: the output stays as the program left it and goes back to manual control (soft start), but only once a status read after the last write shows the last V, I and output state as set; a refusal, a failed write, a mismatch (also an "off" the supply acknowledged but ignored) or 30 s without that read-back ends the run aborted (`external`) with the output off. An abort always switches off. |
 | `abort_if` | list of conditions | no | Any of them true: the run aborts, output off. |
 | `stop_if` | list of conditions | no | Any of them true: the run ends as **done** (a sweep's compliance). A row with that reading goes into the result table. |
 | `steps` | list of steps | yes | See below. |
@@ -284,7 +284,7 @@ load's power follows x: V mode takes n = 2 (a resistor); I mode learns n from ea
 
 | Rule | Value | Why |
 |---|---|---|
-| Tolerance | `tolerance` (1 %) or what 1.25 register steps change (n × 1.25 × step / x), whichever is larger | Inside it nothing is written: no hunting between two steps. |
+| Tolerance | `tolerance` (1 %) or what 1.25 register steps change (n × 1.25 × step / x), whichever is larger; the wider band only where one register step towards the target would pass it | Inside it nothing is written: no hunting between two steps. Near zero (a tiny start value) the step-based band can exceed 100 %; it then never counts 0 W, or several times the target, as holding. |
 | Step up | at most ×1.25 (I mode ×1.15), and only once P has settled since the last write (it moves less than 2 % between two readings, 0.5 % in I mode); while P still rises, more slowly each reading, from where that rise is going (extrapolated as an exponential) | A filament or a Peltier element keeps responding after a step; a step on top of a response still under way overshoots. |
 | Never up | while P is at or above the target, whatever the floor | Above the target there is no reason to raise anything. |
 | Step down | at once; more than 10 % above the target in one step, to where a resistor would be at the target, from the value the load actually sees (the output voltage in CC); else the normal gain, at most ÷1.25 | A load that comes back after an open circuit sees the high setpoint for one step only. Lower is always safe. |

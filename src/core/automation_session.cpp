@@ -249,7 +249,27 @@ void AutomationSession::poll_finishing(AutoPort& port, const LinkSnapshot& snap,
             now);
     return;
   }
-  // A status read sent after the last write, nothing outstanding: it must show what was set.
+  // A status read sent after the last write, nothing outstanding: it must show what was set,
+  // the output state included (a pending overlay forgets an unconfirmed field after a few reads,
+  // so V and I matching alone would release an "off" that the supply acknowledged but ignored).
+  if (const std::optional<bool> want_on = core_.commanded_on()) {
+    if (snap.state == nullptr || !snap.state->output) {
+      if (now - finishing_since_ >= kEndConfirmMs)
+        apply(port,
+              engine_abort(now, AutoEnd::external,
+                           "The supply did not confirm the program's last setpoints within 30 s; the run stopped."),
+              now);
+      return;  // not known yet: wait (within the 30 s)
+    }
+    if (*snap.state->output != *want_on) {
+      apply(port,
+            engine_abort(now, AutoEnd::external,
+                         *want_on ? "The supply's output is off, not on as the program set it; the run stopped."
+                                  : "The supply's output is still on, not off as the program set it; the run stopped."),
+            now);
+      return;
+    }
+  }
   if (snap.state != nullptr) {
     if (const std::optional<SessionCore::Mismatch> x = core_.readback(port, snap.state->v_set, snap.state->i_set, false)) {
       char text[160];

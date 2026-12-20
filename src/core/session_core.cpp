@@ -25,6 +25,7 @@ int SessionCore::send(OutputPort& port, const Setpoints& want, char* why, size_t
     commanded_v_ = *want.v_set;
     commanded_i_ = *want.i_set;
   }
+  if (want.on) commanded_on_ = want.on;
   return 200;
 }
 

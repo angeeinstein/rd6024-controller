@@ -537,6 +537,22 @@ TEST(a_hold_end_is_owned_until_its_last_setpoints_are_read_back) {
   CHECK_EQ(s.guard.owner(), Source::manual);
 }
 
+TEST(a_hold_end_whose_final_off_is_acknowledged_but_ignored_is_not_released_on) {
+  // Found by Codex: the last step switches the output off, the supply acknowledges the write
+  // but stays on. V and I read back as set, so only the output state shows it: the run must not
+  // be released with the output on; it ends aborted with the confirmed STOP-write end.
+  Station s;
+  REQUIRE(s.start(P(R"({"format": 1, "name": "h", "max_duration_s": 60, "end": "hold", "steps": [
+      {"set": {"v": 5, "i": 1, "on": true}}, {"hold": {"time_s": 2}}, {"set": {"on": false}}]})")).ok);
+  s.loop_for(1500);
+  s.swallow_output_writes = 1;
+  s.loop_for(8000);
+  CHECK_EQ(s.session.status().outcome, AutoOutcome::aborted);
+  CHECK_EQ(s.session.status().end, AutoEnd::external);
+  CHECK(!s.output());
+  CHECK_EQ(s.guard.owner(), Source::manual);
+}
+
 TEST(a_stored_run_with_the_output_already_off_is_released_and_erased_at_once) {
   Station s;
   REQUIRE(!s.output());
