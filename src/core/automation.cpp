@@ -35,12 +35,18 @@ AutoReading make_auto_reading(const LinkSnapshot& snap, bool status_read, bool s
     if (finite_opt(st.v_set)) r.v_set = st.v_set;
     if (finite_opt(st.i_set)) r.i_set = st.i_set;
     r.protection_tripped = st.protection && *st.protection != Protection::none;
+    r.status_ms = snap.status_read_ms;
   }
   if (fresh(snap.battery_read_ms, snap.now_ms, kAutoTempMaxAgeMs) && finite_opt(st.temp_ext_c) &&
       *st.temp_ext_c >= kProbeMinC && *st.temp_ext_c <= kProbeMaxC)
+  {
     r.temp_c = st.temp_ext_c;
-  if (fresh(snap.temperature_read_ms, snap.now_ms, kAutoTempMaxAgeMs) && finite_opt(st.temp_int_c))
+    r.temp_ms = snap.battery_read_ms;
+  }
+  if (fresh(snap.temperature_read_ms, snap.now_ms, kAutoTempMaxAgeMs) && finite_opt(st.temp_int_c)) {
     r.temp_int_c = st.temp_int_c;
+    r.temp_int_ms = snap.temperature_read_ms;
+  }
   return r;
 }
 
@@ -128,6 +134,11 @@ std::optional<float> quantity_value(Quantity q, const AutoReading& r, float ah, 
 
 bool ConditionWatch::update(const Condition& c, const AutoReading& r, float ah, float wh) {
   const int64_t now = r.now_ms;
+  // The time the value was read: a cached value seen again is not a new sample, so gaps and the
+  // "for" time are measured between real samples.
+  const std::optional<int64_t>& read_at =
+      c.what == Quantity::temp ? r.temp_ms : (c.what == Quantity::temp_int ? r.temp_int_ms : r.status_ms);
+  const int64_t sample = read_at.value_or(now);
   if (first_ms_ < 0) first_ms_ = now;
   bool present = false, holds = false;
   if (c.what == Quantity::mode) {
@@ -143,17 +154,17 @@ bool ConditionWatch::update(const Condition& c, const AutoReading& r, float ah, 
     last_ = v;
     holds = c.above ? *v > c.value : *v < c.value;
   }
-  // A gap of more than kAutoGapMs without the value: the "for" time starts again.
-  if (seen_ms_ >= 0 && now - seen_ms_ > kAutoGapMs) since_ = -1;
+  // A gap of more than kAutoGapMs between samples (or without a value): the "for" time starts again.
+  if (seen_ms_ >= 0 && (present ? sample : now) - seen_ms_ > kAutoGapMs) since_ = -1;
   present_ = present;
   if (!present) return false;
-  seen_ms_ = now;
+  seen_ms_ = sample;
   if (!holds) {
     since_ = -1;
     return false;
   }
-  if (since_ < 0) since_ = now;
-  return now - since_ >= c.for_ms;
+  if (since_ < 0) since_ = sample;
+  return sample - since_ >= c.for_ms;
 }
 
 int64_t ConditionWatch::missing_ms(int64_t now_ms) const {

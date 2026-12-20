@@ -63,6 +63,9 @@ struct AutoReading {
   std::optional<float> temp_c;      // the probe (registers 34/35), within kProbeMinC..kProbeMaxC
   std::optional<float> temp_int_c;  // the supply's internal temperature (registers 4/5)
   bool protection_tripped = false;   // the status block reports OVP, OCP or another protection
+  // When each value was read (the read's send time; nullopt: unknown, now_ms is used). A cached
+  // value seen again is the same sample: conditions judge gaps and "for" times by these.
+  std::optional<int64_t> status_ms, temp_ms, temp_int_ms;
 };
 
 // From the state cache: the status block when it is at most f.status_max_age_ms old (and the link

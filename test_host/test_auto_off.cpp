@@ -91,6 +91,42 @@ TEST(a_condition_needs_its_value_and_a_gap_restarts_its_time) {
   CHECK(mw.update(m, off, 0, 0));
 }
 
+TEST(a_gap_between_samples_restarts_the_time_also_with_cached_values) {
+  // Found by Codex: status reads through 1 s, then none until 5 s, while the cache still counts as
+  // fresh. Each poll repeated the cached reading as if it were new, so a 5 s "current below" fired
+  // at 5 s across a 4 s gap between real samples. The gap is judged by when the sample was read.
+  Condition c;
+  c.what = Quantity::i;
+  c.above = false;
+  c.value = 0.1f;
+  c.for_ms = 5000;
+  SupplyState st;
+  st.v_out = 5.0f;
+  st.i_out = 0.05f;
+  st.output = true;
+  st.mode = OutputMode::cv;
+  LinkSnapshot snap;
+  snap.state = &st;
+  snap.link = LinkState::ok;
+  Freshness f;
+  f.status_max_age_ms = 10000;  // the cache stays usable through the gap
+  ConditionWatch w;
+  bool fired = false;
+  for (int64_t t = 0; t <= 5000; t += 200) {
+    snap.now_ms = t;
+    const bool read = t <= 1000 || t == 5000;  // status reads until 1 s, then the next at 5 s
+    if (read) snap.status_read_ms = t;
+    fired = w.update(c, make_auto_reading(snap, read, true, f), 0, 0) || fired;
+  }
+  CHECK(!fired);  // the 4 s gap restarted the 5 s
+  for (int64_t t = 5200; t <= 10000; t += 200) {
+    snap.now_ms = t;
+    snap.status_read_ms = t;
+    fired = w.update(c, make_auto_reading(snap, true, true, f), 0, 0) || fired;
+  }
+  CHECK(fired);  // 5 s of real samples from 5 s on
+}
+
 // ---- the watcher ----------------------------------------------------------------------------------
 
 TEST(auto_off_when_the_current_stays_low) {
