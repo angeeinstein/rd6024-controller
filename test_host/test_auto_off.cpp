@@ -127,6 +127,24 @@ TEST(a_gap_between_samples_restarts_the_time_also_with_cached_values) {
   CHECK(fired);  // 5 s of real samples from 5 s on
 }
 
+TEST(a_condition_without_a_duration_fires_at_once_on_a_sample_from_before_the_watch) {
+  // Found by Codex: the clamp of the "for" time to the watch's start made 0 >= 0 into a negative
+  // difference, so an abort_if above 70 °C did not fire on an 80 °C probe sample read just before
+  // the program started, and the output went on.
+  Condition c;
+  c.what = Quantity::temp;
+  c.above = true;
+  c.value = 70.0f;
+  c.for_ms = 0;
+  ConditionWatch w;
+  AutoReading r;
+  r.link_ok = true;
+  r.temp_c = 80.0f;
+  r.temp_ms = 9900;
+  r.now_ms = 10000;
+  CHECK(w.update(c, r, 0, 0));
+}
+
 TEST(a_condition_counts_its_time_only_from_when_it_started_watching) {
   // Found by Codex: a watch that began on a cached sample from before it started credited that
   // earlier time to its "for" duration (a 3 s wait ended after 2 s).

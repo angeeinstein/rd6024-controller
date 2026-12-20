@@ -176,6 +176,9 @@ bool ConditionWatch::update(const Condition& c, const AutoReading& r, float ah, 
   // The "for" time counts from when this watch began at the earliest: a cached sample from before
   // it started proves nothing about the time since (gaps still use the real sample times).
   if (since_ < 0) since_ = std::max(sample, first_ms_);
+  // Without a duration a present, matching sample is enough at once (also one read just before
+  // the watch began: an abort threshold already passed must stop a run before its output goes on).
+  if (c.for_ms <= 0) return true;
   return sample - since_ >= c.for_ms;
 }
 

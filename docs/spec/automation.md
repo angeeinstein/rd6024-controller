@@ -53,7 +53,7 @@ owns it: the guard's single owner decides (PLAN section 3). STOP always works an
 | Temperature age | a reading is used up to 5 s old | The same slow groups. |
 | Status age | up to 1.5 s (`Freshness`, as for the charger) | One missed status read and some delay. |
 | Ah/Wh gaps | trapezoid up to 3 s between samples, the higher of the two up to 10 s, nothing beyond (counted as missed time) | The charger's rule: bridging errs high, so an "Ah above" limit fires early rather than late; a longer gap is not guessed. |
-| A condition's "for" time | starts again after a gap of more than 3 s between real samples (judged by when each value was read: a cached value seen again is not a new sample); it counts from when the condition began watching at the earliest, never from a sample read before that | Missing data is not "still below". |
+| A condition's "for" time | starts again after a gap of more than 3 s between real samples (judged by when each value was read: a cached value seen again is not a new sample); it counts from when the condition began watching at the earliest, never from a sample read before that; a condition without a duration (`for_s` 0) fires on the first present, matching sample, also one read just before the watch began, so a threshold already passed stops a run before its output goes on | Missing data is not "still below". |
 | Read-back tolerance | 1.5 register steps | Rounding of the guard and the registers, but less than two steps. |
 | End confirmation | 30 s, then STOP is latched and an alarm says so | As for a charge: the output is never left on unwatched. |
 | Commit wait | the first "on" waits up to 2 s for the stored marker | As for a charge: after a reboot the controller must know a run had the output. |

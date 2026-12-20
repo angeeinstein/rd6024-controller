@@ -24,6 +24,7 @@ struct Rig {
   bool panel = false;
   bool protection = false;
   std::optional<float> temp = 25.0f;
+  int64_t temp_age = 0;  // how long before the tick the probe value was read
   std::optional<float> v_force;  // a reading other than the load gives
   std::optional<OutputMode> mode_force;  // a mode other than the load gives (one reading)
   int64_t last_write = -1000000;
@@ -67,7 +68,7 @@ struct Rig {
     r.protection_tripped = protection;
     // Read times on the controller's clock, as make_auto_reading gives them.
     r.status_ms = now;
-    if (temp) r.temp_ms = now;
+    if (temp) r.temp_ms = now - temp_age;
     return r;
   }
 
@@ -225,6 +226,23 @@ TEST(a_required_temperature_missing_aborts_after_10_s_also_after_long_uptime) {
   r.run(12000);
   CHECK(!r.seq.active());
   CHECK_EQ(r.seq.outcome(), AutoOutcome::aborted);
+}
+
+TEST(an_abort_threshold_already_passed_stops_the_program_before_the_output_goes_on) {
+  // Found by Codex: the probe sample from just before the start (80 °C, abort above 70 °C) did not
+  // count, and the output was switched on until the next probe sample.
+  Rig r;
+  r.now = 10000;
+  r.temp = 80.0f;
+  r.temp_age = 100;
+  r.start(P(R"({"format": 1, "name": "t", "max_duration_s": 60,
+      "abort_if": [{"what": "temp", "above": 70}],
+      "steps": [{"set": {"v": 5, "i": 1, "on": true}}, {"hold": {"time_s": 30}}]})"));
+  r.step();
+  CHECK(!r.seq.active());
+  CHECK_EQ(r.seq.status().end, AutoEnd::abort_condition);
+  CHECK(r.writes.empty());  // nothing was sent: the output never went on
+  CHECK(!r.on);
 }
 
 TEST(a_ramp_over_a_time_and_downwards) {
