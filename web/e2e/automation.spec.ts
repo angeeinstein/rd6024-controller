@@ -253,6 +253,18 @@ test('a copied built-in program: edited, a problem at its step, fixed, saved and
   // the JSON view shows the same program
   await ed.getByTestId('ed-view-json').click();
   await expect(ed.getByTestId('ed-json')).toHaveValue(/"time_s": 3/);
+  // a malformed draft (a null step, a repeat without steps) is checked and refused without
+  // crashing the editor, and the steps view will not open on it
+  const good = await ed.getByTestId('ed-json').inputValue();
+  const broken = JSON.parse(good) as { steps: unknown[] };
+  broken.steps = [null, { repeat: { times: 2, steps: null } }, ...broken.steps];
+  await ed.getByTestId('ed-json').fill(JSON.stringify(broken, null, 2));
+  await ed.getByTestId('ed-run-check').click();
+  await expect(ed.getByTestId('run-check')).toContainText('Refused.');
+  await expect(ed.getByTestId('ed-json')).toBeVisible();
+  await ed.getByTestId('ed-view-steps').click();
+  await expect(ed.getByTestId('ed-json-error')).toContainText('The steps view cannot show this program: steps[0] must be an object with one step kind.');
+  await ed.getByTestId('ed-json').fill(good);
   await ed.getByTestId('ed-view-steps').click();
   await ed.getByTestId('ed-save').click();
   await expect(ed).toHaveCount(0);

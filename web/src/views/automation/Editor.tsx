@@ -193,7 +193,7 @@ function Editor({ initial, id, close }: { initial: Program; id: string | null; c
   const nan = cur !== null && hasNaN(cur);
   const changed = key !== initialText;
   const flat = useMemo(() => (Array.isArray(p.steps) ? flatten(p.steps) : []), [p.steps]);
-  const g = useMemo(() => groupProblems(found?.problems ?? [], Array.isArray(cur?.steps) ? cur.steps : []), [found, cur]);
+  const g = useMemo(() => groupProblems(found?.problems ?? [], cur && draftShapeError(cur) === null ? cur.steps : []), [found, cur]);
   const old = found !== null && found.key !== key;
 
   const setSteps = (steps: Step[]) => setP({ ...p, steps });

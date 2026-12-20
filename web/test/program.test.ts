@@ -155,6 +155,14 @@ describe('the step tree', () => {
     expect(draftShapeError([])).toMatch(/JSON object/);
   });
 
+  it('maps problems of malformed drafts without throwing', () => {
+    const bad = [null, 5, [], { set: 1, hold: 2 }, { repeat: null }, { repeat: { times: 2, steps: null } }, { repeat: { times: 2, steps: [null, { hold: { time_s: 1 } }] } }] as unknown as Step[];
+    expect(() => flatten(bad)).not.toThrow();
+    const g = groupProblems(['steps[0]: a step must be an object.', 'steps[6].repeat.steps[1].hold.time_s: too short.', 'max_duration_s: missing.'], bad);
+    expect(g.program).toContain('steps[0]: a step must be an object.');
+    expect(g.program).toContain('max_duration_s: missing.');
+  });
+
   it('adds up the time the steps take that it knows', () => {
     expect(knownDuration(BURN)).toBe(3 * (10 * 60 + 300));
   });

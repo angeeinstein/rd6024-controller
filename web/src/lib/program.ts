@@ -194,11 +194,16 @@ export interface FlatStep {
 /** Every step in reading order with the number the controller's messages use. */
 export function flatten(steps: Step[]): FlatStep[] {
   const out: FlatStep[] = [];
-  const walk = (list: Step[], base: StepPath) => {
-    list.forEach((s, k) => {
+  // Tolerant of a malformed draft (a hand-written JSON view): an entry that is not an object of
+  // one step is skipped, and so is a repeat without a list of steps, instead of throwing.
+  const walk = (list: unknown, base: StepPath) => {
+    if (!Array.isArray(list)) return;
+    list.forEach((s: unknown, k) => {
+      if (typeof s !== 'object' || s === null || Array.isArray(s) || Object.keys(s).length !== 1) return;
+      const step = s as Step;
       const path = [...base, k];
-      out.push({ path, depth: base.length, num: out.length + 1, step: s, kind: stepKind(s) });
-      if ('repeat' in s) walk(s.repeat.steps ?? [], path);
+      out.push({ path, depth: base.length, num: out.length + 1, step, kind: stepKind(step) });
+      if ('repeat' in step && typeof step.repeat === 'object' && step.repeat !== null) walk(step.repeat.steps, path);
     });
   };
   walk(steps, []);
