@@ -33,6 +33,12 @@ struct RunRequest {
     // psu_run_generation() when the request came in: a start is refused (409 "Stopped before it
     // started.") when a stop or a changed saved program came since.
     uint32_t generation = 0;
+    // A saved or built-in program (program_id): its revision as loaded (the CRC-32 of the bytes
+    // parsed), and whether the request named another one (it was checked with an older version:
+    // a start answers 409 with the check of the current one).
+    bool have_revision = false;
+    uint32_t revision = 0;
+    bool revision_changed = false;
 };
 
 // The stop generation (see RunRequest::generation), and a bump of it: program_lib calls this for a

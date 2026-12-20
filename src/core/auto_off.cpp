@@ -113,6 +113,7 @@ void AutoOffWatcher::fire(OutputPort& port, int64_t now, const char* why) {
   changed();
   fired_ms_ = now;
   stop_done_ms_ = -1;
+  unconfirmed_ = false;
 }
 
 // ---- D15: stored over a reboot ------------------------------------------------------------------
@@ -244,6 +245,7 @@ void AutoOffWatcher::poll_restore(OutputPort& port, const LinkSnapshot& snap, bo
     state_ = State::off_sent;
     fired_ms_ = now;
     stop_done_ms_ = -1;
+    unconfirmed_ = false;
     changed();
     return;
   }
@@ -344,12 +346,17 @@ void AutoOffWatcher::poll(OutputPort& port, const LinkSnapshot& snap, bool manua
       port.stop_write();
       stop_done_ms_ = -1;
     }
-    if (now - fired_ms_ >= kConfirmMs) {
+    if (now - fired_ms_ >= kConfirmMs && !unconfirmed_) {
+      // Latched once, with one alarm. The latch is only in RAM, so the watcher stays off_sent and
+      // its record stays stored: a reboot before the supply reads off switches it off again. The
+      // off keeps going out (above) until a status read after a confirmed STOP write shows it off.
+      unconfirmed_ = true;
       port.latch_stop();
-      port.event(EventLevel::alarm, "autooff_unconfirmed",
-                 "Auto-off: the supply did not confirm the output off within 30 s; STOP is now latched.");
-      state_ = State::disarmed;
-      changed();
+      const char* text =
+          "Auto-off: no confirmed off within 30 s, so STOP is now latched. The supply has not confirmed the off; it is "
+          "sent again until it reads off.";
+      port.event(EventLevel::alarm, "autooff_unconfirmed", text);
+      copy_text(text_, sizeof text_, text);
     }
     return;
   }

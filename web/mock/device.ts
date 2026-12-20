@@ -47,6 +47,7 @@ import {
   builderRequestError,
   powerRequestError,
   SAMPLE_S,
+  revisionOf,
 } from './automation.ts';
 
 export const ADMIN_PIN = '1234';
@@ -255,6 +256,8 @@ export class MockDevice {
   private autoAcc = 0;
   private autoEndWaitMs = 0;
   private showEndedRun = false;
+  /** test hook: change this saved program when the next start arrives */
+  editOnStart: { id: string; program: unknown } | null = null;
   /** the simulated load: the resistor (loadOhms), or a power LED (test hook: sim_load) */
   simLoad: 'resistor' | 'led' = 'resistor';
   /** test hook: a probe temperature without a battery (°C), or null */
@@ -849,7 +852,9 @@ export class MockDevice {
   /** The check of a run request; `error` for a request that cannot be read or names nothing. */
   private autoCheck(b: Record<string, unknown>): { error: MockResponse } | { check: RunCheck; start: () => MockRun | null } {
     const keys = ['program', 'program_id', 'builder', 'power'].filter((k) => b[k] !== undefined && b[k] !== null);
-    if (keys.length !== 1 || Object.keys(b).length !== 1) return { error: err(422, 'Give exactly one of "program", "program_id", "builder" and "power".') };
+    // "revision" goes only with "program_id"
+    const extra = Object.keys(b).filter((k) => !(keys[0] === 'program_id' && k === 'revision'));
+    if (keys.length !== 1 || extra.length !== 1) return { error: err(422, 'Give exactly one of "program", "program_id", "builder" and "power".') };
     if (keys[0] === 'builder') {
       const e = builderRequestError(b.builder);
       if (e) return { error: err(422, e) };
@@ -953,9 +958,19 @@ export class MockDevice {
       case 'POST /api/run/check':
       case 'POST /api/run/start': {
         if (JSON.stringify(b).length > 33 * 1024) return err(413, 'The request is larger than 33 KB.');
+        // test hook: the program is changed just before this start (behind the page's back)
+        if (key === 'POST /api/run/start' && this.editOnStart) {
+          const e = this.editOnStart;
+          this.editOnStart = null;
+          const ix = this.savedPrograms.findIndex((x) => x.id === e.id);
+          const parsed = parseProgram(e.program);
+          if (ix >= 0 && parsed.program) this.savedPrograms[ix] = { ...this.savedPrograms[ix], program: parsed.program };
+        }
         const c = this.autoCheck(b);
         if ('error' in c) return c.error;
+        c.check.revision = typeof b.program_id === 'string' ? revisionOf(this.findProgram(b.program_id)!.program) : null;
         if (key === 'POST /api/run/check') return ok({ check: c.check });
+        if (typeof b.revision === 'string' && b.revision !== c.check.revision) return { status: 409, body: { error: 'The program was changed since the check: check it again.', check: c.check } };
         if (!c.check.ok) return { status: 422, body: { error: c.check.message, check: c.check } };
         const run = c.start();
         if (!run) return { status: 422, body: { error: c.check.message, check: c.check } };
@@ -1322,6 +1337,7 @@ export class MockDevice {
         if (b.clear_run === true && !this.auto?.active) this.auto = null;
         if (b.autooff_disarm === true) this.autoOff.disarm();
         if (b.reboot === true) this.rebootAt = this.now();
+        if (b.edit_on_start && typeof b.edit_on_start === 'object') this.editOnStart = b.edit_on_start as { id: string; program: unknown };
         return ok();
       }
       case 'POST /api/admin/lock': {

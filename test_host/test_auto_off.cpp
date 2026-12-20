@@ -790,3 +790,58 @@ TEST(changing_the_auto_off_while_it_watches_keeps_the_time_on_and_the_counts) {
   REQUIRE(arm(t, d));
   CHECK_EQ(t.watcher.state(), AutoOffWatcher::State::armed);
 }
+
+TEST(an_unconfirmed_auto_off_stays_off_sent_and_stored_until_the_supply_reads_off) {
+  Station s;
+  s.unix_now = kUnix0;
+  s.sim.internal_load().set_ohms(10.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 5000;
+  REQUIRE(arm(s, c));
+  manual_on(s, 10, 1);
+  run(s, 3000);
+  s.dead = true;  // the link is lost when it fires
+  run(s, 3000);
+  REQUIRE(s.watcher.state() == AutoOffWatcher::State::off_sent);
+  run(s, AutoOffWatcher::kConfirmMs + 2000);
+  CHECK_EQ(s.latched_stops, 1);
+  CHECK(s.saw_event("autooff_unconfirmed", EventLevel::alarm));
+  CHECK(s.saw_text("it is sent again until it reads off"));
+  CHECK_EQ(s.watcher.state(), AutoOffWatcher::State::off_sent);  // the latch is only in RAM
+  CHECK(s.watcher.should_store());                                 // so the record stays
+  CHECK_EQ(s.watcher.save(s.clock.now_ms(), s.unix_now).state, static_cast<uint8_t>(AutoOffWatcher::State::off_sent));
+  // The link comes back, and the supply acknowledges the first offs but ignores them: it reads on,
+  // so the off goes out again; no second alarm, no second latch.
+  s.swallow_stop_writes = 2;
+  const int stops = s.stop_writes;
+  s.dead = false;
+  run(s, 2000);
+  CHECK(s.stop_writes > stops);
+  // Then it reads off: disarmed, and the record goes.
+  run(s, 3000);
+  CHECK(!s.output());
+  CHECK_EQ(s.watcher.state(), AutoOffWatcher::State::disarmed);
+  CHECK(!s.watcher.should_store());
+  CHECK(s.watcher.save_due(s.clock.now_ms()));
+  CHECK_EQ(s.latched_stops, 1);
+  int alarms = 0;
+  for (const autotest::Ev& e : s.events)
+    if (e.name == "autooff_unconfirmed") ++alarms;
+  CHECK_EQ(alarms, 1);
+  // The boot path with an off_sent record still switches off and confirms.
+  const AutoOffSaved fired = [] {
+    AutoOffSaved f;
+    f.state = static_cast<uint8_t>(AutoOffWatcher::State::off_sent);
+    f.has = AutoOffSaved::kHasOnFor;
+    f.on_for_ms = 5000;
+    return f;
+  }();
+  Station b;
+  rebooted_supply(b, 10, 1, true);
+  b.watcher.stored(&fired);
+  b.watcher_on = true;
+  b.loop_for(3000);
+  CHECK(!b.output());
+  CHECK_EQ(b.watcher.state(), AutoOffWatcher::State::disarmed);
+  CHECK(!b.watcher.should_store());
+}

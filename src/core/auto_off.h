@@ -18,7 +18,9 @@
 //    The timer and the clock time do not need readings: they fire whatever the link does.
 //  - Firing: "output off" as the scheduler's STOP write, retried until the supply confirms it
 //    (STOP itself is not latched, the person may switch on again). If the supply does not confirm
-//    it within 30 s, STOP is latched and an alarm says so. Then the watcher is disarmed.
+//    it within 30 s, STOP is latched and an alarm says so, once; the watcher stays off_sent (its
+//    record stays stored, so a reboot switches off again) and the off keeps going out until a
+//    status read after a confirmed STOP write shows the output off. Then it is disarmed.
 //  - Only while the output is in manual control: an engine that owns it has its own conditions,
 //    and the watcher pauses (counting starts again when the output is manual and on).
 //  - After a controller reboot (D15): the firmware stores what save() returns (an NVS blob) when
@@ -163,6 +165,7 @@ class AutoOffWatcher {
   bool blind_warned_ = false;
   int64_t fired_ms_ = 0;
   int64_t stop_done_ms_ = -1;
+  bool unconfirmed_ = false;  // the 30 s passed: STOP latched (once); the off still goes out
   char text_[160] = {};
   // D15
   float base_ah_ = 0, base_wh_ = 0;  // counted before a reboot (and across it)

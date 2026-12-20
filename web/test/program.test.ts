@@ -40,7 +40,7 @@ import {
   xyPoints,
 } from '../src/lib/program';
 import { applySnapshot, applyStatus, selectAutoOff, selectRun, useApp } from '../src/store/app';
-import { isFetchingEnd, LAST_TRIES, loadLast, retryDelayMs, shownRun, useAutomation } from '../src/store/automation';
+import { isFetchingEnd, LAST_TRIES, loadLast, PROGRAM_CHANGED, REFRESH_FAILED, retryDelayMs, shownRun, startChecked, useAutomation } from '../src/store/automation';
 import { setFetch } from '../src/api/client';
 import { MockDevice, resultsFileName } from '../mock/device';
 import { parseProgram } from '../mock/automation';
@@ -338,5 +338,33 @@ describe('the end of a run that cannot be fetched', () => {
     await loadLast();
     expect(useAutomation.getState().lastError).toBeNull();
     expect(useAutomation.getState().last?.outcome).toBe('done');
+  });
+});
+
+describe('starting a checked program', () => {
+  afterEach(() => setFetch((...a) => fetch(...a)));
+  const passed = { ok: true, message: 'Ready.', problems: [], program: null, max_duration_s: 60, rows_max: 0, envelope: null, revision: '0a1b2c3d' };
+
+  it('a failed read of the program blocks the start: no start request is sent', async () => {
+    const sent: string[] = [];
+    setFetch((url) => {
+      sent.push(String(url));
+      return Promise.resolve(new Response('{}'));
+    });
+    expect(await startChecked({ program_id: 'p1' }, passed, 'v1', () => Promise.resolve(null))).toEqual({ error: REFRESH_FAILED });
+    expect(await startChecked({ program_id: 'p1' }, passed, 'v1', () => Promise.resolve('v2'))).toEqual({ error: PROGRAM_CHANGED });
+    expect(sent).toEqual([]);
+  });
+
+  it('sends the revision of the passed check; a 409 for a changed program is shown as not passed', async () => {
+    const bodies: unknown[] = [];
+    const current = { ...passed, revision: 'ffffffff' };
+    setFetch((_u, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Promise.resolve(new Response(JSON.stringify({ error: 'The program was changed since the check: check it again.', check: current }), { status: 409 }));
+    });
+    const r = await startChecked({ program_id: 'p1' }, passed, 'v1', () => Promise.resolve('v1'));
+    expect(bodies).toEqual([{ program_id: 'p1', revision: '0a1b2c3d' }]);
+    expect(r).toEqual({ check: { ...current, ok: false, message: 'The program was changed since the check: check it again.' } });
   });
 });

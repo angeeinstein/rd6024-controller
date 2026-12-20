@@ -527,8 +527,25 @@ export function programInfo(id: string, p: Program, builtin: boolean, createdUtc
     end: p.end ?? 'off',
     measures: parsed.flat.filter((f) => f.kind === 'measure').length,
     created_utc: createdUtc,
+    revision: revisionOf(p),
   };
 }
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+/** CRC-32 (IEEE) of a text's UTF-8 bytes, as 8 hex digits. */
+export function crc32(text: string): string {
+  let c = 0xffffffff;
+  for (const b of new TextEncoder().encode(text)) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return ((c ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
+}
+
+/** A stored program's revision: the CRC-32 of its JSON as stored (the firmware: of the file). */
+export const revisionOf = (p: Program) => crc32(JSON.stringify(p));
 
 // ------------------------------------------------------------------ builders
 

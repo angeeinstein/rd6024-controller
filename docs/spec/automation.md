@@ -342,8 +342,11 @@ switches the output off, once, then it is disarmed. Conditions (any number, at l
   The watcher is done only once a status read sent after that confirmation shows the output off; a
   read that still shows it on (a write the supply acknowledged but ignored) sends the off again.
   STOP is not latched: once off, the person may switch on again. If the output is not read off
-  within 30 s, STOP is latched and an alarm says so (`autooff_unconfirmed`). Arming again is refused
-  until the off is confirmed (the retries and the deadline must finish).
+  within 30 s, STOP is latched and an alarm says so (`autooff_unconfirmed`). The watcher stays in
+  `off_sent` after that, its stored record included: the off is sent again whenever a read shows
+  the output on, until one shows it off. The STOP latch is only in RAM, so a reboot before the
+  supply answers again must still find the record and switch off. Arming again is refused until
+  the off is confirmed.
 - **Only in manual control:** while a program, constant power or a charge owns the output, the
   watcher pauses (they have their own conditions), and counts from zero once the output is manual
   and on again.

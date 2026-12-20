@@ -284,6 +284,19 @@ test('a copied built-in program: edited, a problem at its step, fixed, saved and
   await expect(card).toHaveAttribute('data-outcome', 'done', { timeout: 20_000 });
   await expect(page.getByTestId('run-outcome')).toContainText('The program ran to its end. The output was switched off.');
 
+  // changed behind the page's back between the check and the start: the controller refuses the
+  // old revision (409) and nothing runs
+  await card.getByTestId('run-close').click();
+  await detail.getByTestId('prog-run-check').click();
+  await expect(detail.getByTestId('run-check')).toContainText('Ready.');
+  const id = await saved.getAttribute('data-id');
+  await post(page, '/api/_mock', { edit_on_start: { id, program: { format: 1, name: 'E2E short output', max_duration_s: 660, steps: [{ set: { v: 9, i: 1, on: true } }, { hold: { time_s: 3 } }] } } });
+  await detail.getByTestId('prog-run-start').click();
+  await expect(detail.getByTestId('run-check')).toContainText('Refused. The program was changed since the check: check it again.');
+  await expect(detail.getByTestId('prog-run-start')).toBeDisabled();
+  await expect(card).toHaveCount(0);
+  await expect(page.getByTestId('out-chip')).toContainText('OFF');
+
   // delete, with a confirmation
   await detail.getByTestId('prog-delete').click();
   await page.getByTestId('confirm').getByRole('button', { name: 'Delete' }).click();

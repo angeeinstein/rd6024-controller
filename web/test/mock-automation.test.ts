@@ -73,6 +73,25 @@ describe('mock programs', () => {
     expect(parseProgram({ format: 1, name: 'x', max_duration_s: 5, steps: [{ set: { v: 1, i: 1, on: false } }, { measure: {} }] }).problems).toEqual(['Step 2 (measure): the output is off here; a measurement needs it on.']);
   });
 
+  it('a start with the revision of an old check is refused (409) with the check of the current version', () => {
+    const { call, run } = device();
+    const p = (call('GET', '/api/programs/builtin%3Asoft-start-12v').body as { program: Program }).program;
+    const id = (call('POST', '/api/programs', { ...p, name: 'Mine' }).body as { info: ProgramInfo }).info.id;
+    const info = (call('GET', `/api/programs/${id}`).body as { info: ProgramInfo }).info;
+    expect(info.revision).toMatch(/^[0-9a-f]{8}$/);
+    const ck = (call('POST', '/api/run/check', { program_id: id }).body as { check: RunCheck }).check;
+    expect(ck.revision).toBe(info.revision);
+    expect((call('POST', '/api/run/check', soft).body as { check: RunCheck }).check.revision).toBeNull();
+    const put = call('PUT', `/api/programs/${id}`, { ...p, name: 'Mine', steps: [{ set: { v: 0, i: 1, on: true } }, { ramp: { v: 6, time_s: 5 } }] }).body as { info: ProgramInfo };
+    expect(put.info.revision).not.toBe(info.revision);
+    const r = call('POST', '/api/run/start', { program_id: id, revision: info.revision });
+    expect(r.status).toBe(409);
+    expect((r.body as { error: string }).error).toBe('The program was changed since the check: check it again.');
+    expect((r.body as { check: RunCheck }).check.revision).toBe(put.info.revision);
+    expect(run()).toBeNull();
+    expect(call('POST', '/api/run/start', { program_id: id, revision: put.info.revision }).status).toBe(200);
+  });
+
   it('saves, changes and deletes; built-in ones are read-only; 503 without storage', () => {
     const { call } = device();
     const p = (call('GET', '/api/programs/builtin%3Asoft-start-12v').body as { program: Program }).program;

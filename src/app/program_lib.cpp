@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 
 #include "charge_link.h"  // parse_utc_iso8601
+#include "crc32.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -43,6 +44,7 @@ struct ProgramInfo {
     bool end_hold = false;
     int64_t created_unix_ms = 0; // 0 = the clock was not set (or built in)
     uint32_t number = 0;         // n of "p<n>" (saved ones)
+    uint32_t revision = 0;       // CRC-32 of the stored file's bytes (built in: of its text)
 };
 
 constexpr size_t kMaxBuiltin = 32;
@@ -119,6 +121,9 @@ cJSON *info_json(const ProgramInfo &i) {
     cJSON_AddStringToObject(o, "end", i.end_hold ? "hold" : "off");
     cJSON_AddNumberToObject(o, "measures", i.measures);
     add_utc(o, "created_utc", i.builtin ? 0 : i.created_unix_ms);
+    char rev[9];
+    rdc::crc32_hex(i.revision, rev, sizeof(rev));
+    cJSON_AddStringToObject(o, "revision", rev);
     return o;
 }
 
@@ -164,7 +169,8 @@ bool save_index_locked() {
 }
 
 // The whole file of a saved program.
-bool write_file(uint32_t n, const char *id, int64_t created_unix_ms, const rdc::Program &p, const char *notes) {
+bool write_file(uint32_t n, const char *id, int64_t created_unix_ms, const rdc::Program &p, const char *notes,
+                uint32_t *revision) {
     cJSON *prog = program_json(p, notes);
     if (prog == nullptr) {
         return false;
@@ -181,20 +187,27 @@ bool write_file(uint32_t n, const char *id, int64_t created_unix_ms, const rdc::
     }
     char path[64];
     file_path(n, path, sizeof(path));
-    const bool ok = fs_write_atomic(path, text, strlen(text));
+    const size_t len = strlen(text);
+    const bool ok = fs_write_atomic(path, text, len);
+    *revision = rdc::crc32(text, len);
     cJSON_free(text);
     return ok;
 }
 
 // The "program" object of a stored file (detached; the caller deletes it), or nullptr.
-// *newer: the file has a newer format than this firmware reads.
-cJSON *read_file_program(uint32_t n, int64_t *created, bool *newer) {
+// *newer: the file has a newer format than this firmware reads. *revision (if not NULL): the CRC-32
+// of the very bytes read.
+cJSON *read_file_program(uint32_t n, int64_t *created, bool *newer, uint32_t *revision = nullptr) {
     *newer = false;
     char path[64];
     file_path(n, path, sizeof(path));
-    char *text = fs_read_all(path, kFileMaxBytes, nullptr, nullptr);
+    size_t len = 0;
+    char *text = fs_read_all(path, kFileMaxBytes, &len, nullptr);
     if (text == nullptr) {
         return nullptr;
+    }
+    if (revision != nullptr) {
+        *revision = rdc::crc32(text, len);
     }
     cJSON *f = cJSON_Parse(text);
     free(text);
@@ -287,6 +300,7 @@ void load_builtin() {
         ProgramInfo &i = g_lib->builtin[g_lib->builtin_count++];
         snprintf(i.id, sizeof(i.id), "%s%s", kBuiltinPrefix, rdc::builtin_program_id(k));
         i.builtin = true;
+        i.revision = rdc::crc32(text, len);
         fill_info(i, *p);
         cJSON *o = cJSON_ParseWithLength(text, len);
         const cJSON *notes = cJSON_GetObjectItemCaseSensitive(o, "notes");
@@ -317,7 +331,8 @@ void load_saved() {
         }
         int64_t created = 0;
         bool newer = false;
-        cJSON *prog = read_file_program(n, &created, &newer);
+        uint32_t revision = 0;
+        cJSON *prog = read_file_program(n, &created, &newer, &revision);
         if (newer) {
             ESP_LOGW(TAG, "p%lu was written by a newer firmware: left as it is, not listed", static_cast<unsigned long>(n));
             continue;
@@ -338,6 +353,7 @@ void load_saved() {
         snprintf(i.id, sizeof(i.id), "p%lu", static_cast<unsigned long>(n));
         i.number = n;
         i.created_unix_ms = created;
+        i.revision = revision;
         fill_info(i, *p);
         const cJSON *notes = cJSON_GetObjectItemCaseSensitive(prog, "notes");
         set_notes(i, cJSON_IsString(notes) ? notes->valuestring : nullptr);
@@ -577,14 +593,17 @@ int program_lib_get(const char *id, cJSON **out, char *err, size_t err_len) {
         return 404;
     }
     bool newer = false;
-    cJSON *prog = read_file_program(i->number, nullptr, &newer);
+    uint32_t revision = 0;
+    cJSON *prog = read_file_program(i->number, nullptr, &newer, &revision);
     if (prog == nullptr) {
         snprintf(err, err_len, "The program could not be read from the controller's flash.");
         return 500;
     }
+    ProgramInfo shown = *i;
+    shown.revision = revision; // of the bytes this answer carries
     *out = cJSON_CreateObject();
     cJSON_AddItemToObject(*out, "program", prog); // stored as the core wrote it: every default filled in
-    cJSON_AddItemToObject(*out, "info", info_json(*i));
+    cJSON_AddItemToObject(*out, "info", info_json(shown));
     return 200;
 }
 
@@ -623,7 +642,7 @@ int program_lib_create(const char *body, size_t len, cJSON **out, char *err, siz
     fill_info(i, *p);
     // The id is used from here on, even if the program's own file cannot be written.
     g_lib->next_id = n + 1;
-    if (!save_index_locked() || !write_file(n, i.id, i.created_unix_ms, *p, notes)) {
+    if (!save_index_locked() || !write_file(n, i.id, i.created_unix_ms, *p, notes, &i.revision)) {
         free(notes);
         write_failed_text(len * 2, err, err_len);
         return 500;
@@ -684,12 +703,14 @@ int program_lib_update(const char *id, const char *body, size_t len, cJSON **out
         snprintf(err, err_len, "This program is running. Stop it before changing it.");
         return 409;
     }
-    if (!write_file(i->number, i->id, i->created_unix_ms, *p, notes)) {
+    uint32_t revision = 0;
+    if (!write_file(i->number, i->id, i->created_unix_ms, *p, notes, &revision)) {
         free(notes);
         write_failed_text(len * 2, err, err_len);
         return 500;
     }
     psu_run_cancel_waiting_starts(); // a start of the old version still waiting does not start
+    i->revision = revision;
     fill_info(*i, *p);
     set_notes(*i, notes);
     free(notes);
@@ -736,7 +757,7 @@ int program_lib_delete(const char *id, char *err, size_t err_len) {
     return 200;
 }
 
-int program_lib_load(const char *id, rdc::Program *out, char *err, size_t err_len) {
+int program_lib_load(const char *id, rdc::Program *out, uint32_t *revision, char *err, size_t err_len) {
     if (g_lib == nullptr) {
         snprintf(err, err_len, "There is no program with this id.");
         return 422;
@@ -754,6 +775,7 @@ int program_lib_load(const char *id, rdc::Program *out, char *err, size_t err_le
             snprintf(err, err_len, "There is no built-in program with this id.");
             return 422;
         }
+        *revision = rdc::crc32(text, len); // of the very text parsed
         if (program_parse(text, len, *out, *pr) != 0) {
             program_problems_sentence(*pr, err, err_len);
             return 422;
@@ -774,7 +796,8 @@ int program_lib_load(const char *id, rdc::Program *out, char *err, size_t err_le
         return 422;
     }
     bool newer = false;
-    cJSON *prog = read_file_program(i->number, nullptr, &newer);
+    // Read and parsed under the library mutex: the revision is that of the very bytes parsed.
+    cJSON *prog = read_file_program(i->number, nullptr, &newer, revision);
     if (prog == nullptr) {
         snprintf(err, err_len, "The program could not be read from the controller's flash.");
         return 500;

@@ -663,6 +663,8 @@ export interface ProgramInfo {
   /** measure steps (a program with them makes a result table) */
   measures: number;
   created_utc: Utc;
+  /** the stored file's CRC-32, 8 hex digits: a start with an old one is refused (409) */
+  revision: string;
 }
 
 export interface SoftStartBuilder {
@@ -712,8 +714,9 @@ export interface PowerRequest {
   name: string;
 }
 
-/** Exactly one of these. */
-export type RunRequest = { program: Program } | { program_id: string } | { builder: Builder } | { power: PowerRequest };
+/** Exactly one of these. `revision` (of the passed check) makes the start refuse a program that
+    was changed since (409, with the check of the current version). */
+export type RunRequest = { program: Program } | { program_id: string; revision?: string } | { builder: Builder } | { power: PowerRequest };
 
 export interface RunCheck {
   ok: boolean;
@@ -728,6 +731,8 @@ export interface RunCheck {
   rows_max: number;
   /** the highest V, I and V × I the run may set */
   envelope: { v_max: number; i_max: number; p_max: number } | null;
+  /** the checked program's revision, for a program_id request; null otherwise */
+  revision?: string | null;
 }
 
 export type RunOutcome = 'running' | 'finishing' | 'ending' | 'done' | 'aborted';

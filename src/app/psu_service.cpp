@@ -39,6 +39,7 @@
 #include "charge_profile.h"
 #include "charge_session.h"
 #include "charge_store.h"
+#include "crc32.h"
 #include "charger.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -4139,6 +4140,13 @@ cJSON *run_check_object(const rdc::AutoCheck &c, const ProgramProblems &problems
     cJSON_AddBoolToObject(o, "ok", c.ok);
     cJSON_AddStringToObject(o, "message", c.message);
     cJSON_AddItemToObject(o, "problems", program_problems_json(problems));
+    if (req.have_revision) {
+        char rev[9];
+        rdc::crc32_hex(req.revision, rev, sizeof(rev));
+        cJSON_AddStringToObject(o, "revision", rev); // always the current one
+    } else {
+        cJSON_AddNullToObject(o, "revision");
+    }
     cJSON *env = nullptr;
     if (req.power) {
         cJSON_AddNullToObject(o, "program");
@@ -4334,6 +4342,11 @@ int psu_run_check(const RunRequest &req, bool start, cJSON **out, char *err, siz
     int64_t t_req;
     {
         Lock lock;
+        if (start && req.revision_changed) {
+            // Checked with another version of the program: the person must see this one first.
+            snprintf(err, err_len, "The program was changed since the check: check it again.");
+            return refuse_with_check_locked(req, err, out);
+        }
         if (!run_ready_locked(err, err_len, false)) {
             return refuse_with_check_locked(req, err, out);
         }

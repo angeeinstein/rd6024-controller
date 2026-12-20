@@ -5,7 +5,7 @@
    why) is fetched once, with its result table. */
 import { create } from 'zustand';
 import { api, ApiError, errorMessage } from '../api/client';
-import type { Program, ProgramInfo, Run, RunResults } from '../api/types';
+import type { Program, ProgramInfo, Run, RunCheck, RunRequest, RunResults } from '../api/types';
 import { isActive, runKey } from '../lib/program';
 import { useApp } from './app';
 
@@ -113,6 +113,38 @@ export function noteStorage(e: unknown): void {
 /** Waits before the next try of GET /api/run: 1, 2, 4 … s, at most 30 s. */
 export function retryDelayMs(attempt: number): number {
   return Math.min(30_000, 1000 * 2 ** attempt);
+}
+
+export const REFRESH_FAILED = 'Could not read the program again: check it again.';
+export const PROGRAM_CHANGED = 'The program changed since the check (edited or saved meanwhile): check it again.';
+
+export type StartOutcome = { run: Run } | { error: string } | { check: RunCheck };
+
+/**
+ * Starts a run after a check that passed. For a saved program: the program is read again first,
+ * and a failed read blocks the start (REFRESH_FAILED), a changed one too (PROGRAM_CHANGED, an early
+ * warning); the start always carries the revision of the passed check, so the controller refuses
+ * a program changed meanwhile (409 with the check of the current version, shown as not passed).
+ */
+export async function startChecked(request: RunRequest, passed: RunCheck, version: string, refresh?: () => Promise<string | null>): Promise<StartOutcome> {
+  let body = request;
+  if ('program_id' in request) {
+    if (refresh) {
+      const v = await refresh();
+      if (v === null) return { error: REFRESH_FAILED };
+      if (v !== version) return { error: PROGRAM_CHANGED };
+    }
+    if (passed.revision) body = { program_id: request.program_id, revision: passed.revision };
+  }
+  try {
+    const r = await api.runStart(body);
+    return { run: r.run };
+  } catch (e) {
+    const c = e instanceof ApiError && e.data && typeof e.data === 'object' ? (e.data as { check?: RunCheck }).check : undefined;
+    if (!c) return { error: errorMessage(e) };
+    // a 409 (the program changed, or nothing can start now) is never a passed check
+    return { check: e instanceof ApiError && e.status === 409 ? { ...c, ok: false, message: e.message } : c };
+  }
 }
 
 /** Tries of GET /api/run for the end of a run (1 + 11 retries, about 3 min in all). */

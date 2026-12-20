@@ -514,3 +514,25 @@ TEST(every_built_in_program_parses_validates_and_fits_an_rd6024) {
   CHECK_EQ(find_builtin_program("no-such-program"), -1);
   CHECK(builtin_program_json(n, nullptr) == nullptr);
 }
+
+// ---- a saved program's revision (crc32.h) -----------------------------------------------------------
+
+#include "crc32.h"
+
+TEST(the_revision_is_the_standard_crc32_as_8_hex_digits) {
+  CHECK_EQ(crc32("123456789", 9), 0xCBF43926u);  // the check value of CRC-32/IEEE
+  CHECK_EQ(crc32("", 0), 0u);
+  // In pieces, the same as at once.
+  CHECK_EQ(crc32("6789", 4, crc32("12345", 5)), 0xCBF43926u);
+  char hex[9];
+  crc32_hex(0xCBF43926u, hex, sizeof hex);
+  CHECK_EQ(hex, "cbf43926");
+  crc32_hex(0x0000001Au, hex, sizeof hex);
+  CHECK_EQ(hex, "0000001a");
+  // One changed byte changes it (a program edited between check and start).
+  size_t len = 0;
+  const char* text = builtin_program_json(0, &len);
+  std::string edited(text, len);
+  edited[edited.size() / 2] ^= 1;
+  CHECK(crc32(text, len) != crc32(edited.data(), edited.size()));
+}

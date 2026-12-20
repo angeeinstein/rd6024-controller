@@ -352,7 +352,11 @@ format of a program, every end and its sentence are in `docs/spec/automation.md`
 - `<program>` is the program JSON of `docs/spec/automation.md`; answers carry it with every default
   filled in.
 - `<program info>`: `{"id": "p3" | "builtin:soft-start-12v", "name", "notes", "builtin": bool,
-  "steps": 12, "max_duration_s": 600, "end": "off"|"hold", "measures": 0, "created_utc": null}`.
+  "steps": 12, "max_duration_s": 600, "end": "off"|"hold", "measures": 0, "created_utc": null,
+  "revision": "1a2b3c4d"}`.
+- `revision`: the CRC-32 of the stored file as 8 lowercase hex digits (of the built-in text for a
+  built-in one). It changes with every save. It is also in `GET /api/programs/<id>` and in the
+  check of a `program_id` request.
 - Saved programs: LittleFS `/data/programs/`, at most 32, each at most 32 KB of JSON (a larger
   body: 413); ids `p` + a number, never reused; a built-in's id is `builtin:` + its file name, at most 39 characters in all. `DELETE` answers `{"ok": true}`. Without the file system the list holds the built-in ones only, and saving
   answers 503 with a sentence.
@@ -372,7 +376,7 @@ format of a program, every end and its sentence are in `docs/spec/automation.md`
 `<run request>` is exactly one of:
 ```json
 {"program": <program>}
-{"program_id": "p3"}
+{"program_id": "p3", "revision": "1a2b3c4d"}
 {"builder": {"kind": "soft_start", "v": 12, "i": 2, "ramp_s": 5}}
 {"builder": {"kind": "timed_output", "v": 12, "i": 2, "on_s": 600}}
 {"builder": {"kind": "sweep", "of": "v"|"i", "from": 0, "to": 3.4, "step": 0.05, "limit": 0.4,
@@ -387,12 +391,19 @@ exactly one of the four, an unknown `program_id`, builder kind or field: 422 wit
 body above 33 KB: 413. A program that does not validate, or a builder that cannot build, gives
 `ok: false` with every problem (start: 422).
 
+`revision` with a `program_id` is optional, and the UI always sends the one from the check it
+passed. When it no longer matches the stored program, the start answers 409 `{"error": "The
+program was changed since the check: check it again.", "check": <the check of the current
+version>}`, so a program edited between the check and the start never runs unchecked. The check
+itself ignores it.
+
 `<run check>`:
 ```json
 {"ok": true, "message": "Ready: 12 steps, at most 10 min, ends with the output off.",
  "problems": [], "program": <program> | null, "max_duration_s": 600, "rows_max": 0,
- "envelope": {"v_max": 12.0, "i_max": 2.0, "p_max": 24.0}}
+ "envelope": {"v_max": 12.0, "i_max": 2.0, "p_max": 24.0}, "revision": "1a2b3c4d" | null}
 ```
+- `revision`: the checked program's for a `program_id` request, else `null`.
 - `problems`: every validation problem as a sentence (`"steps[3].ramp: give either rate or
   time_s, not both."`); `message` sums up, or says why nothing can start.
 - `program`: the program that would run (a builder's result too), or `null` for `power`.

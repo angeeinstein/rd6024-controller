@@ -8,7 +8,7 @@ import { fmtU } from '../../lib/format';
 import { Icon } from '../../lib/icons';
 import { fmtSec, hasNaN } from '../../lib/program';
 import { applyState, selectRun, useApp } from '../../store/app';
-import { loadLast } from '../../store/automation';
+import { loadLast, startChecked } from '../../store/automation';
 
 /** After a start the run is shown at the top of the screen; on a phone it may be out of view. */
 export function showRun(): void {
@@ -170,21 +170,13 @@ export function CheckStart({
     setBusy('start');
     setError(null);
     try {
-      if (refresh) {
-        const v = await refresh();
-        if (v !== null && v !== version) {
-          setError('The program changed since the check (edited or saved meanwhile): check it again.');
-          return;
-        }
-      }
-      const r = await api.runStart(request);
-      setCheck(null);
-      onStarted?.();
-      started(r.run);
-    } catch (e) {
-      const c = checkOf(e);
-      if (c) take(c, key);
-      else setError(errorMessage(e));
+      const r = await startChecked(request, check.c, version, refresh);
+      if ('run' in r) {
+        setCheck(null);
+        onStarted?.();
+        started(r.run);
+      } else if ('check' in r) take(r.check, key);
+      else setError(r.error);
     } finally {
       setBusy(null);
     }

@@ -3,6 +3,8 @@
 // The programs library (C++ only; docs/spec/api.md "Programs"):
 //   /data/programs/index.json      {"format": 1, "next_id": 4}
 //   /data/programs/p<n>.json       {"format": 1, "id": "p3", "created_utc": ..., "program": <program>}
+// Each program has a "revision": the CRC-32 of its stored file's bytes as 8 lowercase hex digits
+// (a built-in one: of its built-in text). A start can name the revision it was checked with.
 // At most 32 saved programs, each at most 32 KB of JSON; ids "p1", "p2", ... are never reused
 // (next_id only grows, and the highest id on the flash counts too). Every write replaces a whole
 // file atomically (fs_write_atomic). The stored <program> is the one the core wrote back
@@ -68,6 +70,7 @@ int program_lib_create(const char *body, size_t len, cJSON **out, char *err, siz
 int program_lib_update(const char *id, const char *body, size_t len, cJSON **out, char *err, size_t err_len);
 int program_lib_delete(const char *id, char *err, size_t err_len);
 
-// A program by id for a run (saved or built in), parsed and validated. 200, or 422 (no such
-// program, or it does not validate with this firmware) / 503 with the sentence.
-int program_lib_load(const char *id, rdc::Program *out, char *err, size_t err_len);
+// A program by id for a run (saved or built in), parsed and validated, and its revision: the CRC-32
+// of the very bytes parsed (read under the library mutex). 200, or 422 (no such program, or it
+// does not validate with this firmware) / 503 with the sentence.
+int program_lib_load(const char *id, rdc::Program *out, uint32_t *revision, char *err, size_t err_len);

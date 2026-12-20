@@ -8,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 #include <new>
+#include <optional>
 
 #include "api.h"
 #include "esp_log.h"
@@ -353,9 +354,26 @@ int parse_run_request(const cJSON *o, RunRequest *r, char *err, size_t len) {
     const cJSON *builder = cJSON_GetObjectItemCaseSensitive(o, "builder");
     const cJSON *power = cJSON_GetObjectItemCaseSensitive(o, "power");
     const int given = (prog != nullptr) + (pid != nullptr) + (builder != nullptr) + (power != nullptr);
-    const char *const keys[] = {"program", "program_id", "builder", "power"};
-    if (!only_keys(o, "A run request", keys, 4, err, len)) {
+    const char *const keys[] = {"program", "program_id", "revision", "builder", "power"};
+    if (!only_keys(o, "A run request", keys, 5, err, len)) {
         return 422;
+    }
+    const cJSON *rev = cJSON_GetObjectItemCaseSensitive(o, "revision");
+    std::optional<uint32_t> want;
+    if (rev != nullptr && !cJSON_IsNull(rev)) {
+        if (pid == nullptr) {
+            snprintf(err, len, "A revision goes only with a saved program's id.");
+            return 422;
+        }
+        char *end = nullptr;
+        const bool hex = cJSON_IsString(rev) && strlen(rev->valuestring) == 8 &&
+                         strspn(rev->valuestring, "0123456789abcdef") == 8;
+        const unsigned long v = hex ? strtoul(rev->valuestring, &end, 16) : 0;
+        if (!hex || end == nullptr || *end != '\0') {
+            snprintf(err, len, "The revision must be 8 hex digits, as the program list gives it.");
+            return 422;
+        }
+        want = static_cast<uint32_t>(v);
     }
     if (given != 1) {
         snprintf(err, len, "Send exactly one of: a program, a saved program's id, a builder, or constant power.");
@@ -377,7 +395,14 @@ int parse_run_request(const cJSON *o, RunRequest *r, char *err, size_t len) {
             return 422;
         }
         snprintf(r->program_id, sizeof(r->program_id), "%s", pid->valuestring);
-        return program_lib_load(r->program_id, &r->program, err, len);
+        const int st = program_lib_load(r->program_id, &r->program, &r->revision, err, len);
+        if (st == 200) {
+            r->have_revision = true;
+            // Compared with the revision of the very bytes parsed (program_lib_load); the check
+            // endpoint ignores it and reports the current one.
+            r->revision_changed = want && *want != r->revision;
+        }
+        return st;
     }
     if (builder != nullptr) {
         return parse_builder(builder, r, err, len);
