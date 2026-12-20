@@ -87,7 +87,9 @@ struct Station : AutoPort {
   bool writes_outstanding() override {
     return sched.pending_writes() > 0 || sched.write_in_flight() || !pending.empty();
   }
+  int setpoint_requests = 0;  // setpoints the session handed over (queued, whether or not they arrive)
   int set_setpoints(const Setpoints& sp, char* why, size_t len) override {
+    ++setpoint_requests;
     const Decision d = guard.check(Source::sequence, sp, current());
     if (!d.ok()) {
       std::snprintf(why, len, "%s", d.text());

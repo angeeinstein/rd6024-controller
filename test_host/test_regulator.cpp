@@ -331,3 +331,17 @@ TEST(constant_power_from_a_tiny_start_value_does_not_hold_at_zero) {
   CHECK(settled_within(tr, tr.p.size() * 3 / 4, 10.0f, 0.03f));  // 10 W on 10 ohm: 10.0 V, 1.0 A
   CHECK(std::strstr(s.session.status().text, "Holding 10") != nullptr);
 }
+
+TEST(constant_power_sends_nothing_while_the_supply_is_not_seen) {
+  // Found by Codex: the readings vanished during the marker commit wait, and the first command
+  // (setpoints and output on) still went out. It now waits for a healthy link and valid readings.
+  Station s;
+  s.sim.internal_load().set_ohms(10.0f);
+  s.commit_delay_ms = 1500;
+  REQUIRE(s.start(cfg(10, 20, 2)).ok);
+  s.dead = true;
+  s.loop_for(4000);
+  CHECK_EQ(s.setpoint_requests, 0);  // nothing was even queued while the supply was not seen
+  CHECK(!s.output());
+}
+
