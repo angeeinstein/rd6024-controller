@@ -378,6 +378,34 @@ describe('the live run in the app store', () => {
     }
   });
 
+  it('replays a results refresh asked for meanwhile from the heartbeat run (no WebSocket)', async () => {
+    const r1 = run({ name: 'Heartbeat rows', id: 7, rows: 1 });
+    let calls = 0;
+    let release: () => void = () => {};
+    const first = new Promise<void>((res) => (release = res));
+    setFetch(async () => {
+      calls++;
+      if (calls === 1) await first;
+      const rows = calls === 1 ? [[0.1, 1, 1, 0.1, 1, 0.1, 0.1, 3, false, false]] : [[0.1, 1, 1, 0.1, 1, 0.1, 0.1, 3, false, false], [0.2, 1, 2, 0.1, 2, 0.1, 0.2, 3, false, false]];
+      return new Response(JSON.stringify({ columns: ['t_s', 'step', 'v_set', 'i_set', 'v', 'i', 'p', 'samples', 'cc', 'at_stop'], rows, run: { id: 7, name: 'Heartbeat rows', started_utc: null } }), { status: 200 });
+    });
+    try {
+      useAutomation.setState({ last: null, results: null, resultsError: null });
+      applyStatus({ ...dev.status(false), run: r1 }, 1);
+      expect(useApp.getState().supply).toBeNull();
+      const busy = loadResults(r1);
+      // a second row arrives while the first answer is out: queued
+      applyStatus({ ...dev.status(false), run: { ...r1, rows: 2 } }, 2);
+      void loadResults({ ...r1, rows: 2 });
+      release();
+      await busy;
+      await vi.waitFor(() => expect(useAutomation.getState().results?.data.rows.length).toBe(2));
+      expect(calls).toBe(2);
+    } finally {
+      setFetch((...a) => fetch(...a));
+    }
+  });
+
   it('a program from the editor reads back as the same program in the mock', () => {
     const p: Program = { ...blankProgram(), steps: insertStep(blankProgram().steps, [], 2, newStep('repeat')) };
     const parsed = parseProgram(p);

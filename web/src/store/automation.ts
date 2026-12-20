@@ -219,7 +219,9 @@ export async function loadResults(r: Run): Promise<void> {
     resultsBusy = false;
     if (resultsAgain) {
       resultsAgain = false;
-      const cur = useApp.getState().supply?.run ?? useAutomation.getState().last;
+      // the live run from the same source as the screen and watchRun (the heartbeat's copy while
+      // the WebSocket is down), else the ended one
+      const cur = selectRun(useApp.getState()) ?? useAutomation.getState().last;
       if (cur) void loadResults(cur);
     }
   }
