@@ -49,7 +49,16 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `charger` | The charge engine: pre-check, phases, end of charge, abort conditions, IR, state of charge, resume |
 | `battery_model` | A battery for the simulated supply (a `LoadModel`) |
 | `charge_link` | The glue between the charger and the supply side: measurement, front-panel changes, backstop, session summary, resume rule |
+| `session_core` | What every session that owns the output shares: `OutputPort`, the read-back check, the front-panel latch, the commit wait, the end (STOP write, read back, 30 s deadline, STOP latch) |
 | `charge_session` | A charge session from start to the confirmed end, on a `ChargePort` (the psu service in the firmware) |
+| `json_reader` | A JSON reader without heap (tokens in caller memory), for programs |
+| `automation` | What the automation engines share: the reading, conditions, Ah/Wh counting, the checks every tick, ends and status |
+| `program` | The program format (docs/spec/automation.md): parse, validate, check against the supply, write JSON, builders, result table |
+| `sequencer` | The program runner |
+| `regulator` | Constant power |
+| `auto_off` | The auto-off watcher for manual mode |
+| `automation_session` | A program or constant-power run from start to the confirmed end, on an `AutoPort` |
+| `sim_loads` | A lamp, a Peltier element and a diode for the simulated supply |
 | `text_buf` | Plain sentences in fixed buffers (numbers without float printf, durations) |
 
 ### `modbus_rtu.h` (`rdc::modbus`)
@@ -292,10 +301,13 @@ The whole session around the engine, so the firmware's psu service only implemen
 (`test_host/test_charge_session.cpp` runs it through the psu loop on the simulated supply, and on a
 fake port).
 
-- `ChargePort` (virtual): `current()`, steps, `writes_outstanding()`, `set_setpoints()` (guard as
-  `Source::charger`, then the queue), `set_protection()` (M0 OVP/OCP), `stop_write()` (the
-  scheduler's STOP write: retried until confirmed, STOP not latched), `release_output()`,
-  `battery_fast()`, `event()`, `save()`/`erase()` (NVS), `history()`, `unix_ms()`.
+- `ChargePort : OutputPort` (virtual): the common part (`session_core.h`) with `set_setpoints()`
+  passing the guard as `Source::charger`, plus `set_protection()` (M0 OVP/OCP), `model_known()`,
+  the OVP/OCP ceilings, `battery_fast()`, `save()`/`save_committed()`/`erase()` (NVS),
+  `history()`.
+- The read-back check, the front-panel latch, the commit wait and the end are `SessionCore`
+  (shared with the automation session); `ChargeSession` keeps what only a charge has (the
+  backstop, M0 put back, the battery fast mode, resume, the history).
 - `ChargeSession`: `start(port, now, battery, profile, options, rest, SessionIdentity)` (saved
   before the first "on"), `stored(state?, meta?, invalid_text)` at boot, `poll(port, snapshot,
   owner_is_charger, status_read)` every loop, `write_failed()`, `abort()`.
@@ -316,3 +328,57 @@ fake port).
     when it is on or not known (stored as ended until it is read back).
 - `SessionMeta` (NVS blob "meta", trivially copyable, versioned), `RequestEcho`, `SessionIdentity`.
 - Size on the ESP32-S3: about 5 KB (the `Charger` is 4.3 KB); the firmware keeps it in PSRAM.
+
+### `session_core.h`
+
+- `OutputPort` (virtual): `current()`, `v_step()`/`i_step()`, `writes_outstanding()`,
+  `set_setpoints(sp, why, len)` (the guard as the port's source, then the queue), `stop_write()` /
+  `stop_write_pending()` (the scheduler's STOP write, STOP not latched), `latch_stop()`,
+  `release_output()`, `event()`, `unix_ms()`.
+- `SessionCore(off_unconfirmed_event)`: `send(port, want, why, len, all_fields = false)` (only what
+  differs; `all_fields`: V and I also with the output off), `readback(port, v_set?, i_set?,
+  front_panel)` → `Mismatch?` (1.5 register steps, only with nothing outstanding),
+  `note_front_panel()` / `take_front_panel()`, `begin_commit_wait()` / `poll_commit()` → `wait /
+  go / go_late` (2 s), `begin_ending()` / `resend_off()` / `poll_ending(port, snapshot, owner)` →
+  `waiting / confirmed / taken / unconfirmed` (30 s: STOP latched, the alarm, `erase_pending`),
+  `poll_erase()`.
+
+### `json_reader.h`
+
+- `JsonDoc::parse(text, len, JsonToken* tokens, max)`: strict RFC 8259, nesting up to 24, duplicate
+  keys refused; `error()` with the byte offset.
+- `find(obj, key)`, `first(container)`, `next(k, container)`, `next_pair(k, obj)`, `equals()`,
+  `string()` (unescaped to UTF-8), `number()`, `boolean()`, `type()`.
+
+### `automation.h`, `program.h`, `sequencer.h`, `regulator.h`, `auto_off.h`, `automation_session.h`
+
+The reference is `docs/spec/automation.md`. In short:
+
+- `AutoReading make_auto_reading(snapshot, status_read, settled)`; `Condition { what (v, i, p, temp,
+  temp_int, ah, wh, mode), above, value, mode, for_ms }`, `ConditionWatch`, `EnergyCounter`,
+  `AutoWatch` (front panel, protection, readings missing 5 s, output off, `abort_if`, a needed
+  temperature missing 10 s, maximum duration), `AutoCommand`, `AutoStatus`, `AutoEnd`.
+- `Program { name, max_duration_ms, end, abort_if, stop_if, steps[256], step_count }` (flat; a
+  repeat is followed by its block of `body` steps), `parse_program(json, len, tokens, max, out,
+  problems, max)`, `validate_program()`, `check_program_supply(p, caps)`, `program_facts()`,
+  `write_program_json()`, `build_soft_start()`, `build_timed_output()`, `build_sweep(SweepSpec)`,
+  `ResultTable` (256 rows).
+- `Sequencer`: `start(now, program, caps)`, `tick(reading, write_ready)`, `stop()`, `abort()`.
+- `Regulator`: `validate_regulator(config, caps)`, `start()`, `tick()`, `stop()`, `abort()`.
+- `AutoOffWatcher`: `arm(config, unix_now, caps, why, len)`, `disarm()`, `poll(port, snapshot,
+  manual, status_read)`.
+- `AutomationSession`: `check_program()` / `check_regulator()`, `start_program()` /
+  `start_regulator()` (the caller refuses while `owns_output()` or the guard's owner is not manual,
+  then takes the output for `Source::sequence`, and gives it back on a refusal unless the result
+  is `busy`), modes `idle → running → ending | finishing ("end": "hold", owned until the last
+  setpoints are read back) → idle`, `stored(marker?)`
+  at boot (always refused, output off), `poll(port, snapshot, owner_is_sequence, status_read)`,
+  `write_failed()`, `abort()`. `AutoPort : OutputPort` adds `probe_fast()`, `save_marker()`,
+  `marker_committed()`, `erase_marker()`. Sizes (64-bit host): `Program` about 19 KB, the session
+  with both engines and the table about 35 KB; the firmware keeps it in PSRAM.
+
+### `sim_loads.h`
+
+- `LampLoad(rated_v, rated_w, cold_ratio = 10, tau_ms = 400)`, `PeltierLoad(ohms, seebeck_v_per_k,
+  k_per_a, tau_ms)`, `DiodeLoad(i_s, n_vt, r_series)` (a white LED by default); `LoadModel`s for
+  `SimRd60xx::set_load()`.

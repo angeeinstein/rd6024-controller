@@ -1,0 +1,455 @@
+// The program format (program.h): parsing, the validation rules, the supply check, the builders,
+// writing JSON back, and the example programs in programs/.
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "program.h"
+#include "rd_models.h"
+#include "testing.h"
+#include "text_buf.h"
+
+using namespace rdc;
+
+namespace {
+
+JsonToken g_tokens[4096];
+
+size_t parse(const char* json, Program& p, ProgramProblem* pr = nullptr, size_t max = 0) {
+  static ProgramProblem dummy[8];
+  if (pr == nullptr) {
+    pr = dummy;
+    max = 8;
+  }
+  return parse_program(json, std::strlen(json), g_tokens, 4096, p, pr, max);
+}
+
+bool has_problem(const char* json, const char* fragment) {
+  Program p;
+  ProgramProblem pr[8];
+  const size_t n = parse(json, p, pr, 8);
+  for (size_t k = 0; k < n && k < 8; ++k)
+    if (std::strstr(pr[k].text, fragment) != nullptr) return true;
+  std::printf("    no problem with \"%s\" in %zu problems:\n", fragment, n);
+  for (size_t k = 0; k < n && k < 8; ++k) std::printf("      %s\n", pr[k].text);
+  return false;
+}
+
+// A program around some steps.
+std::string prog(const char* steps, const char* extra = "") {
+  std::string s = R"({"format": 1, "name": "t", "max_duration_s": 3600, )";
+  s += extra;
+  s += R"("steps": [)";
+  s += steps;
+  s += "]}";
+  return s;
+}
+
+SupplyCaps rd6024_caps(std::optional<float> p = std::nullopt) {
+  SupplyCaps c;
+  c.v_max = 60;
+  c.i_max = 24;
+  c.p_available = p;
+  return c;
+}
+
+}  // namespace
+
+// ---- parsing --------------------------------------------------------------------------------------
+
+TEST(every_step_kind_parses) {
+  const std::string j = prog(
+      R"({"set": {"v": 5, "i": 1.5, "on": true}},
+         {"ramp": {"v": 12, "rate": 0.5}},
+         {"ramp": {"i": 2, "time_s": 10}},
+         {"hold": {"time_s": 60}},
+         {"wait_until": {"what": "i", "below": 0.1, "for_s": 5, "timeout_s": 600, "on_timeout": "next"}},
+         {"repeat": {"times": 3, "steps": [{"hold": {"time_s": 1}}, {"measure": {"settle_s": 0.2, "samples": 4}}]}},
+         {"measure": {}})",
+      R"("end": "hold", "abort_if": [{"what": "temp", "above": 60}], "stop_if": [{"what": "mode", "is": "cc", "for_s": 1}], )");
+  Program p;
+  REQUIRE(parse(j.c_str(), p) == 0);
+  CHECK_EQ(p.name, "t");
+  CHECK_EQ(p.max_duration_ms, 3600000);
+  CHECK_EQ(p.end, EndState::hold);
+  REQUIRE(p.step_count == 9);
+  CHECK_EQ(p.steps[0].kind, StepKind::set);
+  CHECK_NEAR(*p.steps[0].v, 5, 1e-6);
+  CHECK_NEAR(*p.steps[0].i, 1.5, 1e-6);
+  CHECK(*p.steps[0].on);
+  CHECK_EQ(p.steps[1].kind, StepKind::ramp);
+  CHECK(!p.steps[1].ramp_i);
+  CHECK_NEAR(p.steps[1].rate, 0.5, 1e-6);
+  CHECK(p.steps[2].ramp_i);
+  CHECK_EQ(p.steps[2].time_ms, 10000);
+  CHECK_EQ(p.steps[3].time_ms, 60000);
+  CHECK_EQ(p.steps[4].cond.what, Quantity::i);
+  CHECK(!p.steps[4].cond.above);
+  CHECK_EQ(p.steps[4].cond.for_ms, 5000);
+  CHECK_EQ(p.steps[4].time_ms, 600000);
+  CHECK_EQ(p.steps[4].on_timeout, OnTimeout::next);
+  CHECK_EQ(p.steps[5].kind, StepKind::repeat);
+  CHECK_EQ(p.steps[5].times, 3);
+  CHECK_EQ(p.steps[5].body, 2);
+  CHECK_EQ(p.steps[7].samples, 4);
+  CHECK_EQ(p.steps[8].time_ms, 500);  // the defaults: 0.5 s, 3 samples
+  CHECK_EQ(p.steps[8].samples, 3);
+  CHECK_EQ(p.abort_if.count, 1);
+  CHECK_EQ(p.abort_if.list[0].what, Quantity::temp);
+  CHECK_EQ(p.stop_if.list[0].what, Quantity::mode);
+  CHECK_EQ(p.stop_if.list[0].mode, OutputMode::cc);
+}
+
+TEST(nested_repeats_are_flattened_with_their_block_lengths) {
+  const std::string j = prog(
+      R"({"set": {"v": 1, "i": 1}},
+         {"repeat": {"times": 2, "steps": [
+            {"repeat": {"times": 3, "steps": [{"hold": {"time_s": 1}}, {"hold": {"time_s": 2}}]}},
+            {"hold": {"time_s": 3}}]}},
+         {"hold": {"time_s": 4}})");
+  Program p;
+  REQUIRE(parse(j.c_str(), p) == 0);
+  REQUIRE(p.step_count == 7);
+  CHECK_EQ(p.steps[1].body, 4);  // inner repeat + 2 holds + hold
+  CHECK_EQ(p.steps[2].body, 2);
+  const ProgramFacts f = program_facts(p);
+  CHECK_EQ(f.min_duration_ms, 2 * (3 * 3000 + 3000) + 4000);
+}
+
+TEST(parse_problems_name_the_place) {
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"ramp": {"v": 2, "rte": 1}})").c_str(), "unknown field \"rte\""));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"ramp": {"v": 2, "rate": 1, "time_s": 2}})").c_str(),
+                    "either rate"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"ramp": {"v": 2, "i": 1, "rate": 1}})").c_str(), "either v or i"));
+  CHECK(has_problem(prog(R"({"set": {"v": "5", "i": 1}})").c_str(), "steps[0].set.v: must be a number, not text"));
+  CHECK(has_problem(prog(R"({"jump": {}})").c_str(), "unknown step"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1}, "hold": {"time_s": 1}})").c_str(), "one field"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"wait_until": {"what": "x", "above": 1, "timeout_s": 1}})").c_str(),
+                    "must be one of v, i"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"wait_until": {"what": "v", "timeout_s": 1}})").c_str(),
+                    "either above or below"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"wait_until": {"what": "mode", "is": "xx", "timeout_s": 1}})").c_str(),
+                    "\"cc\" or \"cv\""));
+  CHECK(has_problem(R"({"format": 2, "name": "t", "max_duration_s": 1, "steps": [{"set": {"v": 1, "i": 1}}]})",
+                    "must be 1"));
+  CHECK(has_problem(R"({"name": "t", "steps": [{"set": {"v": 1, "i": 1}}]})", "max_duration_s: missing"));
+  CHECK(has_problem(R"({"format": 1, "max_duration_s": 1, "steps": []})", "name"));
+  CHECK(has_problem(R"({"format": 1, "name": "t", "max_duration_s": 1, "steps": [}")", "Not valid JSON"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}})", R"("end": "later", )").c_str(), "\"off\" or \"hold\""));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}})", R"("colour": 1, )").c_str(), "unknown field \"colour\""));
+}
+
+// ---- the rules ------------------------------------------------------------------------------------
+
+TEST(the_first_step_sets_v_and_i) {
+  CHECK(has_problem(prog(R"({"set": {"v": 5, "on": true}}, {"hold": {"time_s": 1}})").c_str(), "Step 1 must be a set"));
+  CHECK(has_problem(prog(R"({"hold": {"time_s": 1}})").c_str(), "Step 1 must be a set"));
+}
+
+TEST(numbers_out_of_range_are_refused) {
+  CHECK(has_problem(prog(R"({"set": {"v": -1, "i": 1}})").c_str(), "from 0 to 1000"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"hold": {"time_s": 0}})").c_str(), "time_s must be above 0"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"ramp": {"v": 2, "rate": 0}})").c_str(), "rate must be from 0.000001 to 1000"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"ramp": {"v": 2, "time_s": -3}})").c_str(), "time_s must be above 0"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"wait_until": {"what": "v", "above": 1, "timeout_s": 0}})").c_str(),
+                    "timeout_s"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"wait_until": {"what": "temp", "above": 300, "timeout_s": 5}})").c_str(),
+                    "-40 to 125"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1, "on": true}}, {"measure": {"samples": 51}})").c_str(), "samples"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"repeat": {"times": 0, "steps": [{"hold": {"time_s": 1}}]}})").c_str(),
+                    "times"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}})", R"("abort_if": [{"what": "v", "above": 1, "for_s": 100000}], )").c_str(),
+                    "for_s"));
+  CHECK(has_problem(R"({"format": 1, "name": "t", "max_duration_s": 0.5, "steps": [{"set": {"v": 1, "i": 1}}]})",
+                    "max_duration_s must be"));
+}
+
+TEST(a_set_must_give_something_and_a_measure_needs_the_output_on) {
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"set": {}})").c_str(), "at least one of v, i and on"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"measure": {}})").c_str(), "a measurement needs it on"));
+}
+
+TEST(repeats_nest_at_most_four_deep_and_need_a_step_that_takes_time) {
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}},
+      {"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [
+        {"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [{"hold": {"time_s": 1}}]}}]}}]}}]}}]}})")
+                        .c_str(),
+                    "4 deep"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"repeat": {"times": 5, "steps": [{"set": {"on": true}}]}})").c_str(),
+                    "takes time"));
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"repeat": {"times": 5, "steps": []}})").c_str(), "at least one step"));
+  // Four deep is fine.
+  Program p;
+  CHECK_EQ(parse(prog(R"({"set": {"v": 1, "i": 1}},
+      {"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [
+        {"repeat": {"times": 2, "steps": [{"hold": {"time_s": 1}}]}}]}}]}}]}})")
+                     .c_str(),
+                 p),
+           0u);
+}
+
+TEST(the_result_table_and_the_duration_must_fit) {
+  // 300 rows in all passes.
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1, "on": true}},
+      {"repeat": {"times": 300, "steps": [{"measure": {"settle_s": 0, "samples": 1}}]}})")
+                        .c_str(),
+                    "result rows"));
+  // A ramp from 0 to 10 V at 0.01 V/s takes 1000 s, more than the 60 s allowed.
+  CHECK(has_problem(R"({"format": 1, "name": "t", "max_duration_s": 60,
+      "steps": [{"set": {"v": 0, "i": 1}}, {"ramp": {"v": 10, "rate": 0.01}}]})",
+                    "take at least"));
+}
+
+TEST(the_supply_check_finds_values_above_the_limits_and_the_power_cap) {
+  Program p;
+  REQUIRE(parse(prog(R"({"set": {"v": 5, "i": 1}}, {"ramp": {"v": 50, "rate": 10}}, {"set": {"i": 10}}, {"hold": {"time_s": 1}})")
+                    .c_str(),
+                p) == 0);
+  ProgramProblem pr[4];
+  CHECK_EQ(check_program_supply(p, rd6024_caps(), pr, 4), 0u);
+  SupplyCaps low = rd6024_caps(100.0f);  // 50 V x 1 A = 50 W ok; 50 V x 10 A = 500 W not
+  REQUIRE(check_program_supply(p, low, pr, 4) == 1);
+  CHECK(std::strstr(pr[0].text, "Step 3 (set): 50.0 V x 10.0 A = 500.0 W is above the power limit of 100.0 W") != nullptr);
+  SupplyCaps lowv = rd6024_caps();
+  lowv.v_max = 30;
+  REQUIRE(check_program_supply(p, lowv, pr, 4) >= 1);
+  CHECK(std::strstr(pr[0].text, "Step 2 (ramp): 50.0 V is above the voltage limit of 30.0 V") != nullptr);
+  // The power across a repeat's end back to its start is seen too.
+  Program q;
+  REQUIRE(parse(prog(R"({"set": {"v": 1, "i": 1}},
+      {"repeat": {"times": 2, "steps": [{"set": {"i": 8}}, {"hold": {"time_s": 1}}, {"set": {"v": 20}}, {"hold": {"time_s": 1}}]}})")
+                    .c_str(),
+                q) == 0);
+  // Pass 1: 1 V x 8 A, then 20 V x 8 A = 160 W at step 5; pass 2 starts at 20 V, so step 3 gives
+  // 160 W as well.
+  REQUIRE(check_program_supply(q, rd6024_caps(100.0f), pr, 4) == 2u);
+  CHECK(std::strstr(pr[0].text, "Step 5 (set): 20.0 V x 8.0 A = 160.0 W") != nullptr);
+  CHECK(std::strstr(pr[1].text, "Step 3 (set): 20.0 V x 8.0 A = 160.0 W") != nullptr);
+  const ProgramFacts f = program_facts(q);
+  CHECK_NEAR(f.p_max, 160, 1e-3);
+  CHECK_NEAR(f.v_max, 20, 1e-6);
+}
+
+// ---- builders --------------------------------------------------------------------------------------
+
+TEST(the_builders_make_valid_programs) {
+  Program p;
+  char why[160];
+  REQUIRE(build_soft_start(12, 2, 5000, p, why, sizeof why));
+  CHECK_EQ(p.end, EndState::hold);
+  CHECK_EQ(p.step_count, 2);
+  CHECK_NEAR(*p.steps[0].v, 0, 1e-6);
+  CHECK_EQ(p.steps[1].time_ms, 5000);
+  CHECK_EQ(p.name, "Soft start to 12.0 V");
+  REQUIRE(build_timed_output(5, 1, 600000, p, why, sizeof why));
+  CHECK_EQ(p.end, EndState::off);
+  CHECK_EQ(p.steps[1].time_ms, 600000);
+  CHECK_EQ(p.name, "On for 10 min");
+  CHECK(!build_timed_output(5, 0, 600000, p, why, sizeof why));
+  CHECK(!build_soft_start(12, 2, 0, p, why, sizeof why));
+
+  SweepSpec s;
+  s.from = 0;
+  s.to = 3;
+  s.step = 0.1f;
+  s.limit = 0.05f;
+  REQUIRE(build_sweep(s, p, why, sizeof why));
+  CHECK_EQ(p.step_count, 62);  // 31 points
+  CHECK_NEAR(*p.steps[60].v, 3.0, 1e-6);
+  CHECK_NEAR(*p.steps[2].v, 0.1, 1e-6);
+  CHECK_EQ(p.stop_if.count, 1);
+  CHECK_EQ(p.stop_if.list[0].mode, OutputMode::cc);
+  // A step that does not land on `to`: `to` is the last point.
+  s.to = 1.05f;
+  s.step = 0.5f;
+  REQUIRE(build_sweep(s, p, why, sizeof why));
+  CHECK_EQ(p.step_count, 8);  // 0, 0.5, 1.0, 1.05
+  CHECK_NEAR(*p.steps[6].v, 1.05, 1e-5);
+  // Downwards, a current sweep.
+  SweepSpec c;
+  c.of_i = true;
+  c.from = 1;
+  c.to = 0.2f;
+  c.step = 0.2f;
+  c.limit = 5;
+  c.stop_p_above = 4.0f;
+  REQUIRE(build_sweep(c, p, why, sizeof why));
+  CHECK_EQ(p.step_count, 10);
+  CHECK_NEAR(*p.steps[0].i, 1.0, 1e-6);
+  CHECK_NEAR(*p.steps[0].v, 5.0, 1e-6);
+  CHECK_NEAR(*p.steps[8].i, 0.2, 1e-5);
+  CHECK_EQ(p.stop_if.list[0].mode, OutputMode::cv);
+  CHECK_EQ(p.stop_if.list[1].what, Quantity::p);
+  // Too many points.
+  s.from = 0;
+  s.to = 60;
+  s.step = 0.1f;
+  CHECK(!build_sweep(s, p, why, sizeof why));
+  CHECK(std::strstr(why, "at most 128") != nullptr);
+}
+
+// ---- writing JSON ---------------------------------------------------------------------------------
+
+TEST(a_program_written_as_json_reads_back_the_same) {
+  const std::string j = prog(
+      R"({"set": {"v": 5.123, "i": 0.0105, "on": true}},
+         {"ramp": {"v": 12, "rate": 0.25}},
+         {"ramp": {"i": 2, "time_s": 10.5}},
+         {"wait_until": {"what": "mode", "is": "cv", "for_s": 2, "timeout_s": 60}},
+         {"repeat": {"times": 3, "steps": [{"hold": {"time_s": 1}}, {"repeat": {"times": 2, "steps": [{"measure": {"settle_s": 0.2, "samples": 4}}]}}]}},
+         {"wait_until": {"what": "ah", "above": 0.5, "timeout_s": 60, "on_timeout": "next"}})",
+      R"("end": "hold", "abort_if": [{"what": "temp_int", "above": 60}, {"what": "p", "below": 1, "for_s": 3}], "stop_if": [{"what": "i", "above": 1.5}], )");
+  Program a;
+  REQUIRE(parse(j.c_str(), a) == 0);
+  static char buf[8192];
+  const size_t n = write_program_json(a, buf, sizeof buf);
+  REQUIRE(n > 0);
+  Program b;
+  ProgramProblem pr[4];
+  REQUIRE(parse_program(buf, n, g_tokens, 4096, b, pr, 4) == 0);
+  CHECK_EQ(b.name, a.name);
+  CHECK_EQ(b.end, a.end);
+  CHECK_EQ(b.max_duration_ms, a.max_duration_ms);
+  CHECK_EQ(b.abort_if.count, a.abort_if.count);
+  CHECK_EQ(b.stop_if.count, a.stop_if.count);
+  REQUIRE(b.step_count == a.step_count);
+  for (size_t k = 0; k < a.step_count; ++k) {
+    const Step &x = a.steps[k], &y = b.steps[k];
+    CHECK_EQ(x.kind, y.kind);
+    CHECK_EQ(x.v.has_value(), y.v.has_value());
+    if (x.v && y.v) CHECK_NEAR(*x.v, *y.v, 1e-6);
+    if (x.i && y.i) CHECK_NEAR(*x.i, *y.i, 1e-6);
+    CHECK_EQ(x.on.has_value(), y.on.has_value());
+    CHECK_EQ(x.ramp_i, y.ramp_i);
+    CHECK_NEAR(x.to, y.to, 1e-6);
+    CHECK_NEAR(x.rate, y.rate, 1e-6);
+    CHECK_EQ(x.time_ms, y.time_ms);
+    CHECK_EQ(x.cond.what, y.cond.what);
+    CHECK_EQ(x.cond.for_ms, y.cond.for_ms);
+    CHECK_EQ(x.on_timeout, y.on_timeout);
+    CHECK_EQ(x.times, y.times);
+    CHECK_EQ(x.body, y.body);
+    CHECK_EQ(x.samples, y.samples);
+  }
+  // Too small a buffer: 0, nothing half-written.
+  char small[64];
+  CHECK_EQ(write_program_json(a, small, sizeof small), 0u);
+  // A name with quotes and a newline is escaped.
+  copy_text(a.name, sizeof a.name, "say \"hi\"\n");
+  REQUIRE(write_program_json(a, buf, sizeof buf) > 0);
+  REQUIRE(parse(buf, b) == 0);
+  CHECK_EQ(b.name, "say \"hi\"\n");
+}
+
+// ---- the example programs ------------------------------------------------------------------------
+
+TEST(the_example_programs_are_valid_and_fit_an_rd6024) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  int count = 0;
+  for (const fs::directory_entry& e : fs::directory_iterator(RDC_PROGRAMS_DIR, ec)) {
+    if (e.path().extension() != ".json") continue;
+    std::ifstream in(e.path());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    Program p;
+    ProgramProblem pr[4];
+    const size_t n = parse_program(text.data(), text.size(), g_tokens, 4096, p, pr, 4);
+    if (n > 0) std::printf("    %s: %s\n", e.path().filename().string().c_str(), pr[0].text);
+    CHECK_EQ(n, 0u);
+    // RD6024 with a 100 W input budget (a USB-C PD source, D10).
+    CHECK_EQ(check_program_supply(p, rd6024_caps(100.0f), pr, 4), 0u);
+    ++count;
+  }
+  CHECK(!ec);
+  CHECK(count >= 4);
+  CHECK(count <= 6);
+}
+
+// ---- review fixes -----------------------------------------------------------------------------------
+
+TEST(the_supply_check_uses_the_values_as_rounded_to_the_register_grid) {
+  // 20.006 V x 4.997 A = 99.97 W, but the supply gets 20.01 V x 5.00 A = 100.05 W.
+  Program p;
+  REQUIRE(parse(prog(R"({"set": {"v": 20.006, "i": 4.997, "on": true}}, {"hold": {"time_s": 5}})").c_str(), p) == 0);
+  ProgramProblem pr[2];
+  REQUIRE(check_program_supply(p, rd6024_caps(100.0f), pr, 2) == 1);
+  CHECK(std::strstr(pr[0].text, "20.01 V x 5.0 A = 100.05 W") != nullptr);
+}
+
+TEST(a_ramp_that_does_not_move_is_no_step_that_takes_time) {
+  CHECK(has_problem(prog(R"({"set": {"v": 5, "i": 1}}, {"repeat": {"times": 3, "steps": [{"ramp": {"v": 5, "rate": 1}}]}})").c_str(),
+                    "takes time"));
+  CHECK(has_problem(prog(R"({"set": {"v": 5, "i": 1}}, {"repeat": {"times": 3, "steps": [{"ramp": {"v": 5.001, "time_s": 2}}]}})").c_str(),
+                    "takes time"));
+  // A ramp that moves in one of the passes is fine.
+  Program p;
+  CHECK_EQ(parse(prog(R"({"set": {"v": 5, "i": 1}}, {"repeat": {"times": 3, "steps": [{"ramp": {"v": 6, "rate": 1}}, {"set": {"v": 5}}]}})").c_str(), p), 0u);
+}
+
+TEST(wait_until_for_s_must_be_shorter_than_its_timeout) {
+  CHECK(has_problem(prog(R"({"set": {"v": 1, "i": 1}}, {"wait_until": {"what": "v", "above": 1, "for_s": 10, "timeout_s": 10}})").c_str(),
+                    "for_s must be shorter than timeout_s"));
+}
+
+TEST(null_is_the_same_as_missing) {
+  Program p;
+  CHECK_EQ(parse(prog(R"({"set": {"v": 5, "i": 1, "on": null}}, {"ramp": {"v": 6, "rate": null, "time_s": 2}},
+      {"measure": {"settle_s": null}})", R"("end": null, "notes": null, "abort_if": null, )").c_str(), p), 1u);  // the measure has the output off
+  REQUIRE(p.step_count == 3);
+  CHECK(!p.steps[0].on);
+  CHECK_EQ(p.steps[1].time_ms, 2000);
+  CHECK_EQ(p.steps[2].time_ms, 500);
+  CHECK_EQ(p.end, EndState::off);
+}
+
+TEST(too_long_numbers_and_too_small_rates_get_plain_sentences) {
+  CHECK(has_problem(prog(R"({"set": {"v": 5.0000000000000000000000000000000000000001, "i": 1}})").c_str(), "too many digits"));
+  CHECK(has_problem(prog(R"({"set": {"v": 0, "i": 1}}, {"ramp": {"v": 6, "rate": 1e-46}})").c_str(),
+                    "rate must be from 0.000001 to 1000 per second"));
+  CHECK(has_problem(prog(R"({"set": {"v": 0, "i": 1}}, {"ramp": {"v": 6, "rate": 1e-7}})").c_str(), "rate must be from"));
+}
+
+TEST(small_values_survive_writing_and_reading_back) {
+  Program a;
+  REQUIRE(parse(R"({"format": 1, "name": "t", "max_duration_s": 2595600, "steps": [
+      {"set": {"v": 0, "i": 0.1, "on": true}}, {"ramp": {"v": 0.2, "rate": 0.0000015}}, {"hold": {"time_s": 1234567.891}}]})", a) == 0);
+  static char buf[4096];
+  const size_t n = write_program_json(a, buf, sizeof buf);
+  REQUIRE(n > 0);
+  CHECK(std::strstr(buf, "\"rate\": 1.5e-06") != nullptr);
+  CHECK(std::strstr(buf, "\"i\": 0.1,") != nullptr);  // the shortest text, not 0.100000001
+  Program b;
+  REQUIRE(parse(buf, b) == 0);
+  CHECK_EQ(b.steps[1].rate, a.steps[1].rate);
+  CHECK_EQ(b.steps[2].time_ms, 1234567891);
+}
+
+TEST(builders_and_number_texts_stay_in_range) {
+  Program p;
+  char why[160];
+  CHECK(build_timed_output(5, 1, kMaxStepMs, p, why, sizeof why));  // exactly 30 days
+  CHECK(!build_timed_output(5, 1, kMaxStepMs + 1, p, why, sizeof why));
+  SweepSpec s;
+  s.from = 0;
+  s.to = 1e30f;
+  s.step = 1e-30f;
+  s.limit = 0.1f;
+  CHECK(!build_sweep(s, p, why, sizeof why));
+  s.to = 1000;
+  s.step = 1e-30f;
+  CHECK(!build_sweep(s, p, why, sizeof why));
+  CHECK(std::strstr(why, "at most 128") != nullptr);
+  // Huge numbers and durations in sentences: no overflow.
+  char t[64];
+  TextBuf(t, sizeof t).n(3e38f);
+  CHECK_EQ(t, "3.000e+38");
+  TextBuf(t, sizeof t).n(-1e20f);
+  CHECK_EQ(t, "-1.000e+20");
+  TextBuf(t, sizeof t).dur_ms(INT64_MAX);
+  CHECK(std::strlen(t) > 0);
+}

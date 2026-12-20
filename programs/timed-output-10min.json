@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "5 V for 10 minutes",
+  "notes": "5 V with a 1 A current limit for 10 minutes, then off. The supply holds 5 V / 1 A if the controller stops meanwhile; the output then stays on.",
+  "max_duration_s": 660,
+  "end": "off",
+  "steps": [
+    {"set": {"v": 5, "i": 1, "on": true}},
+    {"hold": {"time_s": 600}}
+  ]
+}

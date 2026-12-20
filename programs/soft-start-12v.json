@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "Soft start to 12 V",
+  "notes": "Switches on at 0 V with a 2 A current limit and raises the voltage to 12 V over 5 s, then leaves the output on (end: hold) and hands it back to manual control. For loads with a large inrush: motors, capacitor banks, lamps.",
+  "max_duration_s": 60,
+  "end": "hold",
+  "steps": [
+    {"set": {"v": 0, "i": 2, "on": true}},
+    {"ramp": {"v": 12, "time_s": 5}}
+  ]
+}

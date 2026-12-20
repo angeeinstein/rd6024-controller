@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "name": "Lowest start voltage",
+  "notes": "Raises the voltage from 0 V at 0.2 V/s (with a 1 A current limit) until the load draws more than 0.2 A: that is where it starts (a motor, a fan, an LED string). The program then ends and the result table holds one row with the voltage it took. The threshold is above 0.15 A because the RD6024 measures current to +-(0.5 % + 50 mA): a smaller one would not be a reliable sign. The ramp writes every 0.5 s in 0.1 V steps and the supply is read 5 times a second, so the value found is up to about 0.2 V above the true one; ramp more slowly for a finer answer.",
+  "max_duration_s": 90,
+  "end": "off",
+  "stop_if": [{"what": "i", "above": 0.2}],
+  "steps": [
+    {"set": {"v": 0, "i": 1, "on": true}},
+    {"ramp": {"v": 12, "rate": 0.2}},
+    {"hold": {"time_s": 2}}
+  ]
+}

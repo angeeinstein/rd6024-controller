@@ -54,6 +54,8 @@ struct LinkSnapshot {
   // when it was never read (or the cache was cleared since).
   std::optional<int64_t> status_read_ms;
   std::optional<int64_t> battery_read_ms;
+  // The temperature group (internal temperature, registers 4..7); only the automation engines use it.
+  std::optional<int64_t> temperature_read_ms;
   // Setpoints or the output changed without a write from the controller since the last tick.
   bool front_panel_change = false;
 };
