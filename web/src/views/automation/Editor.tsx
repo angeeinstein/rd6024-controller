@@ -7,6 +7,7 @@ import { api, ApiError, errorMessage } from '../../api/client';
 import type { Program, RunCheck, Step, StepKind } from '../../api/types';
 import { Icon } from '../../lib/icons';
 import {
+  draftShapeError,
   editable,
   flatten,
   groupProblems,
@@ -32,6 +33,7 @@ import {
   type StepPath,
 } from '../../lib/program';
 import { loadProgram, noteStorage, programSaved } from '../../store/automation';
+import { ErrorBoundary } from '../../ui/ErrorBoundary';
 import { Modal } from '../../ui/Modal';
 import { openOverlay, toast, type Close } from '../../ui/overlay-store';
 import { CheckStart, NOT_A_NUMBER } from './Check';
@@ -39,7 +41,11 @@ import { ConditionFields, ConditionList } from './Conditions';
 import { DurationInput, Field, NumInput, Seg } from './fields';
 
 export function openEditor(o: { program: Program; id: string | null }): void {
-  openOverlay((close) => <Editor initial={editable(o.program)} id={o.id} close={close} />);
+  openOverlay((close) => (
+    <ErrorBoundary>
+      <Editor initial={editable(o.program)} id={o.id} close={close} />
+    </ErrorBoundary>
+  ));
 }
 
 const KINDS: StepKind[] = ['set', 'ramp', 'hold', 'wait_until', 'repeat', 'measure'];
@@ -201,8 +207,9 @@ function Editor({ initial, id, close }: { initial: Program; id: string | null; c
       setJsonError(parsed.error);
       return;
     }
-    if (!Array.isArray(cur.steps) || cur.steps.some((s) => !s || typeof s !== 'object' || Object.keys(s).length !== 1 || !KINDS.includes(Object.keys(s)[0] as StepKind))) {
-      setJsonError('The steps view needs "steps" to be a list of steps, each one of set, ramp, hold, wait_until, repeat or measure. Fix it here, or Check to see what the controller says.');
+    const shape = draftShapeError(cur);
+    if (shape) {
+      setJsonError(`The steps view cannot show this program: ${shape} Fix it here, or Check to see what the controller says.`);
       return;
     }
     setP(editable(cur));

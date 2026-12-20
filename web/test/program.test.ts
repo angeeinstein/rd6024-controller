@@ -14,7 +14,9 @@ import {
   hasNaN,
   rampByRate,
   rampOfI,
+  copyName,
   copyOf,
+  draftShapeError,
   endClass,
   endWords,
   flatten,
@@ -120,6 +122,37 @@ describe('the step tree', () => {
     const long = copyOf({ ...blankProgram(), name: 'é'.repeat(31) });
     expect(new TextEncoder().encode(long.name).length).toBeLessThanOrEqual(63);
     expect(long.name.endsWith('(copy)')).toBe(true);
+  });
+
+  it('copies names of every length up to 63 bytes without hanging (ASCII, 2-, 3- and 4-byte characters)', () => {
+    const enc = new TextEncoder();
+    for (const ch of ['a', 'é', '€', '😀']) {
+      for (let k = 0; k <= 64; k++) {
+        const name = ch.repeat(k);
+        if (enc.encode(name).length > 63) break;
+        const c = copyName(name);
+        expect(enc.encode(c).length).toBeLessThanOrEqual(63);
+        expect(c.endsWith(' (copy)')).toBe(true);
+        expect(c).not.toContain('\uFFFD');
+        // Never cut inside a character: the kept part is a prefix of the name, by code points.
+        const kept = c.endsWith('… (copy)') ? c.slice(0, -'… (copy)'.length) : c.slice(0, -' (copy)'.length);
+        expect(name.startsWith(kept)).toBe(true);
+      }
+    }
+    expect(copyName('a'.repeat(63))).toBe(`${'a'.repeat(53)}… (copy)`);
+  });
+
+  it('refuses drafts the steps view cannot show, also deep inside repeats', () => {
+    const base = { ...blankProgram() } as Record<string, unknown>;
+    expect(draftShapeError(base)).toBeNull();
+    expect(draftShapeError({ ...base, steps: [{ set: null }] })).toMatch(/steps\[0\]\.set must be an object/);
+    expect(draftShapeError({ ...base, steps: [{ ramp: 5 }] })).toMatch(/must be an object/);
+    expect(draftShapeError({ ...base, steps: [{ repeat: { times: 2, steps: [{ hold: [] }] } }] })).toMatch(/steps\[0\]\.repeat\.steps\[0\]\.hold must be an object/);
+    expect(draftShapeError({ ...base, steps: [{ repeat: { times: 2 } }] })).toMatch(/repeat\.steps" must be a list/);
+    expect(draftShapeError({ ...base, steps: [{ jump: {} }] })).toMatch(/not a step kind/);
+    expect(draftShapeError({ ...base, abort_if: [null] })).toMatch(/abort_if/);
+    expect(draftShapeError({ ...base, stop_if: {} })).toMatch(/stop_if/);
+    expect(draftShapeError([])).toMatch(/JSON object/);
   });
 
   it('adds up the time the steps take that it knows', () => {

@@ -453,10 +453,58 @@ export function editable(p: Program): Program {
 
 /** A copy to edit: "(copy)" after the name, within 63 bytes. */
 export function copyOf(p: Program): Program {
-  const enc = new TextEncoder();
-  let name = `${p.name} (copy)`;
-  while (enc.encode(name).length > 63) name = `${p.name.slice(0, Math.max(1, p.name.length - (enc.encode(name).length - 63) - 1))}… (copy)`;
-  return editable({ ...p, name });
+  return editable({ ...p, name: copyName(p.name) });
+}
+
+/** `<name> (copy)` within 63 bytes: the name is shortened one character (code point) at a time,
+    never inside a character, with "…" where it was cut. Always ends: the kept part only shrinks. */
+export function copyName(name: string): string {
+  const fits = (t: string) => new TextEncoder().encode(t).length <= 63;
+  const full = `${name} (copy)`;
+  if (fits(full)) return full;
+  const chars = Array.from(name);
+  for (let keep = chars.length - 1; keep > 0; keep--) {
+    const t = `${chars.slice(0, keep).join('')}… (copy)`;
+    if (fits(t)) return t;
+  }
+  return '… (copy)';
+}
+
+const KIND_NAMES = ['set', 'ramp', 'hold', 'wait_until', 'repeat', 'measure'] as const;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Why a draft from the JSON view cannot be shown as steps, or null when it can: every step is
+    an object with exactly one known kind whose body is an object, a repeat holds a list of such
+    steps, and abort_if / stop_if are lists of objects. The values themselves are the
+    controller's to check. */
+export function draftShapeError(p: unknown): string | null {
+  if (!isObj(p)) return 'The program must be a JSON object.';
+  const steps = (list: unknown, path: string): string | null => {
+    if (!Array.isArray(list)) return `"${path}" must be a list of steps.`;
+    for (let k = 0; k < list.length; k++) {
+      const s: unknown = list[k];
+      const at = `${path}[${k}]`;
+      if (!isObj(s) || Object.keys(s).length !== 1) return `${at} must be an object with one step kind.`;
+      const kind = Object.keys(s)[0];
+      if (!(KIND_NAMES as readonly string[]).includes(kind)) return `${at}: "${kind}" is not a step kind (set, ramp, hold, wait_until, repeat or measure).`;
+      const body = s[kind];
+      if (!isObj(body)) return `${at}.${kind} must be an object.`;
+      if (kind === 'repeat') {
+        const e = steps(body.steps, `${at}.repeat.steps`);
+        if (e) return e;
+      }
+    }
+    return null;
+  };
+  const e = steps(p.steps, 'steps');
+  if (e) return e;
+  for (const key of ['abort_if', 'stop_if'] as const) {
+    const v = p[key];
+    if (v === undefined || v === null) continue;
+    if (!Array.isArray(v) || v.some((c) => !isObj(c))) return `"${key}" must be a list of conditions (objects).`;
+  }
+  return null;
 }
 
 /** A new program: switch on at 5 V / 1 A, hold 10 s, off. */
