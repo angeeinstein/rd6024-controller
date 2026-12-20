@@ -368,7 +368,11 @@ switches the output off, once, then it is disarmed. Conditions (any number, at l
     5 s). The on-since moment is stored as wall-clock time, so it needs the clock set at the save.
   - **A fired off over a reboot:** a record stored while the off was still unconfirmed switches
     the output off at once after the boot (`autooff_fired`), and that off is confirmed as any other
-    (30 s, then STOP is latched).
+    (30 s, then STOP is latched). The record stays until a read shows the output off, also when the
+    controller boots without memory for the watcher: that fallback sends the same off, resends it
+    while the output reads on, latches STOP after 30 s, and erases the record only once the output
+    reads off. Any other record is erased at once in that case, so a later boot with memory does
+    not re-arm an old one.
   - **Decided** after the boot at the watcher's polls, within 60 s, on a status read taken after
     the decision began: it is re-armed only when the record was **watching** (the output on, in
     manual control), the wall clock was set at the save and is set again, the output reads **on**

@@ -283,6 +283,12 @@ struct Service {
     bool run_orphan_stored = false; // a stored run marker, but no memory for the session (refused)
     bool run_orphan_ending = false; // ... its off on the way (g_run_orphan_core)
     bool run_orphan_autooff_off = false; // a fired, unconfirmed auto-off stored, no memory for it
+    // ... its off sent: the record stays until a status read after the confirmed STOP write shows
+    // the output off (as the watcher does in off_sent); STOP latched once after kAutoOffConfirmMs.
+    bool run_orphan_autooff_confirm = false;
+    int64_t run_orphan_autooff_sent_ms = -1;
+    int64_t run_orphan_autooff_done_ms = -1;
+    bool run_orphan_autooff_latched = false;
 };
 
 Service *g_svc = nullptr;
@@ -1778,6 +1784,37 @@ void run_poll_locked(int64_t now, bool status_read) {
         add_event_locked(rdc::EventLevel::info, "autooff_fired",
                          "The auto-off had switched the output off just before the controller restarted, but the "
                          "supply had not confirmed it; the output is switched off again.");
+        s.run_orphan_autooff_confirm = true;
+        s.run_orphan_autooff_sent_ms = now;
+        s.run_orphan_autooff_done_ms = -1;
+        s.run_orphan_autooff_latched = false;
+    }
+    if (s.run_orphan_autooff_confirm) {
+        // As AutoOffWatcher in off_sent: done only once a status read taken after the confirmed STOP
+        // write shows the output off; a read that still shows it on sends the off again. The record
+        // is erased only then.
+        const int64_t st = s.group_read_ms[static_cast<size_t>(GroupId::status)];
+        if (s.sched.stop_pending()) {
+            s.run_orphan_autooff_done_ms = -1;
+        } else if (s.run_orphan_autooff_done_ms < 0) {
+            s.run_orphan_autooff_done_ms = now;
+        } else if (st > s.run_orphan_autooff_done_ms && s.state.output) {
+            if (!*s.state.output) {
+                s.run_orphan_autooff_confirm = false;
+                auto_store_erase_auto_off();
+            } else {
+                stop_write_locked();
+                s.run_orphan_autooff_done_ms = -1;
+            }
+        }
+        if (s.run_orphan_autooff_confirm && !s.run_orphan_autooff_latched &&
+            now - s.run_orphan_autooff_sent_ms >= rdc::AutoOffWatcher::kConfirmMs) {
+            s.run_orphan_autooff_latched = true;
+            g_run_port.latch_stop();
+            add_event_locked(rdc::EventLevel::alarm, "autooff_unconfirmed",
+                             "Auto-off: no confirmed off within 30 s, so STOP is now latched. The supply has not "
+                             "confirmed the off; it is sent again until it reads off.");
+        }
     }
     if (s.run == nullptr) {
         return;
@@ -2500,7 +2537,10 @@ bool psu_service_start(void) {
             // record. One that had fired without its off confirmed still switches the output off.
             s->run_orphan_autooff_off =
                 ao == StoredRecord::valid && a.state == static_cast<uint8_t>(rdc::AutoOffWatcher::State::off_sent);
-            auto_store_erase_auto_off();
+            if (!s->run_orphan_autooff_off) {
+                auto_store_erase_auto_off();
+            } // else kept until the off is read back (run_poll_locked), so a reboot meanwhile still
+              // finds it and switches off again
             ESP_LOGW(TAG, "an auto-off was stored, but there is no memory for the watcher: not armed again");
         }
     }
