@@ -339,6 +339,13 @@ switches the output off, once, then it is disarmed. Conditions (any number, at l
   and on again.
 - Events: `autooff_fired` (info), `autooff_warning`, `autooff_unconfirmed` (alarm).
 
+- **After a controller reboot (D15):** an armed watcher is stored and re-armed after a reboot,
+  but only when the output is still on with the same setpoints as before the reboot; otherwise
+  it is not re-armed and an event says so. The time conditions keep their original moments
+  (`on_for_ms` counts from the stored start, so the time off counts); Ah and Wh continue from
+  the stored count plus the time off at the last current (on the safe side). This is built with
+  the firmware integration; the core watcher here does not store anything yet.
+
 ## The session around a run
 
 `AutomationSession` is to a program or constant power what `ChargeSession` is to a charge, and the

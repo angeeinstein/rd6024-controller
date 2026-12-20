@@ -735,6 +735,7 @@ changing the core.
 | D12 | 2026-12-18 | A charge resumes after a controller reboot only when the gap is known and at most 10 min, the output and setpoints are as the charger left them, the battery voltage is within 5 % of the last reading, and the profile still gives the same plan; otherwise the output goes off with a reason | The supply keeps safe setpoints during a reboot, so a short one should not end a charge; anything that may have changed (another battery, an edited profile, a knob) ends it |
 | D13 | 2026-12-18 | Nickel faster than C/10 always needs the temperature probe; the profile format cannot allow more | A constant current does not stop by itself; the review showed a 1 C charge on the timer alone overheating the model battery |
 | D14 | 2026-12-20 | The supply's own features (automation, recording, extras) come before the benchlink integration; phase 3 moves after phases 4–6 | Owner: benchlink will probably need changes to expose everything the supply offers, so it is easier to do once those features exist |
+| D15 | 2026-12-20 | An armed auto-off (manual mode) is re-armed after a controller reboot, but only when the output is still on with the same setpoints as before; otherwise it is not, and an event says so | Owner: without it a reboot would silently drop "off after 2 h" and leave the output on |
 
 These move to `docs/decisions.md` with the first code.
 
