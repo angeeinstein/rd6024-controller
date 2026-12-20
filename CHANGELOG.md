@@ -118,6 +118,22 @@ turns that section into its notes.
     writes, front-panel changes, lost links and lowered limits;
   - programs are not resumed after a controller reboot: the output goes off instead.
 
+- Automation in the firmware and the web UI (not yet tried on a real supply):
+  - **Automation screen:** quick starts for soft start, timed output and sweeps; constant power;
+    a program library (the five examples built in, up to 32 of your own on the controller's
+    flash) with a step-by-step editor and a JSON view; the running program or constant power with
+    its step, live values, a chart and Stop; sweep results as a table, an X–Y chart and a CSV
+    download; a status-bar chip while a run owns the output.
+  - **Auto-off** for manual mode, also from the Control screen; after a controller reboot it is
+    re-armed only when the output is still on with the same setpoints (D15).
+  - **Firmware:** a run owns the output like a charge (never both at once), with the same
+    safeguards; a run that was in progress at a reboot is not resumed, the output goes off.
+  - New events `program_*`, `power_*` and `autooff_*`.
+  - Changing an auto-off while it watches keeps the time on and the Ah and Wh counted so far.
+- **Request bodies:** every endpoint now refuses JSON nested more than 32 levels deep (400), wants
+  the whole body within 10 s (408), and closes the connection after a refused body, so a
+  stalled or oversized upload cannot hold the web server.
+
 ### Fixed
 - `rd_probe.py`:
   - closed input no longer counts as consent;

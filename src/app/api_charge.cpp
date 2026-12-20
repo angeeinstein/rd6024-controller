@@ -253,7 +253,7 @@ esp_err_t handler_batteries_get(httpd_req_t *req) {
 esp_err_t handler_batteries_post(httpd_req_t *req) {
     cJSON *body = http_read_json(req, HTTP_BODY_MAX);
     if (body == nullptr) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     cJSON *out = nullptr;
     char err[kErrLen] = "";
@@ -270,7 +270,7 @@ esp_err_t handler_battery_put(httpd_req_t *req) {
     }
     cJSON *body = http_read_json(req, HTTP_BODY_MAX);
     if (body == nullptr) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     cJSON *out = nullptr;
     char err[kErrLen] = "";
@@ -410,6 +410,7 @@ struct ChargeJob {
     httpd_req_t *req = nullptr; // the async copy
     ChargeRequest *r = nullptr; // PSRAM
     bool start = false;
+    http_async_token_t *token = nullptr; // cancelled when the client's connection closed
 };
 
 constexpr size_t kJobQueue = 2;
@@ -417,7 +418,12 @@ constexpr uint32_t kWorkerStack = 6144;
 QueueHandle_t g_jobs = nullptr;
 
 void finish_job(ChargeJob *j, int status, cJSON *out, const char *err) {
-    send_status(j->req, status, out, err);
+    if (http_async_token_cancelled(j->token)) {
+        cJSON_Delete(out); // the client is gone: its socket may belong to another client by now
+    } else {
+        send_status(j->req, status, out, err);
+    }
+    http_async_token_release(j->token);
     httpd_req_async_handler_complete(j->req);
     if (j->r != nullptr) {
         j->r->~ChargeRequest();
@@ -462,7 +468,7 @@ bool worker_ready() {
 esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
     cJSON *body = http_read_json(req, HTTP_BODY_MAX);
     if (body == nullptr) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     // ChargeRequest holds a whole Profile (~1 KB): in PSRAM.
     ext_ptr<ChargeRequest> r = ext_new<ChargeRequest>();
@@ -483,7 +489,9 @@ esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
     }
     new (j) ChargeJob();
     j->start = start;
+    j->token = http_async_token_new(req);
     if (httpd_req_async_handler_begin(req, &j->req) != ESP_OK) {
+        http_async_token_release(j->token);
         free(j);
         return http_send_error(req, 503, "The controller is busy. Try again in a moment.");
     }

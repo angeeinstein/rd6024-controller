@@ -24,6 +24,21 @@ function loadProfiles(): unknown[] {
   }
 }
 
+/** The built-in example programs: the files in programs/ at the top of the repository, as the
+    firmware builds them in, with the id "builtin:<file name>". */
+function loadPrograms(): { id: string; program: unknown }[] {
+  const dir = new URL('../../programs/', import.meta.url);
+  try {
+    return readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .sort()
+      .map((f) => ({ id: `builtin:${f.replace(/\.json$/, '')}`, program: JSON.parse(readFileSync(new URL(f, dir), 'utf8')) as unknown }));
+  } catch (e) {
+    console.warn(`mock: the example programs could not be read (${String(e)})`);
+    return [];
+  }
+}
+
 function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const parts: Buffer[] = [];
@@ -80,6 +95,12 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
         host,
       });
       res.statusCode = r.status;
+      if (r.text !== undefined) {
+        // a file (the result CSV): its own Content-Type and Content-Disposition
+        for (const [k, v] of Object.entries(r.headers ?? {})) res.setHeader(k, v);
+        res.end(r.text);
+        return;
+      }
       for (const [k, v] of Object.entries(r.headers ?? {})) res.setHeader(k, v);
       res.setHeader('Content-Type', 'application/json');
       res.end(r.body === undefined ? '' : JSON.stringify(r.body));
@@ -130,7 +151,7 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
 }
 
 export function mockDevicePlugin(): Plugin {
-  const dev = new MockDevice({ profiles: loadProfiles() });
+  const dev = new MockDevice({ profiles: loadProfiles(), programs: loadPrograms() });
   return {
     name: 'rd6024-mock-device',
     configureServer(server) {

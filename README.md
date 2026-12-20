@@ -8,8 +8,9 @@ Status: phase 1 built (firmware, web UI, core library), and battery charging (ph
 top of it: 23 charge profiles, the charge engine, the Battery screen. The core and the web UI are
 tested, the charger in simulation; the firmware builds but has not been started on a board yet.
 The automation engines of phase 4 (programs with ramps, holds, waits, repeats and sweeps;
-constant power; auto-off for manual mode) are built in the core and tested in simulation, with
-example programs in `programs/`; the firmware and the UI do not use them yet.
+constant power; auto-off for manual mode) are built in the core and tested in simulation; the
+firmware runs them through the API (`/api/programs`, `/api/run`, `/api/auto_off`), with the
+example programs in `programs/` built in as the built-in programs.
 Phase 0 measurements are pending. The simulated supply (Settings › Device) can have a resistor or
 a battery as its load, so everything can be tried without hardware.
 
@@ -18,6 +19,6 @@ a battery as its load, so everything can be tried without hardware.
 | Firmware (ESP32-S3, ESP-IDF via PlatformIO) | `platformio.ini`, `src/` | `pio run -e esp32s3` |
 | Portable core (Modbus, models, guard, scheduler) | `src/core/` | `cmake -S test_host -B build/host && cmake --build build/host && ctest --test-dir build/host` |
 | Web UI (React + TypeScript + Vite) | `web/` | `cd web && npm ci && npm test && npm run e2e` |
-| Phase 0 tools (probe, simulator) | `tools/` | `python -m unittest discover -s tools/tests` |
+| Phase 0 tools (probe, simulator), generators | `tools/` | `python -m unittest discover -s tools/tests`, `python tools/gen_profiles.py --check`, `python tools/gen_programs.py --check` |
 
 Plan: [docs/PLAN.md](docs/PLAN.md) · Device API: [docs/spec/api.md](docs/spec/api.md) · Automation: [docs/spec/automation.md](docs/spec/automation.md) · Phase 0 steps: [docs/hardware/phase0.md](docs/hardware/phase0.md) · Releases: [RELEASING.md](RELEASING.md)

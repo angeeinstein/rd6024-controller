@@ -1,7 +1,7 @@
 /* The app's live state: the heartbeat (/api/status), the supply state and events (WebSocket),
    the connection. Components read it with useApp(selector). */
 import { create } from 'zustand';
-import type { Channel, Charge, DevEvent, Status, SupplyState } from '../api/types';
+import type { AutoOff, Channel, Charge, DevEvent, Run, Status, SupplyState } from '../api/types';
 
 /** The connection dot turns "offline" after this long without a good heartbeat (VibraShock). */
 export const OFFLINE_AFTER_MS = 3500;
@@ -48,7 +48,17 @@ export function applyStatus(s: Status, at: number): { reload: boolean } {
   const st = useApp.getState();
   const prev = st.supply;
   const supply: SupplyState | null = prev
-    ? { ...prev, out: s.out, psu: s.psu, owner: s.owner, stop_latched: s.stop_latched, local: s.local, ...(s.charge !== undefined ? { charge: s.charge } : {}) }
+    ? {
+        ...prev,
+        out: s.out,
+        psu: s.psu,
+        owner: s.owner,
+        stop_latched: s.stop_latched,
+        local: s.local,
+        ...(s.charge !== undefined ? { charge: s.charge } : {}),
+        ...(s.run !== undefined ? { run: s.run } : {}),
+        ...(s.auto_off !== undefined ? { auto_off: s.auto_off } : {}),
+      }
     : null;
   const uiHash = st.uiHash ?? s.fw.ui_hash;
   useApp.setState({ status: s, lastOk: at, online: true, supply, uiHash });
@@ -110,6 +120,17 @@ export function setRebooting(on: boolean): void {
     wins over a heartbeat copy up to 1 s old), else the heartbeat's. */
 export function selectCharge(s: Pick<AppStore, 'supply' | 'status'>): Charge | null {
   return s.supply ? (s.supply.charge ?? null) : (s.status?.charge ?? null);
+}
+
+/** The running program or constant power, as for the charge: the WebSocket state wins over the
+    heartbeat copy. */
+export function selectRun(s: Pick<AppStore, 'supply' | 'status'>): Run | null {
+  return s.supply ? (s.supply.run ?? null) : (s.status?.run ?? null);
+}
+
+/** The auto-off watcher; null when the firmware has none (or nothing was received yet). */
+export function selectAutoOff(s: Pick<AppStore, 'supply' | 'status'>): AutoOff | null {
+  return s.supply ? (s.supply.auto_off ?? null) : (s.status?.auto_off ?? null);
 }
 
 /** The values on screen are not current: offline, the supply link is not ok, or Local mode. */

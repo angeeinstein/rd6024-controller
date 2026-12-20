@@ -4,8 +4,9 @@
 //   1. nvs_flash_init      the only step allowed to stop the boot (CLAUDE.md)
 //   2. health              boot counter, reset reason, last crash from the core dump
 //   3. LED                 shows the state from here on
-//   4. file system      /data (LittleFS): the battery library and charge sessions; the charge
-//                          store's worker (NVS saves of a running charge, session histories)
+//   4. file system      /data (LittleFS): the battery library, charge sessions and saved programs;
+//                          the store worker (NVS saves of a running charge, a run's marker and the
+//                          armed auto-off; session histories)
 //   5. psu service         the supply side; never touches the output at boot (PLAN 9.1: a reboot
 //                          never switches a running supply on or off)
 //   6. buttons             STOP works from here on
@@ -28,6 +29,7 @@
 #include "app/led.h"
 #include "app/mem.h"
 #include "app/ota.h"
+#include "app/program_lib.h"
 #include "app/psu_service.h"
 #include "app/web_server.h"
 #include "app/wifi_manager.h"
@@ -124,6 +126,9 @@ extern "C" void app_main(void) {
     }
     if (!battery_lib_start()) {
         printf("main: battery library not available -- continuing\n");
+    }
+    if (!program_lib_start()) {
+        printf("main: saved programs not available -- continuing with the built-in ones\n");
     }
     if (!charge_store_start()) {
         printf("main: charge store not available -- a charge is not kept over a reboot\n");

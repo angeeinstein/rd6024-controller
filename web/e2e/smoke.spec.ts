@@ -77,11 +77,13 @@ for (const theme of THEMES) {
       await expect(page.getByTestId('bat-library')).toBeVisible();
       await expect(page.getByText('Loading…')).toHaveCount(0);
       await shot(page, `${size.name}-${theme}-battery`);
-      for (const t of ['automation', 'files']) {
-        await tab(page, t).click();
-        await expect(page.getByTestId(`placeholder-${t}`)).toBeVisible();
-        await shot(page, `${size.name}-${theme}-${t}`);
-      }
+      await tab(page, 'automation').click();
+      await expect(page.getByTestId('prog-list')).toBeVisible();
+      await expect(page.getByText('Loading…')).toHaveCount(0);
+      await shot(page, `${size.name}-${theme}-automation`);
+      await tab(page, 'files').click();
+      await expect(page.getByTestId('placeholder-files')).toBeVisible();
+      await shot(page, `${size.name}-${theme}-files`);
 
       await tab(page, 'settings').click();
       for (const p of ['supply', 'limits', 'wifi', 'device', 'appearance']) {

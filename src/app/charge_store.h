@@ -31,8 +31,13 @@ enum class StoredSession : uint8_t {
              // larger than this firmware's): it is refused like any other resume
 };
 
-// Creates the worker task. Before it runs, saves are kept and written once it starts.
+// Creates the worker task. Before it runs, saves are kept and written once it starts. The same
+// worker writes the automation records (auto_store.h): it is the firmware's one NVS writer for
+// running engines, so no second task stack in internal RAM is needed.
 bool charge_store_start(void);
+
+// Wakes the worker (auto_store.h hands its records over and calls this).
+void charge_store_wake(void);
 
 // Reads a stored session (boot). `invalid`: why_len bytes of the sentence for the refusal go to
 // why. The blob stays until charge_store_erase() (the refused session's end erases it).

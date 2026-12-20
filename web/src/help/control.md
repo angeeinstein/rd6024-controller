@@ -23,7 +23,8 @@ The Control screen sets the supply’s output by hand and shows what it delivers
 | **Local: front panel in use** (yellow bar) | The controller does not talk to the supply. Tap **Back to remote** when you are done at the supply. |
 | **Over-current protection tripped** (red bar) | The supply switched the output off by itself. Find the cause, then tap **Reset protection**. |
 | **Protection tripped (code unknown)** | The supply reported a protection the controller cannot name yet, most likely over-temperature. Let it cool, check the fan and the vents, then reset. |
-| **Charging · …** in the status bar | A charge owns the output; the chip shows its phase and state of charge. Tap it for the Battery screen; stop the charge there before changing the output here. **Sequence in control** is the same for a sequence. |
+| **Charging · …** in the status bar | A charge owns the output; the chip shows its phase and state of charge. Tap it for the Battery screen; stop the charge there before changing the output here. |
+| **Program · step 4 of 12** or **Constant power · …** in the status bar | A program or constant power owns the output. Tap it for the Automation screen; stop it there (or with STOP) before changing the output here. |
 
 ## The supply's own protection (OVP and OCP)
 
@@ -31,7 +32,11 @@ Under *Protection of the supply*, **OVP** (over-voltage) and **OCP** (over-curre
 
 ## Local mode
 
-While the controller talks to the supply, the supply’s keypad is locked (even its output key). Tap **Local** next to *Setpoints* to stop all traffic: the front panel unlocks within 3 s. Local is not possible while a charge or sequence runs, because it would run unsupervised.
+While the controller talks to the supply, the supply’s keypad is locked (even its output key). Tap **Local** next to *Setpoints* to stop all traffic: the front panel unlocks within 3 s. Local is not possible while a charge, a program or constant power runs, because it would run unsupervised.
+
+## Auto-off
+
+At the bottom of *Setpoints*, **Auto-off** switches the output off once, when a condition you choose is met: after a time on, at a time of day, when the current stays below a value for a while, after a number of Ah or Wh, above a voltage or a probe temperature. Tap **Arm…** to choose the conditions; the line then shows **armed** (waiting for the output to come on), **watching** (with the time on and the Ah and Wh), **paused** (a program, constant power or a charge owns the output) or **switching off…**. After it fired it is **not armed** again, and the output can be switched on as usual. The Automation screen has the same in a card; its help article explains every condition and what happens after a controller restart.
 
 ## The chart
 

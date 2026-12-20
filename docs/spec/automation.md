@@ -18,7 +18,7 @@ Contents: [Files](#files) · [The three engines](#the-three-engines) · [The num
 
 | File | What it is |
 |---|---|
-| `programs/*.json` | Example programs, checked by `test_host/test_program.cpp` (each must be valid and fit an RD6024 with a 100 W budget). |
+| `programs/*.json` | Example programs, checked by `test_host/test_program.cpp` (each must be valid and fit an RD6024 with a 100 W budget), and built into the firmware as the built-in programs (`tools/gen_programs.py` writes `src/core/programs_builtin.inc`; `src/core/program_builtin.h` reads it). |
 | `src/core/program.h` | The program format: `Program`, `Step`, `parse_program()`, `validate_program()` (the one authoritative check), `check_program_supply()`, `write_program_json()`, the builders, the result table. |
 | `src/core/sequencer.h` | The program runner. |
 | `src/core/regulator.h` | Constant power. |
@@ -227,9 +227,14 @@ as the event's text). Numbers are written as the code writes them ("60.0 °C", "
 | `reboot` | aborted | "A program ("Burn-in") was running when the controller restarted. Runs do not resume after a restart; the output is switched off." | off |
 
 For constant power the sentences say "constant power stopped" instead of "the program stopped".
-Events: `program_started`, `program_info`, `program_warning`, `program_done` (info),
-`program_aborted` (a warning for `stop`, else an alarm), `setpoint_refused` (warning),
-`program_off_unconfirmed` and `program_resume_refused` (alarms).
+Events: `program_started`, `program_info`, `program_warning`, `program_step`, `program_done`
+(info), `program_aborted` (a warning for `stop`, else an alarm), `setpoint_refused` (warning),
+`program_off_unconfirmed` and `program_resume_refused` (alarms); for constant power the same
+with `power_` (`power_started`, `power_done`, ...). `program_step` is a note for a measure row
+("Step 2: row 1, 2.950 V and 0.210 A (0.620 W) at 2.95 V and 0.4 A set.") or the start of a
+repeat pass ("Step 2 (repeat): pass 3 of 10."), **at most one every 30 s**: a sweep or a burn-in
+with thousands of passes must not push everything else out of the event ring (128 events); the
+status and the result table hold every row and pass.
 
 ## Builders: the short programs
 
@@ -322,7 +327,9 @@ switches the output off, once, then it is disarmed. Conditions (any number, at l
 | `on_for_ms` (1 s to 30 days) | the output on this long: the timed output in manual mode | "The output was on for 10 min, the time set; the output was switched off." |
 
 - **Counting** starts at the first reading that shows the output on (or when armed while it is on),
-  and ends when it goes off; the next "on" starts from zero.
+  and ends when it goes off; the next "on" starts from zero. Arming again while it watches changes
+  only the conditions: the time on, Ah and Wh go on (an "off after 2 h" set again after 1 h 50 min
+  switches off 10 minutes later).
 - **Missing data never fires a condition by itself.** Current, voltage and temperature decide only
   on fresh readings; a gap of more than 3 s starts the `for` time of `i_below` again; Ah and Wh
   bridge up to 10 s with the higher sample and count nothing across a longer gap (`missed_ms`
@@ -340,14 +347,35 @@ switches the output off, once, then it is disarmed. Conditions (any number, at l
 - **Only in manual control:** while a program, constant power or a charge owns the output, the
   watcher pauses (they have their own conditions), and counts from zero once the output is manual
   and on again.
-- Events: `autooff_fired` (info), `autooff_warning`, `autooff_unconfirmed` (alarm).
+- Events: `autooff_fired` (info), `autooff_warning`, `autooff_unconfirmed` (alarm),
+  `autooff_rearmed` (info), `autooff_not_rearmed` (warning).
 
 - **After a controller reboot (D15):** an armed watcher is stored and re-armed after a reboot,
   but only when the output is still on with the same setpoints as before the reboot; otherwise
   it is not re-armed and an event says so. The time conditions keep their original moments
   (`on_for_ms` counts from the stored start, so the time off counts); Ah and Wh continue from
-  the stored count plus the time off at the last current (on the safe side). This is built with
-  the firmware integration; the core watcher here does not store anything yet.
+  the stored count plus the time off at the last current and voltage (on the safe side: a limit
+  fires early rather than late). In detail (`AutoOffSaved`, `save_due()`, `stored()`, tested in
+  `test_host/test_auto_off.cpp`):
+  - **Stored** (NVS `auto/auto_off`, one blob with a CRC): on every change of the state, the
+    configuration or the setpoints read (more than half a register step), and every 60 s while
+    watching (Ah and Wh move), but not for the setpoint changes of an engine while the watcher is
+    paused. Kept while a fired auto-off's off is not confirmed yet, erased once it is disarmed or
+    its off is confirmed; marked saved only once NVS has it (a failed write is tried again after
+    5 s). The on-since moment is stored as wall-clock time, so it needs the clock set at the save.
+  - **A fired off over a reboot:** a record stored while the off was still unconfirmed switches
+    the output off at once after the boot (`autooff_fired`), and that off is confirmed as any other
+    (30 s, then STOP is latched).
+  - **Decided** after the boot at the watcher's polls, within 60 s, on a status read taken after
+    the decision began: it is re-armed only when the record was **watching** (the output on, in
+    manual control), the wall clock was set at the save and is set again, the output reads **on**
+    in manual control, and **V set and I set are the stored ones within 1.5 register steps**. A
+    clock time that passed while the controller was off fires at once after the re-arm.
+  - **Otherwise** `autooff_not_rearmed` says why: the record could not be read; the output was
+    off or not in manual control at the restart; the clock was not set before the restart, or not
+    within 60 s after it; no reading of the supply within 60 s; a program, constant power or a
+    charge controls the output; the output is off now; the setpoints changed (with both pairs).
+  - `rearmed` (in the API) is true from the re-arm until it fires or is changed.
 
 ## The session around a run
 
@@ -405,7 +433,7 @@ within the limits and the power cap. What that means for each engine:
 | `abort_if`, `max_duration` | — | Not watched. A program whose safety depends on an `abort_if` (a temperature) must have setpoints that are safe without it, or the device's own protection. |
 | Constant power, V mode | the last V set and I set = `i_max` | Power at most V × `i_max` ≤ `v_max` × `i_max`, which was checked against the power cap. On a resistor it stays at the target; a lamp likewise; a Peltier element's back-EMF changes slowly, so its power drifts, bounded by `i_max`. |
 | Constant power, I mode | V set = `v_max`, the last I set | Power at most `v_max` × I. |
-| Auto-off | — | Nothing switches off: auto-off is a convenience, not a limit. The setpoints and the supply's own OVP/OCP are the limits. The watcher is not stored, so it is not armed again after a reboot. |
+| Auto-off | — | Nothing switches off while the controller is down: auto-off is a convenience, not a limit. The setpoints and the supply's own OVP/OCP are the limits. After a reboot it is armed again only as D15 allows (above). |
 
 On a reboot, a stored marker always switches the output off (above); with the controller dead, only
 the setpoints and the supply's protection limit what happens.
@@ -440,3 +468,8 @@ loss, failed and refused writes, the read-back, the reboot refusal and auto-off.
   the remedy if it does.
 - Real lamps, Peltier elements and LEDs (the models are simplified), and the probe and internal
   temperature registers on the owner's unit.
+- The firmware around the engines (`src/app/psu_service.cpp`, `api_run.cpp`, `program_lib.cpp`,
+  `auto_store.cpp`) builds but has not run on a board: a run in the psu task next to the charge
+  session (one owner at a time), the run marker and the auto-off record in NVS (written by the
+  store worker), the reboot refusal and the D15 re-arm after a real restart, the programs library
+  on LittleFS, the check/start worker and the CSV download.

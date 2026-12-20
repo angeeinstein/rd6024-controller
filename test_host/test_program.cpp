@@ -8,6 +8,7 @@
 #include <string>
 
 #include "program.h"
+#include "program_builtin.h"
 #include "rd_models.h"
 #include "testing.h"
 #include "text_buf.h"
@@ -452,4 +453,64 @@ TEST(builders_and_number_texts_stay_in_range) {
   CHECK_EQ(t, "-1.000e+20");
   TextBuf(t, sizeof t).dur_ms(INT64_MAX);
   CHECK(std::strlen(t) > 0);
+}
+
+// ---- conditions alone (constant power's abort_if) -------------------------------------------------
+
+TEST(a_list_of_conditions_reads_alone_with_the_program_rules) {
+  ConditionList l;
+  ProgramProblem pr[4];
+  const char* ok = R"([{"what": "temp", "above": 60}, {"what": "i", "below": 0.2, "for_s": 5}, {"what": "mode", "is": "cc"}])";
+  REQUIRE(parse_conditions(ok, std::strlen(ok), g_tokens, 4096, "power.abort_if", l, pr, 4) == 0);
+  CHECK_EQ(l.count, 3);
+  CHECK(l.list[0].what == Quantity::temp && l.list[0].above && l.list[0].value == 60.0f);
+  CHECK(l.list[1].what == Quantity::i && !l.list[1].above && l.list[1].for_ms == 5000);
+  CHECK(l.list[2].what == Quantity::mode && l.list[2].mode == OutputMode::cc);
+  const char* bad = R"([{"what": "x", "above": 1}, {"what": "v", "above": 1, "below": 2}, {"what": "v", "above": 1, "typo": 1}])";
+  const size_t n = parse_conditions(bad, std::strlen(bad), g_tokens, 4096, "power.abort_if", l, pr, 4);
+  CHECK_EQ(n, 3u);
+  CHECK_EQ(pr[0].text, "power.abort_if[0].what: must be one of v, i, p, temp, temp_int, ah, wh, mode.");
+  CHECK_EQ(pr[1].text, "power.abort_if[1]: give either above or below.");
+  CHECK_EQ(pr[2].text, "power.abort_if[2]: unknown field \"typo\".");
+  const char* not_list = R"({"what": "v"})";
+  CHECK_EQ(parse_conditions(not_list, std::strlen(not_list), g_tokens, 4096, "power.abort_if", l, pr, 4), 1u);
+  CHECK(std::strstr(pr[0].text, "must be a list") != nullptr);
+  CHECK_EQ(parse_conditions("[1,", 3, g_tokens, 4096, "power.abort_if", l, pr, 4), 1u);
+  CHECK(std::strstr(pr[0].text, "power.abort_if: not valid JSON") != nullptr);
+}
+
+// ---- the built-in examples (programs_builtin.inc, tools/gen_programs.py) ---------------------------
+
+TEST(every_built_in_program_parses_validates_and_fits_an_rd6024) {
+  namespace fs = std::filesystem;
+  const size_t n = builtin_program_count();
+  CHECK(n >= 4);
+  size_t files = 0;
+  std::error_code ec;
+  for (const fs::directory_entry& e : fs::directory_iterator(RDC_PROGRAMS_DIR, ec))
+    if (e.path().extension() == ".json") ++files;
+  CHECK_EQ(n, files);  // every file is built in (gen_programs.py --check: the text is current)
+  for (size_t k = 0; k < n; ++k) {
+    size_t len = 0;
+    const char* text = builtin_program_json(k, &len);
+    REQUIRE(text != nullptr);
+    CHECK_EQ(len, std::strlen(text));
+    if (k > 0) CHECK(std::strcmp(builtin_program_id(k - 1), builtin_program_id(k)) < 0);  // sorted
+    CHECK_EQ(find_builtin_program(builtin_program_id(k)), static_cast<int>(k));
+    // The same text as the file.
+    std::ifstream in(std::string(RDC_PROGRAMS_DIR) + "/" + builtin_program_id(k) + ".json");
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string file = ss.str();
+    for (size_t at; (at = file.find("\r\n")) != std::string::npos;) file.erase(at, 1);
+    CHECK(file == text);
+    Program p;
+    ProgramProblem pr[4];
+    const size_t problems = parse_program(text, len, g_tokens, 4096, p, pr, 4);
+    if (problems > 0) std::printf("    %s: %s\n", builtin_program_id(k), pr[0].text);
+    CHECK_EQ(problems, 0u);
+    CHECK_EQ(check_program_supply(p, rd6024_caps(100.0f), pr, 4), 0u);
+  }
+  CHECK_EQ(find_builtin_program("no-such-program"), -1);
+  CHECK(builtin_program_json(n, nullptr) == nullptr);
 }

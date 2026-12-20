@@ -1,6 +1,7 @@
 /* The app shell: status bar, banners, tabs (top on a desktop, bottom on a phone), the screen,
    and the dialogs and toasts above everything. */
 import { lazy, Suspense, useEffect } from 'react';
+import { QUIET_EVENTS } from './api/types';
 import { Icon, type IconName } from './lib/icons';
 import { onDeviceEvent } from './store/app';
 import { navigate, useRoute, type Tab } from './store/route';
@@ -13,6 +14,7 @@ import { ControlView } from './views/Control';
 const SettingsView = lazy(() => import('./views/settings/Settings'));
 const PlaceholderView = lazy(() => import('./views/Placeholder'));
 const BatteryView = lazy(() => import('./views/battery/Battery'));
+const AutomationView = lazy(() => import('./views/automation/Automation'));
 
 const TAB_INFO: Record<Tab, { label: string; icon: IconName }> = {
   control: { label: 'Control', icon: 'control' },
@@ -42,6 +44,7 @@ function Screen() {
   if (tab === 'control') return <ControlView />;
   if (tab === 'settings') return <SettingsView />;
   if (tab === 'battery') return <BatteryView />;
+  if (tab === 'automation') return <AutomationView />;
   return <PlaceholderView tab={tab} />;
 }
 
@@ -53,8 +56,9 @@ export function App() {
   useEffect(
     () =>
       onDeviceEvent((e) => {
-        // a new internal resistance is shown in the running charge; no toast for it
-        if (e.name === 'charge_ir') return;
+        // a new internal resistance is shown in the running charge, a measured point or a repeat
+        // pass in the running program: no toast for them
+        if (e.name === 'charge_ir' || QUIET_EVENTS.includes(e.name)) return;
         toast(e.text, e.level === 'alarm' ? 'alarm' : e.level === 'warning' ? 'warn' : 'info');
       }),
     [],

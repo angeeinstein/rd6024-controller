@@ -34,6 +34,7 @@ sources of lessons, not templates to copy.
 ```bash
 python -m unittest discover -s tools/tests -v        # tools: probe, simulator, embed script, profiles
 python tools/gen_profiles.py --check                 # charge profiles valid and built in
+python tools/gen_programs.py --check                 # example programs built in
 ```
 
 ```bash

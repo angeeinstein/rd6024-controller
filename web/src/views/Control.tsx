@@ -7,7 +7,8 @@ import { ChartPanel } from '../chart/ChartPanel';
 import { DASH, fmt, fmtDuration, fmtU, isNum, powerDigits } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { modelInfo } from '../lib/models';
-import { applyState, isStale, useApp } from '../store/app';
+import { applyState, isStale, selectAutoOff, useApp } from '../store/app';
+import { AUTO_OFF_PILL, AUTO_OFF_STATE, autoOffSentence, OFF_SENT_TEXT } from '../lib/autooff';
 import { devNow } from '../store/clock';
 import { confirmDialog } from '../ui/dialogs';
 import { HelpButton } from '../ui/HelpButton';
@@ -256,7 +257,37 @@ function SetpointCard() {
         </div>
       </div>
       <Presets disabled={blocked} />
+      <AutoOffLine />
     </section>
+  );
+}
+
+/** Auto-off for manual mode (the Automation screen has the whole card): its state in one line,
+    and the dialog to arm, change or disarm it. The dialog is loaded when it is first opened. */
+function AutoOffLine() {
+  const a = useApp(selectAutoOff);
+  const stale = useApp(isStale);
+  if (!a) return null;
+  const armed = a.state !== 'disarmed';
+  const open = () =>
+    void import('./automation/AutoOff').then(
+      (m) => m.openAutoOffDialog(),
+      () => toast('The auto-off settings could not be loaded. Reload the page and try again.', 'err'),
+    );
+  return (
+    <div className={`aoline${stale ? ' ao-stale' : ''}`} data-testid="ctl-autooff" title={stale ? 'Not current: the last state received.' : undefined}>
+      <span className="label">Auto-off</span>
+      <div className="aoline-row">
+        <span className={`pill ${AUTO_OFF_PILL[a.state]}`} data-testid="ctl-autooff-state">
+          {AUTO_OFF_STATE[a.state]}
+        </span>
+        <span className="small aoline-text">{a.state === 'off_sent' ? OFF_SENT_TEXT : armed ? (a.state === 'watching' || a.state === 'paused' ? a.text : autoOffSentence(a.config)) : 'Switches the output off once, when a condition is met: a time, a low current, Ah or Wh, a voltage, the probe.'}</span>
+        <button className="btn sm" onClick={open} disabled={a.state === 'off_sent'} data-testid="ctl-autooff-open">
+          {armed ? 'Change…' : 'Arm…'}
+        </button>
+      </div>
+      {a.rearmed ? <span className="muted small">Armed again after a controller restart (the output was still on with the same setpoints).</span> : null}
+    </div>
   );
 }
 

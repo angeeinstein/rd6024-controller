@@ -1,10 +1,13 @@
 #include "http_util.h"
 
 #include <ctype.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "admin.h"
+#include "esp_timer.h"
+#include "json_depth.h"
 #include "mem.h"
 
 const char *http_status_line(int status) {
@@ -69,38 +72,59 @@ esp_err_t http_send_ok(httpd_req_t *req) {
     return http_send_json(req, 200, "{\"ok\":true}", 0);
 }
 
+// A refused body: the answer goes out with "Connection: close", and the caller returns ESP_FAIL,
+// so httpd closes the socket instead of reading (draining) the rest of the body first. A client
+// that announced 1 GB, or sends one byte every few seconds, cannot hold the single httpd task (and
+// with it network STOP) for longer than the deadline.
+static void refuse_body(httpd_req_t *req, int status, const char *msg) {
+    httpd_resp_set_hdr(req, "Connection", "close");
+    http_send_error(req, status, msg);
+}
+
 char *http_read_body(httpd_req_t *req, size_t max) {
     size_t total = req->content_len;
     if (total > max) {
-        http_send_error(req, 413, "The request is too large.");
+        refuse_body(req, 413, "The request is too large.");
         return NULL;
     }
     char *buf = mem_alloc_ext(total + 1);
     if (buf == NULL) {
-        http_send_error(req, 500, "Out of memory.");
+        refuse_body(req, 500, "Out of memory.");
         return NULL;
     }
+    const int64_t deadline_us = esp_timer_get_time() + (int64_t)HTTP_BODY_DEADLINE_MS * 1000;
     size_t got = 0;
     while (got < total) {
+        if (esp_timer_get_time() > deadline_us) {
+            free(buf);
+            refuse_body(req, 408, "The request body did not arrive in time.");
+            return NULL;
+        }
         int r = httpd_req_recv(req, buf + got, total - got);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) {
-            // Give up at once: these bodies are small JSON objects that arrive in one or two
-            // packets, so one receive timeout (httpd's recv_wait_timeout) is already abnormal.
-            // Retrying would let one stalled client block the single httpd task, and with it
-            // every other request and both network STOP paths. (The OTA upload has its own
-            // bounded retry count.)
+            // Give up at once: these bodies are JSON objects that arrive in a few packets, so one
+            // receive timeout (httpd's recv_wait_timeout) is already abnormal. Retrying would let
+            // one stalled client block the single httpd task, and with it every other request and
+            // both network STOP paths. (The OTA upload has its own bounded retry count.)
             free(buf);
-            http_send_error(req, 408, "The request body did not arrive in time.");
+            refuse_body(req, 408, "The request body did not arrive in time.");
             return NULL;
         }
         if (r <= 0) {
             free(buf);
-            http_send_error(req, 400, "The request body could not be read.");
+            refuse_body(req, 400, "The request body could not be read.");
             return NULL;
         }
         got += (size_t)r;
     }
     buf[got] = '\0';
+    // cJSON recurses once per level (about 64 bytes of stack): a deep body would overflow the httpd
+    // task's stack before any check of its content. Measured first (core/json_depth.h).
+    if (rdc_json_depth(buf, got) > RDC_JSON_MAX_DEPTH) {
+        free(buf);
+        refuse_body(req, 400, "The request nests lists or objects more than 32 levels deep.");
+        return NULL;
+    }
     return buf;
 }
 
@@ -113,7 +137,7 @@ cJSON *http_read_json(httpd_req_t *req, size_t max) {
     free(body);
     if (!cJSON_IsObject(o)) {
         cJSON_Delete(o);
-        http_send_error(req, 400, "The request body is not a JSON object.");
+        refuse_body(req, 400, "The request body is not a JSON object.");
         return NULL;
     }
     return o;
@@ -163,4 +187,50 @@ bool http_query_str(httpd_req_t *req, const char *key, char *out, size_t len) {
 
 int http_chunk_writer(void *ctx, const char *data, size_t len) {
     return httpd_resp_send_chunk((httpd_req_t *)ctx, data, (ssize_t)len) == ESP_OK ? 0 : -1;
+}
+
+// ---- async answers ---------------------------------------------------------------------------------
+
+struct http_async_token {
+    atomic_bool cancelled;
+    atomic_int refs; // the connection's and the worker's
+};
+
+static void token_drop(http_async_token_t *t) {
+    if (atomic_fetch_sub(&t->refs, 1) == 1) {
+        free(t);
+    }
+}
+
+// httpd's free function of the session context: the connection is gone (or a newer token took its
+// place, once this request was answered).
+static void token_connection_closed(void *ctx) {
+    http_async_token_t *t = (http_async_token_t *)ctx;
+    atomic_store(&t->cancelled, true);
+    token_drop(t);
+}
+
+http_async_token_t *http_async_token_new(httpd_req_t *req) {
+    const int fd = httpd_req_to_sockfd(req);
+    if (fd < 0) {
+        return NULL;
+    }
+    http_async_token_t *t = malloc(sizeof(*t));
+    if (t == NULL) {
+        return NULL;
+    }
+    atomic_init(&t->cancelled, false);
+    atomic_init(&t->refs, 2);
+    httpd_sess_set_ctx(req->handle, fd, t, token_connection_closed);
+    return t;
+}
+
+bool http_async_token_cancelled(http_async_token_t *t) {
+    return t != NULL && atomic_load(&t->cancelled);
+}
+
+void http_async_token_release(http_async_token_t *t) {
+    if (t != NULL) {
+        token_drop(t);
+    }
 }

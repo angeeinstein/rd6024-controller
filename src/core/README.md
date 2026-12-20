@@ -54,6 +54,7 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `json_reader` | A JSON reader without heap (tokens in caller memory), for programs |
 | `automation` | What the automation engines share: the reading, conditions, Ah/Wh counting, the checks every tick, ends and status |
 | `program` | The program format (docs/spec/automation.md): parse, validate, check against the supply, write JSON, builders, result table |
+| `program_builtin` | The example programs of `programs/`, embedded as text (`programs_builtin.inc`, written by `tools/gen_programs.py`) |
 | `sequencer` | The program runner |
 | `regulator` | Constant power |
 | `auto_off` | The auto-off watcher for manual mode |
@@ -362,18 +363,24 @@ The reference is `docs/spec/automation.md`. In short:
   repeat is followed by its block of `body` steps), `parse_program(json, len, tokens, max, out,
   problems, max)`, `validate_program()`, `check_program_supply(p, caps)`, `program_facts()`,
   `write_program_json()`, `build_soft_start()`, `build_timed_output()`, `build_sweep(SweepSpec)`,
-  `ResultTable` (256 rows).
+  `ResultTable` (256 rows); `parse_conditions()` reads a list of conditions alone (constant power's
+  `abort_if`) with the same rules and sentences.
+- `builtin_program_count()`, `builtin_program_id(k)`, `builtin_program_json(k, &len)`,
+  `find_builtin_program(id)`: the examples of `programs/` (test_program parses and validates each).
 - `Sequencer`: `start(now, program, caps)`, `tick(reading, write_ready)`, `stop()`, `abort()`.
 - `Regulator`: `validate_regulator(config, caps)`, `start()`, `tick()`, `stop()`, `abort()`.
 - `AutoOffWatcher`: `arm(config, unix_now, caps, why, len)`, `disarm()`, `poll(port, snapshot,
-  manual, status_read)`.
+  manual, status_read)`. Over a reboot (D15): `save_due(now)`, `save(now, unix_now)` (an
+  `AutoOffSaved`, a trivially copyable blob), `mark_saved(now)`; at boot `stored(saved?)`, decided at
+  the polls within 60 s (`restore_pending()`, `rearmed()`).
 - `AutomationSession`: `check_program()` / `check_regulator()`, `start_program()` /
   `start_regulator()` (the caller refuses while `owns_output()` or the guard's owner is not manual,
   then takes the output for `Source::sequence`, and gives it back on a refusal unless the result
   is `busy`), modes `idle → running → ending | finishing ("end": "hold", owned until the last
   setpoints are read back) → idle`, `stored(marker?)`
   at boot (always refused, output off), `poll(port, snapshot, owner_is_sequence, status_read)`,
-  `write_failed()`, `abort()`. `AutoPort : OutputPort` adds `probe_fast()`, `save_marker()`,
+  `write_failed()`, `abort()`. Events `program_*`, or `power_*` for constant power; `program_step`
+  (a measure row, a repeat pass) at most every 30 s. `AutoPort : OutputPort` adds `probe_fast()`, `save_marker()`,
   `marker_committed()`, `erase_marker()`. Sizes (64-bit host): `Program` about 19 KB, the session
   with both engines and the table about 35 KB; the firmware keeps it in PSRAM.
 

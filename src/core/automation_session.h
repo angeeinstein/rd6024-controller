@@ -21,6 +21,9 @@
 //    the output stays owned until they are read back (nothing outstanding, the read-back matches),
 //    then it goes back to manual. A refused or failed last write, a mismatch, or no read-back
 //    within 30 s ends it as aborted (external) with the STOP-write end instead.
+//  - Events: program_started, program_info, program_warning, program_step, program_done,
+//    program_aborted, program_off_unconfirmed, program_resume_refused; for constant power the
+//    same with power_ (power_started, ...). setpoint_refused is the guard's, for both.
 //  - Stored: a small marker (AutoMarker) is saved before the first "on" (the first command waits
 //    for the commit, at most 2 s). After a reboot a stored marker is refused, never resumed: an
 //    alarm, the output off (owned until read back), then the marker is erased.
@@ -80,6 +83,10 @@ class AutomationSession {
   static constexpr int64_t kTickLateMs = 250;  // tick without a status read after this
   static constexpr int64_t kEndConfirmMs = SessionCore::kEndConfirmMs;
   static constexpr int64_t kCommitWaitMs = SessionCore::kCommitWaitMs;
+  // program_step events (a measure row, a repeat pass) at most this often: a sweep or a burn-in of
+  // thousands of passes must not push everything else out of the event ring. The status and the
+  // result table hold every row and pass; the event is a note now and then.
+  static constexpr int64_t kStepEventGapMs = 30000;
 
   // The checks before a start (nothing starts): the supply answers and a fresh reading exists,
   // the output is off, Local mode is off; the program is valid (validate_program) and fits the
@@ -131,10 +138,11 @@ class AutomationSession {
   AutoCommand engine_stop(int64_t now);
   AutoCommand engine_abort(int64_t now, AutoEnd reason, const char* text);
   void apply(AutoPort& port, const AutoCommand& c, int64_t now, int depth = 0);
-  void events(AutoPort& port, const AutoCommand& c);
+  void events(AutoPort& port, const AutoCommand& c, int64_t now);
   void release(AutoPort& port);
   void refuse(AutoPort& port, int64_t now);
   void poll_finishing(AutoPort& port, const LinkSnapshot& snap, bool owner);
+  const char* event_name(int which) const;
 
   Sequencer seq_;
   Regulator reg_;
@@ -146,6 +154,7 @@ class AutomationSession {
   int64_t last_tick_ms_ = -1;
   int64_t last_write_ms_ = -1;
   int64_t finishing_since_ = 0;
+  int64_t last_step_event_ms_ = -1;
   bool refused_ = false;  // the last run is a refused one (after a reboot)
   AutoStatus refused_status_;
   SessionCore core_{"program_off_unconfirmed"};

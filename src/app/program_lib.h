@@ -1,0 +1,73 @@
+#pragma once
+
+// The programs library (C++ only; docs/spec/api.md "Programs"):
+//   /data/programs/index.json      {"format": 1, "next_id": 4}
+//   /data/programs/p<n>.json       {"format": 1, "id": "p3", "created_utc": ..., "program": <program>}
+// At most 32 saved programs, each at most 32 KB of JSON; ids "p1", "p2", ... are never reused
+// (next_id only grows, and the highest id on the flash counts too). Every write replaces a whole
+// file atomically (fs_write_atomic). The stored <program> is the one the core wrote back
+// (write_program_json: every default filled in) plus the person's "notes".
+//
+// The built-in examples (programs/*.json, core/program_builtin.h) come first, as
+// "builtin:<file name>"; they cannot be changed or deleted.
+//
+// Loading is lenient: a file this firmware cannot read or validate is renamed to p<n>.bad.json
+// (kept for a person to look at; its id stays used) and a warning says so; a file of a newer
+// format is left alone and not listed.
+//
+// Program validation is the core's (parse_program, validate_program): the one authoritative check.
+//
+// Thread safety: every function takes the library's own mutex. Lock order: the library mutex may
+// be held while the psu service's mutex is taken (psu_run_program_busy), never the other way round.
+// Called from the httpd task (its stack is in internal RAM: LittleFS reads and writes need that).
+
+#include <cstddef>
+#include <cstdint>
+
+#include "cJSON.h"
+#include "program.h"
+#include "psu_service.h"
+
+constexpr size_t kMaxSavedPrograms = 32;
+constexpr size_t kProgramMaxBytes = 32 * 1024;
+constexpr size_t kProgramIdSize = 48; // "p123" or "builtin:<file name>"
+constexpr const char *kBuiltinPrefix = "builtin:";
+// The JSON reader's tokens: a value takes at least 2 bytes ("1,"), so len / 2 + a few is enough for
+// any text; 8192 tokens (160 KB of PSRAM, for the time of one parse) is far more than a program of
+// 256 steps needs (about 12 per step), so a longer text is refused as too large rather than read.
+constexpr size_t kProgramMaxTokens = 8192;
+
+// Problems of a program, as the core writes them (sentences, the JSON path first).
+struct ProgramProblems {
+    static constexpr size_t kMax = 16; // listed; `count` may be higher
+    size_t count = 0;
+    rdc::ProgramProblem list[kMax];
+};
+
+// Parses and validates `json` with the core (the JSON reader's tokens in PSRAM). Returns the number
+// of problems (0: `out` is a valid program). Without memory: one problem saying so.
+size_t program_parse(const char *json, size_t len, rdc::Program &out, ProgramProblems &problems);
+// A sentence for {"error"}: the first problem, and how many more there are.
+void program_problems_sentence(const ProgramProblems &problems, char *out, size_t len);
+// The problems as a JSON list of sentences.
+cJSON *program_problems_json(const ProgramProblems &problems);
+// <program> as JSON, with every default filled in (write_program_json), plus "notes" when given.
+// nullptr when out of memory.
+cJSON *program_json(const rdc::Program &p, const char *notes);
+
+bool program_lib_start(void);
+
+// GET /api/programs: {"programs": [<program info>...]}, streamed through `write`. 0, or the
+// writer's error.
+int program_lib_list(psu_write_fn write, void *ctx);
+
+// The endpoints. Each returns the HTTP status; *out holds the answer object (also for a 422 with
+// "problems"), or err holds the sentence and *out stays NULL.
+int program_lib_get(const char *id, cJSON **out, char *err, size_t err_len);
+int program_lib_create(const char *body, size_t len, cJSON **out, char *err, size_t err_len);
+int program_lib_update(const char *id, const char *body, size_t len, cJSON **out, char *err, size_t err_len);
+int program_lib_delete(const char *id, char *err, size_t err_len);
+
+// A program by id for a run (saved or built in), parsed and validated. 200, or 422 (no such
+// program, or it does not validate with this firmware) / 503 with the sentence.
+int program_lib_load(const char *id, rdc::Program *out, char *err, size_t err_len);

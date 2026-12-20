@@ -30,11 +30,17 @@ esp_err_t http_send_error(httpd_req_t *req, int status, const char *msg);
 // 200 {"ok": true}
 esp_err_t http_send_ok(httpd_req_t *req);
 
+// The whole body must arrive within this, however slowly it comes.
+#define HTTP_BODY_DEADLINE_MS 10000
+
 // Reads the whole body into a NUL-terminated buffer (PSRAM). Returns NULL after sending an error
-// answer itself (400 unreadable, 413 too large). An empty body gives "".
+// answer itself with "Connection: close" (400 unreadable or nested more than 32 levels deep, 408
+// too slow, 413 too large): the handler must then return ESP_FAIL, so httpd closes the socket
+// instead of reading the rest of the body. An empty body gives "".
 char *http_read_body(httpd_req_t *req, size_t max);
 
-// Reads and parses a JSON object body. NULL after sending 400/413 itself.
+// Reads and parses a JSON object body. NULL after answering as http_read_body (also 400 for a
+// body that is not a JSON object): return ESP_FAIL then.
 cJSON *http_read_json(httpd_req_t *req, size_t max);
 
 // Sends 401 and returns false unless the request carries a valid admin session.
@@ -45,6 +51,16 @@ bool http_query_str(httpd_req_t *req, const char *key, char *out, size_t len);
 
 // Decodes %XX and '+' in place.
 void http_url_decode(char *s);
+
+// A request answered later by a worker (httpd_req_async_handler_begin) must not answer at all once
+// its client went away: httpd may give the socket number to the next client meanwhile (IDF 5.2).
+// The token is tied to the connection (httpd's session context): its connection closing marks it
+// cancelled. Create it in the handler before the async begin (NULL without memory: never
+// cancelled); the worker checks it before answering, then releases it.
+typedef struct http_async_token http_async_token_t;
+http_async_token_t *http_async_token_new(httpd_req_t *req);
+bool http_async_token_cancelled(http_async_token_t *t);
+void http_async_token_release(http_async_token_t *t);
 
 // psu_write_fn that sends one chunk of a chunked answer; ctx is the httpd_req_t.
 int http_chunk_writer(void *ctx, const char *data, size_t len);

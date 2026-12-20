@@ -6,7 +6,7 @@ import { api, errorMessage } from '../api/client';
 import type { DevEvent, Owner, PsuLink } from '../api/types';
 import { fmtUtcClock, rssiBars } from '../lib/format';
 import { Icon } from '../lib/icons';
-import { selectCharge, useApp } from '../store/app';
+import { selectCharge, selectRun, useApp } from '../store/app';
 import { sendStop } from '../store/live';
 import { navigate, useRoute } from '../store/route';
 import { setTheme, useTheme } from '../store/theme';
@@ -34,7 +34,7 @@ const LINK_TITLE: Record<PsuLink, string> = {
 export const OWNER_TEXT: Record<Owner, string> = {
   manual: 'Manual',
   charger: 'Charger in control',
-  sequence: 'Sequence in control',
+  sequence: 'Program in control',
   remote: 'benchlink in control',
 };
 
@@ -106,6 +106,8 @@ export function StatusBar() {
       ) : null}
       {owner === 'charger' ? (
         <ChargerPill />
+      ) : owner === 'sequence' ? (
+        <RunPill />
       ) : owner !== 'manual' ? (
         <span className="pill acc owner">{OWNER_TEXT[owner]}</span>
       ) : null}
@@ -115,11 +117,27 @@ export function StatusBar() {
   );
 }
 
+/** "Program · step 4 of 12", "Constant power · 24.9 W", "Program ending…" while a run owns the
+    output (null when no run is known). */
+function useRunLine(): { line: string; title: string } | null {
+  const r = useApp(selectRun);
+  if (!r) return null;
+  const what = r.kind === 'power' ? 'Constant power' : 'Program';
+  let line: string;
+  if (r.outcome === 'ending' || r.outcome === 'finishing') line = `${what} ending…`;
+  else if (r.outcome !== 'running') line = `${what} ${r.outcome === 'done' ? 'done' : 'stopped'}`;
+  else if (r.kind === 'power') line = `${what} · ${typeof r.power?.p_w === 'number' && Number.isFinite(r.power.p_w) ? `${r.power.p_w.toFixed(r.power.p_w >= 100 ? 0 : 1)} of ` : ''}${r.power?.target_w ?? '?'} W`;
+  else line = `${what} · ${r.step ? `step ${r.step.index + 1} of ${r.step.count}` : r.name}`;
+  return { line, title: `${what}: ${r.name}. ${r.text}` };
+}
+
 /** "Charging · constant current 48 %" while a charge owns the output, else the owner. */
 function useOwnerLine(): { line: string; title: string } | null {
   const owner = useApp((s) => s.supply?.owner ?? s.status?.owner ?? 'manual');
   const c = useApp(selectCharge);
+  const run = useRunLine();
   if (owner === 'manual') return null;
+  if (owner === 'sequence') return run ?? { line: OWNER_TEXT.sequence, title: OWNER_TEXT.sequence };
   if (owner !== 'charger' || !c) return { line: OWNER_TEXT[owner], title: OWNER_TEXT[owner] };
   const soc = typeof c.soc === 'number' && Number.isFinite(c.soc) ? ` ${Math.round(Math.max(0, Math.min(1, c.soc)) * 100)} %` : '';
   return { line: `Charging · ${c.charged ? 'charged' : c.phase_name}${soc}`, title: `${OWNER_TEXT.charger}: ${c.battery.name}. ${c.text}` };
@@ -137,16 +155,34 @@ function ChargerPill() {
   );
 }
 
-/** On a phone: who owns the output, as a line under the status bar (not on the Battery screen,
-    which shows the charge itself). */
+/** A program or constant power owns the output: where it is; a tap opens the Automation screen.
+    On a phone a line under the status bar instead (OwnerBanner). */
+function RunPill() {
+  const o = useOwnerLine();
+  return (
+    <button className="pill acc chg owner" onClick={() => navigate({ tab: 'automation' })} title={o?.title} data-testid="run-chip">
+      <Icon name="automation" size={15} />
+      <span>{o?.line ?? OWNER_TEXT.sequence}</span>
+    </button>
+  );
+}
+
+/** On a phone: who owns the output, as a line under the status bar (not on the screen that
+    shows it: the Battery screen for a charge, the Automation screen for a run). */
 function OwnerBanner() {
   const o = useOwnerLine();
   const owner = useApp((s) => s.supply?.owner ?? s.status?.owner ?? 'manual');
   const tab = useRoute((s) => s.tab);
-  if (!o || (owner === 'charger' && tab === 'battery')) return null;
+  if (!o || (owner === 'charger' && tab === 'battery') || (owner === 'sequence' && tab === 'automation')) return null;
   return owner === 'charger' ? (
     <button className="banner live ownerbar" onClick={() => navigate({ tab: 'battery' })} data-testid="charger-banner">
       <Icon name="battery" size={16} />
+      <b>{o.line}</b>
+      <span className="chev">›</span>
+    </button>
+  ) : owner === 'sequence' ? (
+    <button className="banner live ownerbar" onClick={() => navigate({ tab: 'automation' })} data-testid="run-banner">
+      <Icon name="automation" size={16} />
       <b>{o.line}</b>
       <span className="chev">›</span>
     </button>

@@ -584,3 +584,89 @@ TEST(a_stored_run_with_the_output_already_off_is_released_and_erased_at_once) {
   CHECK_EQ(s.markers_erased, 1);
   CHECK_EQ(s.stop_writes, 0);  // nothing to switch off
 }
+
+// ---- events: program_step, and power_ for constant power ------------------------------------------
+
+namespace {
+
+int count_events(const Station& s, const char* name) {
+  int n = 0;
+  for (const autotest::Ev& e : s.events)
+    if (e.name == name) ++n;
+  return n;
+}
+
+}  // namespace
+
+TEST(measure_rows_and_repeat_passes_make_program_step_events_now_and_then) {
+  // A sweep of 40 points on 10 ohm: a row about every 1.5 s, one note every 30 s at most.
+  Station s;
+  s.sim.internal_load().set_ohms(10.0f);
+  SweepSpec sw;
+  sw.from = 0.5f;
+  sw.to = 20;
+  sw.step = 0.5f;
+  sw.limit = 2.5f;
+  Program p;
+  char why[160];
+  REQUIRE(build_sweep(sw, p, why, sizeof why));
+  const int64_t t0 = s.clock.now_ms();
+  REQUIRE(s.start(p).ok);
+  REQUIRE(s.run_to_idle(200000));
+  CHECK_EQ(s.session.results().count, 40);
+  const int64_t took = s.clock.now_ms() - t0;
+  const int steps = count_events(s, "program_step");
+  CHECK(steps >= 1);
+  CHECK(steps <= 1 + static_cast<int>(took / AutomationSession::kStepEventGapMs));
+  CHECK(s.saw_text("Step 2: row 1, "));  // the first row always makes a note
+  // A repeat: the first pass that begins makes a note ("pass 2 of 3": pass 1 starts with the run).
+  Station r;
+  REQUIRE(r.start(P(R"({"format": 1, "name": "rep", "max_duration_s": 60, "steps": [
+      {"set": {"v": 5, "i": 1, "on": true}},
+      {"repeat": {"times": 3, "steps": [{"hold": {"time_s": 2}}]}}]})")).ok);
+  REQUIRE(r.run_to_idle(20000));
+  CHECK(r.saw_text("Step 2 (repeat): pass 2 of 3."));
+  CHECK_EQ(count_events(r, "program_step"), 1);  // pass 3 came within 30 s of it
+  CHECK(r.saw_event("program_done", EventLevel::info));
+}
+
+TEST(constant_power_reports_with_power_events) {
+  Station s;
+  s.sim.internal_load().set_ohms(10.0f);
+  RegulatorConfig c;
+  c.target_w = 5;
+  c.v_max = 20;
+  c.i_max = 2;
+  REQUIRE(s.start(c).ok);
+  s.loop_for(5000);
+  CHECK(s.saw_event("power_started", EventLevel::info));
+  s.guard.stop();  // STOP
+  s.loop_for(2000);
+  CHECK(s.saw_event("power_aborted", EventLevel::warning));
+  CHECK(!s.saw("program_started"));
+  CHECK(!s.saw("program_aborted"));
+  // A stored constant-power run after a reboot: power_resume_refused.
+  Station t;
+  t.sim.internal_load().set_ohms(10.0f);
+  REQUIRE(t.start(c).ok);
+  t.loop_for(5000);
+  const AutoMarker m = t.session.marker();
+  CHECK_EQ(m.kind, static_cast<uint8_t>(AutoKind::power));
+  t.session = AutomationSession();
+  t.guard.release_ownership(Source::sequence);
+  REQUIRE(t.guard.take_ownership(Source::sequence).ok());
+  t.session.stored(&m);
+  t.loop_for(3000);
+  CHECK(t.saw_event("power_resume_refused", EventLevel::alarm));
+  CHECK(t.saw_text("A constant-power run"));
+  CHECK(!t.output());
+  // An end the supply never confirms: power_off_unconfirmed.
+  Station u;
+  u.sim.internal_load().set_ohms(10.0f);
+  REQUIRE(u.start(c).ok);
+  u.loop_for(5000);
+  u.dead = true;
+  u.loop_for(7000 + AutomationSession::kEndConfirmMs + 2000);
+  CHECK(u.saw_event("power_off_unconfirmed", EventLevel::alarm));
+  CHECK(!u.saw("program_off_unconfirmed"));
+}

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <new>
 
+#include "auto_store.h"
 #include "battery_lib.h"
 #include "esp_log.h"
 #include "esp_rom_crc.h"
@@ -129,6 +130,9 @@ void worker(void *arg) {
                              static_cast<unsigned>(kTaskStack));
                 }
             }
+            if (auto_store_run_pending()) { // the automation records (auto_store.h)
+                did = true;
+            }
             SessionJob *job = nullptr;
             if (xQueueReceive(g_sessions, &job, 0) == pdTRUE && job != nullptr) {
                 battery_lib_append_session(job->battery_id, job->summary);
@@ -149,6 +153,10 @@ void wake() {
 }
 
 } // namespace
+
+void charge_store_wake(void) {
+    wake();
+}
 
 bool charge_store_start(void) {
     ensure_init();

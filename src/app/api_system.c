@@ -27,7 +27,7 @@
 #include "web_server.h"
 #include "wifi_manager.h"
 
-#define PSU_JSON_LEN 4096
+#define PSU_JSON_LEN 8192 // the supply part of /api/status: a charge, a run and the auto-off fit
 #define CONFIG_BODY_MAX (16 * 1024)
 
 // Adds `key` as a string, or null when the string is empty.
@@ -220,7 +220,7 @@ static esp_err_t handler_config_put(httpd_req_t *req) {
     }
     cJSON *o = http_read_json(req, CONFIG_BODY_MAX);
     if (o == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     const cJSON *w = cJSON_GetObjectItemCaseSensitive(o, "wifi");
     const cJSON *shared = cJSON_GetObjectItemCaseSensitive(w, "mdns_shared");
@@ -265,7 +265,7 @@ static esp_err_t handler_reboot(httpd_req_t *req) {
 static esp_err_t handler_time(httpd_req_t *req) {
     cJSON *o = http_read_json(req, HTTP_BODY_MAX);
     if (o == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     const cJSON *ms = cJSON_GetObjectItemCaseSensitive(o, "unix_ms");
     bool set = cJSON_IsNumber(ms) && wifi_manager_set_time_from_client((int64_t)ms->valuedouble);
@@ -281,7 +281,7 @@ static esp_err_t handler_time(httpd_req_t *req) {
 static esp_err_t handler_admin_unlock(httpd_req_t *req) {
     cJSON *o = http_read_json(req, HTTP_BODY_MAX);
     if (o == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     const char *pin = body_str(o, "pin");
     char cookie[128], err[96];
@@ -312,7 +312,7 @@ static esp_err_t handler_admin_pin(httpd_req_t *req) {
     }
     cJSON *o = http_read_json(req, HTTP_BODY_MAX);
     if (o == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     const char *old_pin = body_str(o, "old");
     const char *new_pin = body_str(o, "new");
@@ -407,7 +407,7 @@ static esp_err_t handler_wifi_add(httpd_req_t *req) {
     }
     cJSON *o = http_read_json(req, HTTP_BODY_MAX);
     if (o == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     const char *ssid = body_str(o, "ssid");
     const cJSON *eap = cJSON_GetObjectItemCaseSensitive(o, "eap");
@@ -503,7 +503,7 @@ static esp_err_t handler_wifi_settings(httpd_req_t *req) {
     }
     cJSON *o = http_read_json(req, HTTP_BODY_MAX);
     if (o == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     const char *pass = body_str(o, "ap_password");
     const cJSON *shared = cJSON_GetObjectItemCaseSensitive(o, "mdns_shared");

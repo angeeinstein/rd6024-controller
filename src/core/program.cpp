@@ -336,7 +336,7 @@ namespace {
 struct Reader {
   const JsonDoc& d;
   Sink sink;
-  Program& prog;
+  Program* prog;  // nullptr when only conditions are read (parse_conditions)
 
   void problem(const char* path, const char* text) { sink.next().s(path).s(": ").s(text); }
 
@@ -494,7 +494,7 @@ struct Reader {
     d.string(key, kind, sizeof kind);
     char p[128];
     TextBuf(p, sizeof p).s(path).s(".").s(kind);
-    if (prog.step_count >= kMaxSteps) {
+    if (prog->step_count >= kMaxSteps) {
       problem(path, "more than 256 steps (blocks included).");
       return;
     }
@@ -575,12 +575,12 @@ struct Reader {
         problem(p, "repeats nest at most 4 deep.");
         return;
       }
-      const size_t at = prog.step_count;
-      prog.steps[prog.step_count++] = s;
+      const size_t at = prog->step_count;
+      prog->steps[prog->step_count++] = s;
       char q[140];
       TextBuf(q, sizeof q).s(p).s(".steps");
       steps(get(body, "steps"), q, depth + 1);
-      prog.steps[at].body = static_cast<uint16_t>(prog.step_count - at - 1);
+      prog->steps[at].body = static_cast<uint16_t>(prog->step_count - at - 1);
       return;
     } else if (std::strcmp(kind, "measure") == 0) {
       s.kind = StepKind::measure;
@@ -600,7 +600,7 @@ struct Reader {
       problem(path, "unknown step; the kinds are set, ramp, hold, wait_until, repeat and measure.");
       return;
     }
-    prog.steps[prog.step_count++] = s;
+    prog->steps[prog->step_count++] = s;
   }
 
   void top() {
@@ -611,25 +611,25 @@ struct Reader {
     const int name = get(0, "name");
     if (name < 0 || d.type(name) != JsonType::string) {
       problem("name", "missing (text, at most 63 bytes).");
-    } else if (!d.string(name, prog.name, sizeof prog.name)) {
+    } else if (!d.string(name, prog->name, sizeof prog->name)) {
       problem("name", "longer than 63 bytes.");
     }
     const int notes = get(0, "notes");
     if (notes >= 0 && d.type(notes) != JsonType::string && d.type(notes) != JsonType::null)
       wrong_type("notes", "text", notes);
-    if (const auto m = number(0, "max_duration_s", "The program", true)) prog.max_duration_ms = ms(*m);
+    if (const auto m = number(0, "max_duration_s", "The program", true)) prog->max_duration_ms = ms(*m);
     const int end = get(0, "end");
     if (end >= 0) {
       if (d.equals(end, "off")) {
-        prog.end = EndState::off;
+        prog->end = EndState::off;
       } else if (d.equals(end, "hold")) {
-        prog.end = EndState::hold;
+        prog->end = EndState::hold;
       } else {
         problem("end", "must be \"off\" or \"hold\".");
       }
     }
-    conditions(get(0, "abort_if"), "abort_if", prog.abort_if);
-    conditions(get(0, "stop_if"), "stop_if", prog.stop_if);
+    conditions(get(0, "abort_if"), "abort_if", prog->abort_if);
+    conditions(get(0, "stop_if"), "stop_if", prog->stop_if);
     steps(get(0, "steps"), "steps", 0);
   }
 };
@@ -645,10 +645,24 @@ size_t parse_program(const char* json, size_t len, JsonToken* tokens, size_t max
       TextBuf(problems[0].text, sizeof problems[0].text).s("Not valid JSON: ").s(doc.error()).s(".");
     return 1;
   }
-  Reader r{doc, Sink{problems, max_problems}, out};
+  Reader r{doc, Sink{problems, max_problems}, &out};
   r.top();
   if (r.sink.n > 0) return r.sink.n;
   return validate_program(out, problems, max_problems);
+}
+
+size_t parse_conditions(const char* json, size_t len, JsonToken* tokens, size_t max_tokens, const char* path,
+                        ConditionList& out, ProgramProblem* problems, size_t max_problems) {
+  out = ConditionList();
+  JsonDoc doc;
+  if (!doc.parse(json, len, tokens, max_tokens)) {
+    if (problems != nullptr && max_problems > 0)
+      TextBuf(problems[0].text, sizeof problems[0].text).s(path).s(": not valid JSON: ").s(doc.error()).s(".");
+    return 1;
+  }
+  Reader r{doc, Sink{problems, max_problems}, nullptr};
+  r.conditions(0, path, out);
+  return r.sink.n;
 }
 
 // ---- JSON: writing ----------------------------------------------------------------------------------

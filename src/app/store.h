@@ -26,6 +26,8 @@
 // | psu       | sim_load     | u8 (0/1)             | simulated load: 0 resistor (sim_mohm), 1 battery (sim_batt) | 0 (resistor) | next  |
 // | psu       | sim_batt     | blob, SimBatteryBlob v1 (psu_service.cpp): version, cells, profile_id, capacity_ah, soc, probe | simulated battery | li-ion-nmc-4v20, 1 cell, 2 Ah, 30 % | next |
 // | charger   | session      | blob: StoredBlob v1 (charge_store.cpp): version, size, CRC-32, then rdc::SessionState (core/charger.h) and rdc::SessionMeta v1 (core/charge_session.h), each with its own version and size | the charge session for the resume after a reboot: the engine state, wall time of the save (Unix ms), battery id and name, the request's options, the summary tracker, M0 OVP/OCP before the session | no session to resume | next |
+// | auto      | run          | blob: Blob<AutoMarker> v1 (auto_store.cpp): version, size, CRC-32, then rdc::AutoMarker v1 (core/automation_session.h): version, size, kind, name, start (Unix ms) | a program or constant power owns the output; at boot it is refused and the output switched off | no run was in progress | next |
+// | auto      | auto_off     | blob: Blob<AutoOffSaved> v1 (auto_store.cpp): version, size, CRC-32, then rdc::AutoOffSaved v1 (core/auto_off.h): version, size, state, the conditions, on-since and save time (Unix ms), Ah, Wh, missed ms, the setpoints and last V and I | the armed auto-off watcher, re-armed after a reboot only when the output is still on with the same setpoints (D15) | nothing armed | next |
 // | limits    | v_max_mv     | (retired, never reuse) was u32 mV; too coarse                          | -                     | -     |
 // | limits    | i_max_ma     | (retired, never reuse) was u32 mA; too coarse for 0.1 mA models        | -                     | -     |
 // | limits    | v_max_uv     | u32, µV (0 = none)   | user voltage limit                            | the model's rating    | 0.1.0 |
@@ -38,6 +40,11 @@
 // more (as ended) when the session ends; it is erased only after a status read shows the output
 // off. A blob of another version or size, or with a wrong CRC, is never resumed: it is refused at
 // boot like any other resume (output off).
+// "auto/run" is written before a run's first "on" and erased once its end is read back; a run is
+// never resumed, so any record found at boot (of any version) switches the output off.
+// "auto/auto_off" is written on every change of the watcher and every 60 s while it watches, kept
+// while a fired auto-off's off is unconfirmed (a reboot then switches the output off again), and
+// erased when it is disarmed or its off is confirmed.
 //
 // Namespaces reserved for later: "bench".
 

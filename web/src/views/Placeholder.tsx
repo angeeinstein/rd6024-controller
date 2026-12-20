@@ -1,17 +1,10 @@
-/* Automation and Files: not built yet. Each says in one line what is coming and when. */
+/* Files: not built yet. Each says in one line what is coming and when. */
 import type { HelpTopic } from '../help/topics';
 import { Icon, type IconName } from '../lib/icons';
 import type { Tab } from '../store/route';
 import { HelpButton } from '../ui/HelpButton';
 
 const TEXT: Partial<Record<Tab, { title: string; icon: IconName; line: string; phase: string; topic: HelpTopic }>> = {
-  automation: {
-    title: 'Automation',
-    icon: 'automation',
-    line: 'Ramps, timers, switch-off conditions, constant power, step sequences and sweeps.',
-    phase: 'Coming in phase 4.',
-    topic: 'automation',
-  },
   files: {
     title: 'Files',
     icon: 'files',
