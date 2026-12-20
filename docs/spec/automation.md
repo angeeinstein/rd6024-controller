@@ -332,8 +332,10 @@ switches the output off, once, then it is disarmed. Conditions (any number, at l
   and clock time still switch off."). The timer and the clock time need no readings: they fire,
   and the STOP write waits for the link.
 - **Firing:** the output off as the scheduler's STOP write, retried until the supply confirms it.
-  STOP is not latched: the person may switch on again. If the supply does not confirm it within
-  30 s, STOP is latched and an alarm says so (`autooff_unconfirmed`).
+  The watcher is done only once a status read sent after that confirmation shows the output off; a
+  read that still shows it on (a write the supply acknowledged but ignored) sends the off again.
+  STOP is not latched: once off, the person may switch on again. If the output is not read off
+  within 30 s, STOP is latched and an alarm says so (`autooff_unconfirmed`).
 - **Only in manual control:** while a program, constant power or a charge owns the output, the
   watcher pauses (they have their own conditions), and counts from zero once the output is manual
   and on again.

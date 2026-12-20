@@ -49,6 +49,7 @@ struct Station : AutoPort {
   bool dead = false;            // the supply stopped answering
   int refuse_setpoint_writes = 0;  // the supply refuses (exception) the next n writes to 8..19
   int swallow_output_writes = 0;   // the supply acknowledges the next n output writes (18) but ignores them
+  int swallow_stop_writes = 0;     // the same for the next n STOP writes
 
   AutomationSession session;
   AutoOffWatcher watcher;
@@ -147,6 +148,13 @@ struct Station : AutoPort {
       Reply r;
       r.result = Result::exception;
       clock.sleep_us(50000);
+      return r;
+    }
+    if (tx.kind == PollKind::stop && swallow_stop_writes > 0) {
+      --swallow_stop_writes;
+      Reply r;
+      r.result = Result::ok;  // acknowledged, not applied
+      clock.sleep_us(20000);
       return r;
     }
     if (tx.kind == PollKind::write && swallow_output_writes > 0 && tx.start <= reg::kOutput &&

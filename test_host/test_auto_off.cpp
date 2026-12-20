@@ -302,6 +302,23 @@ TEST(an_auto_off_that_the_supply_never_confirms_latches_stop) {
   CHECK(!s.output());
 }
 
+TEST(an_auto_off_that_the_supply_acknowledges_but_ignores_is_sent_again_then_latches) {
+  // Found by Codex: the STOP write was acknowledged but not applied; the first status read after
+  // it disarmed the watcher with the output still on. Only a read showing the output off counts.
+  Station s;
+  manual_on(s, 5.0f, 1.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 2000;
+  REQUIRE(arm(s, c));
+  s.swallow_stop_writes = 1000;  // every STOP write acknowledged, none applied
+  s.loop_for(6000);
+  CHECK(s.stop_writes >= 2);  // sent again while it still reads on
+  CHECK(s.output());          // the supply really ignores it
+  s.loop_for(30000);
+  CHECK_EQ(s.latched_stops, 1);  // after 30 s: STOP latched, with the alarm
+  CHECK(s.saw_event("autooff_unconfirmed", EventLevel::alarm));
+}
+
 TEST(auto_off_refuses_nonsense) {
   Station s;
   AutoOffWatcher w;

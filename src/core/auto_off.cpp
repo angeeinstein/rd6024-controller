@@ -96,11 +96,16 @@ void AutoOffWatcher::poll(OutputPort& port, const LinkSnapshot& snap, bool manua
     } else if (stop_done_ms_ < 0) {
       stop_done_ms_ = now;
     }
-    // Done once the supply confirmed the STOP write and a status read was sent after it (the
-    // output may read on again if the person switched it on: that is theirs to do).
-    if (stop_done_ms_ >= 0 && snap.status_read_ms && *snap.status_read_ms > stop_done_ms_) {
-      state_ = State::disarmed;
-      return;
+    // Done only once a status read sent after the confirmed STOP write shows the output off. An
+    // acknowledged write the supply ignored still reads on: the off again (within the same 30 s).
+    if (stop_done_ms_ >= 0 && snap.status_read_ms && *snap.status_read_ms > stop_done_ms_ && snap.state != nullptr &&
+        snap.state->output) {
+      if (!*snap.state->output) {
+        state_ = State::disarmed;
+        return;
+      }
+      port.stop_write();
+      stop_done_ms_ = -1;
     }
     if (now - fired_ms_ >= kConfirmMs) {
       port.latch_stop();

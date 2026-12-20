@@ -50,6 +50,15 @@ AutoReading make_auto_reading(const LinkSnapshot& snap, bool status_read, bool s
   return r;
 }
 
+AutoReading shifted_reading(const AutoReading& r, int64_t origin) {
+  AutoReading s = r;
+  s.now_ms = r.now_ms - origin;
+  if (s.status_ms) *s.status_ms -= origin;
+  if (s.temp_ms) *s.temp_ms -= origin;
+  if (s.temp_int_ms) *s.temp_int_ms -= origin;
+  return s;
+}
+
 // ---- conditions ---------------------------------------------------------------------------------
 
 const char* quantity_key(Quantity q) {

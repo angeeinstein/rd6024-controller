@@ -68,6 +68,10 @@ struct AutoReading {
   std::optional<int64_t> status_ms, temp_ms, temp_int_ms;
 };
 
+// The same reading on an engine's own clock (times minus `origin`): now_ms and every read time
+// together, so conditions never compare times on two clocks.
+AutoReading shifted_reading(const AutoReading& r, int64_t origin);
+
 // From the state cache: the status block when it is at most f.status_max_age_ms old (and the link
 // is ok), the probe from the battery group and the internal temperature from the temperature group
 // when at most kAutoTempMaxAgeMs old. Anything else stays empty.

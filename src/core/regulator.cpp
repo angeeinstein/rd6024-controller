@@ -200,8 +200,7 @@ AutoCommand Regulator::tick(const AutoReading& r, bool write_ready) {
     return cmd_;
   }
   const int64_t t = r.now_ms - origin_;
-  AutoReading rel = r;
-  rel.now_ms = t;
+  const AutoReading rel = shifted_reading(r, origin_);  // the regulator's own clock, read times too
   if (r.new_status && r.output_on) energy_.sample(t, *r.output_on, r.v.value_or(NAN), r.i.value_or(NAN));
   char text[160];
   const AutoEnd end = watch_.check(rel, on_, energy_.ah(), energy_.wh(), text, sizeof text);

@@ -65,6 +65,9 @@ struct Rig {
     r.i_set = i_set;
     r.temp_c = temp;
     r.protection_tripped = protection;
+    // Read times on the controller's clock, as make_auto_reading gives them.
+    r.status_ms = now;
+    if (temp) r.temp_ms = now;
     return r;
   }
 
@@ -206,6 +209,22 @@ TEST(the_slowest_ramp_moves_at_a_high_setpoint) {
   r.run(10500 * 1000LL);
   CHECK_EQ(r.seq.outcome(), AutoOutcome::done);  // 0.01 V at 1 uV/s: 10000 s
   CHECK_NEAR(*r.seq.status().v_cmd, 12.01, 1e-4);
+}
+
+TEST(a_required_temperature_missing_aborts_after_10_s_also_after_long_uptime) {
+  // Found by Codex: the read times stayed on the controller's clock while the checks ran on the
+  // program's own, so at 1 h uptime a missing probe stopped the run about 1 h too late.
+  Rig r;
+  r.now = 3600000;
+  r.start(P(R"({"format": 1, "name": "t", "max_duration_s": 600,
+      "abort_if": [{"what": "temp", "above": 80}],
+      "steps": [{"set": {"v": 5, "i": 1, "on": true}}, {"hold": {"time_s": 300}}]})"));
+  r.run(5000);
+  REQUIRE(r.seq.active());
+  r.temp.reset();  // the probe stops reading
+  r.run(12000);
+  CHECK(!r.seq.active());
+  CHECK_EQ(r.seq.outcome(), AutoOutcome::aborted);
 }
 
 TEST(a_ramp_over_a_time_and_downwards) {
