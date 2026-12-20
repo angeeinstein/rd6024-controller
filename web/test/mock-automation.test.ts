@@ -92,6 +92,19 @@ describe('mock programs', () => {
     expect(call('POST', '/api/run/start', { program_id: id, revision: put.info.revision }).status).toBe(200);
   });
 
+  it('GET /api/run/program serves the program the run executes, also after the stored one is changed', () => {
+    const { call } = device();
+    expect(call('GET', '/api/run/program').status).toBe(404);
+    const p = (call('GET', '/api/programs/builtin%3Atimed-output-10min').body as { program: Program }).program;
+    const id = (call('POST', '/api/programs', { ...p, name: 'Mine' }).body as { info: ProgramInfo }).info.id;
+    const r = (call('POST', '/api/run/start', { program_id: id }).body as { run: Run }).run;
+    call('PUT', `/api/programs/${id}`, { ...p, name: 'Mine', steps: [{ set: { v: 9, i: 1, on: true } }, { hold: { time_s: 5 } }] });
+    const a = call('GET', '/api/run/program').body as { run_id: number; program: Program };
+    expect(a.run_id).toBe(r.id);
+    expect(a.program.steps[0]).toEqual({ set: { v: 5, i: 1, on: true } });
+    call('POST', '/api/run/stop');
+  });
+
   it('saves, changes and deletes; built-in ones are read-only; 503 without storage', () => {
     const { call } = device();
     const p = (call('GET', '/api/programs/builtin%3Asoft-start-12v').body as { program: Program }).program;
@@ -293,9 +306,15 @@ describe('mock runs', () => {
     expect(bad.program).toBeNull();
     expect(bad.max_duration_s).toBeNull();
     expect(bad.envelope).toBeNull();
-    const big = { format: 1, name: 'x', notes: 'x'.repeat(34 * 1024), max_duration_s: 5, steps: [] };
-    expect(call('POST', '/api/run/check', { program: big }).status).toBe(413);
-    expect(call('POST', '/api/programs', big).status).toBe(413);
+    // a body may be up to 48 KB; a saved program at most 32 KB as stored
+    const huge = { format: 1, name: 'x', notes: 'x'.repeat(49 * 1024), max_duration_s: 5, steps: [] };
+    expect(call('POST', '/api/run/check', { program: huge }).status).toBe(413);
+    expect(call('POST', '/api/programs', huge).status).toBe(413);
+    const big = { format: 1, name: 'x', notes: 'x'.repeat(34 * 1024), max_duration_s: 60, steps: [{ set: { v: 1, i: 1, on: true } }, { hold: { time_s: 1 } }] };
+    expect((call('POST', '/api/run/check', { program: big }).body as { check: RunCheck }).check.ok).toBe(true);
+    const save = call('POST', '/api/programs', big);
+    expect(save.status).toBe(413);
+    expect((save.body as { error: string }).error).toMatch(/^The program is 34\.\d KB as stored, more than 32 KB\./);
     expect(call('DELETE', '/api/auto_off').body).toHaveProperty('auto_off');
   });
 

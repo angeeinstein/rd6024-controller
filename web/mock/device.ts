@@ -93,6 +93,16 @@ export interface MockResponse {
   text?: string;
 }
 
+/** A request body (a program to save, or a run request) may be up to 48 KB, so that the API
+    always accepts its own output, whitespace included. */
+const BODY_MAX = 48 * 1024;
+const BODY_TOO_LARGE = 'The request is larger than 48 KB.';
+/** A saved program is at most 32 KB of JSON as stored, with every default filled in. */
+function storedTooLarge(p: Program): string | null {
+  const n = new TextEncoder().encode(JSON.stringify(p)).length;
+  return n > 32 * 1024 ? `The program is ${(n / 1024).toFixed(1)} KB as stored, more than 32 KB. Make it shorter (fewer steps or shorter notes).` : null;
+}
+
 export const STORAGE_DOWN = 'The program cannot be saved: the controller’s storage is not available.';
 
 /** The file name of the result CSV (docs/spec/api.md): the run's name and its start in UTC;
@@ -947,9 +957,10 @@ export class MockDevice {
       }
       case 'POST /api/programs': {
         if (!this.programsFsOk) return err(503, STORAGE_DOWN);
-        if (JSON.stringify(b).length > 32 * 1024) return err(413, 'The program is larger than 32 KB of JSON.');
+        if (JSON.stringify(b).length > BODY_MAX) return err(413, BODY_TOO_LARGE);
         const parsed = parseProgram(b);
         if (!parsed.program) return { status: 422, body: { error: refusedCheck(parsed.problems).message, problems: parsed.problems } };
+        if (storedTooLarge(parsed.program)) return err(413, storedTooLarge(parsed.program) as string);
         if (this.savedPrograms.length >= 32) return err(409, 'There are already 32 saved programs. Delete one first.');
         const id = `p${this.nextProgramId++}`;
         this.savedPrograms.push({ id, program: parsed.program, created_utc: this.utc() });
@@ -959,7 +970,7 @@ export class MockDevice {
         return ok({ run: this.auto ? this.auto.toRun() : null });
       case 'POST /api/run/check':
       case 'POST /api/run/start': {
-        if (JSON.stringify(b).length > 33 * 1024) return err(413, 'The request is larger than 33 KB.');
+        if (JSON.stringify(b).length > BODY_MAX) return err(413, BODY_TOO_LARGE);
         // test hook: the program is changed just before this start (behind the page's back)
         if (key === 'POST /api/run/start' && this.editOnStart) {
           const e = this.editOnStart;
@@ -996,6 +1007,13 @@ export class MockDevice {
           this.simulate(0);
         }
         return ok({ run: this.auto ? this.auto.toRun() : null });
+      }
+      case 'GET /api/run/program': {
+        // the program the run executes, as it runs (not the library's copy)
+        const a = this.auto;
+        if (!a) return err(404, 'No program has run since the controller started.');
+        if (a.kind !== 'program') return err(404, 'Constant power runs no program.');
+        return ok({ run_id: a.id, program: a.program });
       }
       case 'GET /api/run/results': {
         const r = this.resultsBody();
@@ -1040,9 +1058,10 @@ export class MockDevice {
       this.savedPrograms.splice(ix, 1);
       return ok();
     }
-    if (JSON.stringify(b).length > 32 * 1024) return err(413, 'The program is larger than 32 KB of JSON.');
+    if (JSON.stringify(b).length > BODY_MAX) return err(413, BODY_TOO_LARGE);
     const parsed = parseProgram(b);
     if (!parsed.program) return { status: 422, body: { error: refusedCheck(parsed.problems).message, problems: parsed.problems } };
+    if (storedTooLarge(parsed.program)) return err(413, storedTooLarge(parsed.program) as string);
     this.savedPrograms[ix] = { ...this.savedPrograms[ix], program: parsed.program };
     return ok({ info: programInfo(id, parsed.program, false, this.savedPrograms[ix].created_utc) });
   }

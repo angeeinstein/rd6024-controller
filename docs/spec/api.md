@@ -357,8 +357,9 @@ format of a program, every end and its sentence are in `docs/spec/automation.md`
 - `revision`: the CRC-32 of the stored file as 8 lowercase hex digits (of the built-in text for a
   built-in one). It changes with every save. It is also in `GET /api/programs/<id>` and in the
   check of a `program_id` request.
-- Saved programs: LittleFS `/data/programs/`, at most 32, each at most 32 KB of JSON (a larger
-  body: 413); ids `p` + a number, never reused; a built-in's id is `builtin:` + its file name, at most 39 characters in all. `DELETE` answers `{"ok": true}`. Without the file system the list holds the built-in ones only, and saving
+- Saved programs: LittleFS `/data/programs/`, at most 32, each at most 32 KB of JSON as stored,
+  with every default filled in (the form `GET` returns; a larger one: 413 with its size). A body
+  may be up to 48 KB, so the API always accepts its own output, whitespace included; ids `p` + a number, never reused; a built-in's id is `builtin:` + its file name, at most 39 characters in all. `DELETE` answers `{"ok": true}`. Without the file system the list holds the built-in ones only, and saving
   answers 503 with a sentence.
 - The built-in examples are the files in `programs/`, built into the firmware (checked in CI).
 
@@ -370,6 +371,7 @@ format of a program, every end and its sentence are in `docs/spec/automation.md`
 | `POST /api/run/check` | `<run request>` | 200 `{"check": <run check>}` (also when `ok` is false); 409 `{"error", "check": <run check>}` when nothing could start now (link not `ok`, Local mode, STOP latched, another owner, a charge running, the output on): the check then has `ok: false`, the reason as `message`, and the request's own `problems`, so an editor can show them while the output is on |
 | `POST /api/run/start` | `<run request>` | 200 `{"run": <run>}`; 422 `{"error", "check": <run check>}` when the check refuses; 409 as for check |
 | `POST /api/run/stop` | none | 200 `{"run": <run> \| null}`; always accepted (like STOP, but the STOP latch is not set) |
+| `GET /api/run/program` | | `{"run_id", "program": <program>}`: the program the running or last run executes (built ones included), as it runs, with every default filled in; 404 for constant power or when there is no run. The UI shows a run's steps from this, keyed on the run id, never from the library (which may have changed since). |
 | `GET /api/run/results` | | `{"columns": ["t_s","step","v_set","i_set","v","i","p","samples","cc","at_stop"], "rows": [[...]...], "run": {"id", "name", "started_utc"}}` of the running or last run (constant power: `"rows": []`); 404 when there is none |
 | `GET /api/run/results.csv` | | the same as CSV (`text/csv`, the header `t_s,step,v_set_V,i_set_A,v_V,i_A,p_W,samples,cc,at_stop`, `.` decimal point, UTF-8, CRLF line ends; `cc` and `at_stop` are `true` or `false`), with `Content-Disposition: attachment; filename="<name>_<YYYY-MM-DD_HHMMSS>.csv"` (UTC; without a clock `run_<t_ms>.csv`; the name in this header is the file's name, and the client does not build its own); 404 when there is none |
 
@@ -388,7 +390,8 @@ format of a program, every end and its sentence are in `docs/spec/automation.md`
 The fields of the builders and of `power` are those of `build_soft_start`, `build_timed_output`,
 `SweepSpec` and `RegulatorConfig` (`docs/spec/automation.md`), in seconds instead of ms. Not
 exactly one of the four, an unknown `program_id`, builder kind or field: 422 with a sentence; a
-body above 33 KB: 413. A program that does not validate, or a builder that cannot build, gives
+body above 49 KB (48 KB for the program plus 1 KB for the request around it): 413 (the same as for saving, so "Run without saving" accepts every draft that
+Save accepts). A program that does not validate, or a builder that cannot build, gives
 `ok: false` with every problem (start: 422).
 
 `revision` with a `program_id` is optional, and the UI always sends the one from the check it

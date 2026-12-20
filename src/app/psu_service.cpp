@@ -4577,6 +4577,47 @@ bool psu_run_program_busy(const char *id) {
     return g_svc != nullptr && run_owns_locked() && strcmp(g_svc->run->program_id, id) == 0;
 }
 
+int psu_run_program(cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    // A copy (19 KB, PSRAM) under the lock; the JSON is built outside it, on the heap.
+    ext_ptr<rdc::Program> p = ext_new<rdc::Program>();
+    if (!p) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    uint32_t run_id = 0;
+    {
+        if (g_svc == nullptr) {
+            snprintf(err, err_len, "No program has run since the controller started.");
+            return 404;
+        }
+        Lock lock;
+        const Service &s = *g_svc;
+        if (s.run == nullptr || !s.run->session.any() ||
+            s.run->session.mode() == rdc::AutomationSession::Mode::refuse_pending ||
+            s.run->session.status().end == rdc::AutoEnd::reboot) {
+            snprintf(err, err_len, "No program has run since the controller started.");
+            return 404;
+        }
+        if (s.run->session.kind() == rdc::AutoKind::power) {
+            snprintf(err, err_len, "The last run is constant power, which has no program.");
+            return 404;
+        }
+        *p = s.run->session.program();
+        run_id = s.run->run_id;
+    }
+    cJSON *prog = program_json(*p, nullptr);
+    if (prog == nullptr) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "run_id", static_cast<double>(run_id));
+    cJSON_AddItemToObject(o, "program", prog);
+    *out = o;
+    return 200;
+}
+
 int psu_run_results(RunResults *out, char *err, size_t err_len) {
     if (g_svc == nullptr) {
         snprintf(err, err_len, "No program has run since the controller started.");

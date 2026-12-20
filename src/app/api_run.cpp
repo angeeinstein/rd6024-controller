@@ -62,7 +62,7 @@ esp_err_t handler_programs_get(httpd_req_t *req) {
 }
 
 esp_err_t handler_programs_post(httpd_req_t *req) {
-    char *body = http_read_body(req, kProgramMaxBytes);
+    char *body = http_read_body(req, kProgramBodyMaxBytes);
     if (body == nullptr) {
         return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
@@ -89,7 +89,7 @@ esp_err_t handler_program_put(httpd_req_t *req) {
     if (!program_id_from_path(req, id, sizeof(id))) {
         return http_send_error(req, 404, "There is no program with this id.");
     }
-    char *body = http_read_body(req, kProgramMaxBytes);
+    char *body = http_read_body(req, kProgramBodyMaxBytes);
     if (body == nullptr) {
         return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
@@ -477,8 +477,8 @@ bool worker_ready() {
 esp_err_t run_check_or_start(httpd_req_t *req, bool start) {
     // Read first: a stop (or a changed saved program) from here on cancels this start.
     const uint32_t generation = psu_run_generation();
-    // A whole program fits (32 KB), plus the wrapper.
-    cJSON *body = http_read_json(req, kProgramMaxBytes + 1024);
+    // Every draft that Save accepts (48 KB), plus the request's wrapper.
+    cJSON *body = http_read_json(req, kProgramBodyMaxBytes + 1024);
     if (body == nullptr) {
         return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
@@ -524,6 +524,14 @@ esp_err_t handler_run_check(httpd_req_t *req) {
 
 esp_err_t handler_run_start(httpd_req_t *req) {
     return run_check_or_start(req, true);
+}
+
+// The program the running or last run executes (not the saved file: exactly what runs).
+esp_err_t handler_run_program(httpd_req_t *req) {
+    cJSON *out = nullptr;
+    char err[kErrLen] = "";
+    const int st = psu_run_program(&out, err, sizeof(err));
+    return send_status(req, st, out, err);
 }
 
 // Always accepted, like STOP (but the STOP latch is not set). No body.
@@ -736,6 +744,7 @@ const httpd_uri_t API_RUN_ROUTES[] = {
     ROUTE("/api/run/check", HTTP_POST, handler_run_check),
     ROUTE("/api/run/start", HTTP_POST, handler_run_start),
     ROUTE("/api/run/stop", HTTP_POST, handler_run_stop),
+    ROUTE("/api/run/program", HTTP_GET, handler_run_program),
     ROUTE("/api/run/results", HTTP_GET, handler_results),
     ROUTE("/api/run/results.csv", HTTP_GET, handler_results_csv),
     ROUTE("/api/auto_off", HTTP_GET, handler_auto_off_get),

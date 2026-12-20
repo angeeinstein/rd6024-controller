@@ -224,6 +224,8 @@ export const api = {
   /** always accepted, like STOP but without the latch */
   runStop: () => post<{ run: Run | null }>('/api/run/stop', undefined, { timeoutMs: 3000 }),
   runResults: () => get<RunResults>('/api/run/results'),
+  /** the program the running or last run executes, as it runs; 404 for constant power or none */
+  runProgram: () => get<{ run_id: number; program: Program }>('/api/run/program'),
   autoOff: () => get<{ auto_off: AutoOff }>('/api/auto_off'),
   autoOffArm: (c: AutoOffConfig) => put<{ auto_off: AutoOff }>('/api/auto_off', c),
   autoOffDisarm: () => del<{ auto_off?: AutoOff } | null>('/api/auto_off'),

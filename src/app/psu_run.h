@@ -79,6 +79,11 @@ cJSON *psu_run_stop(psu_source_t src);
 // True while the saved program `id` runs (or its run is ending), or a start of it is on its way.
 bool psu_run_program_busy(const char *id);
 
+// GET /api/run/program: {"run_id", "program"}: the program the running or last run executes (its
+// parsed copy in the session, a builder's too), as write_program_json writes it. 404 with the
+// sentence for constant power, a run refused after a reboot, or no run since boot.
+int psu_run_program(cJSON **out, char *err, size_t err_len);
+
 // GET /api/run/results(.csv): a copy of the result table of the running or last run.
 struct RunResults {
     bool power = false;

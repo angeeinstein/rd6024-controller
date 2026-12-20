@@ -295,6 +295,16 @@ test('a copied built-in program: edited, a problem at its step, fixed, saved and
   await expect(card).toContainText('saved program');
   await expect(card).toHaveAttribute('data-outcome', 'done', { timeout: 20_000 });
   await expect(page.getByTestId('run-outcome')).toContainText('The program ran to its end. The output was switched off.');
+  // the card shows the steps the run executed, also after the program was changed since (a reload
+  // fetches the library again)
+  const pid = await saved.getAttribute('data-id');
+  const later = { format: 1, name: 'E2E short output', max_duration_s: 660, steps: [{ set: { v: 7, i: 1, on: true } }, { hold: { time_s: 3 } }] };
+  expect((await page.request.put(`/api/programs/${pid}`, { data: later, headers: H })).ok()).toBe(true);
+  await page.reload();
+  await saved.click();
+  await card.locator('.run-steps summary').click();
+  await expect(card.getByTestId('step-line').first()).toContainText('Set 6 V, 1 A, output on');
+  await expect(detail.getByTestId('step-line').first()).toContainText('Set 7 V, 1 A, output on');
 
   // changed behind the page's back between the check and the start: the controller refuses the
   // old revision (409) and nothing runs

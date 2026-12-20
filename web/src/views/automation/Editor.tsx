@@ -48,6 +48,9 @@ export function openEditor(o: { program: Program; id: string | null }): void {
   ));
 }
 
+/** From this size of the JSON the editor says how close it is to the 32 KB a saved program may have. */
+const SIZE_WARN = 28 * 1024;
+
 const KINDS: StepKind[] = ['set', 'ramp', 'hold', 'wait_until', 'repeat', 'measure'];
 
 function StepFields({ step, onChange, depth }: { step: Step; onChange: (s: Step) => void; depth: number }) {
@@ -191,6 +194,7 @@ function Editor({ initial, id, close }: { initial: Program; id: string | null; c
   const key = cur ? JSON.stringify(cur) : '';
   // a field whose text is not a number: nothing can be saved, checked or run
   const nan = cur !== null && hasNaN(cur);
+  const bytes = useMemo(() => (key ? new TextEncoder().encode(key).length : 0), [key]);
   const changed = key !== initialText;
   const flat = useMemo(() => (Array.isArray(p.steps) ? flatten(p.steps) : []), [p.steps]);
   const g = useMemo(() => groupProblems(found?.problems ?? [], cur && draftShapeError(cur) === null ? cur.steps : []), [found, cur]);
@@ -308,7 +312,7 @@ function Editor({ initial, id, close }: { initial: Program; id: string | null; c
               {jsonError ?? parsed.error}
             </p>
           ) : (
-            <p className="muted small">The format is in the help (?). Unknown fields are refused: they are usually typos.</p>
+            <p className="muted small">The format is in the help (?). Unknown fields are refused: they are usually typos. A program can be at most 32 KB once saved (as the controller stores it, with every default filled in).</p>
           )}
         </>
       ) : (
@@ -427,6 +431,11 @@ function Editor({ initial, id, close }: { initial: Program; id: string | null; c
           <ConditionList list={p.stop_if ?? []} onChange={(l) => setP({ ...p, stop_if: l })} problems={g.stop_if} testId="ed-stop" empty="No stop conditions: it runs to its last step. (A sweep stops at its compliance with one.)" addLabel="Add a stop condition" />
         </>
       )}
+      {bytes > SIZE_WARN ? (
+        <p className={`note ${bytes > 32 * 1024 ? 'bad' : 'warn'} small`} data-testid="ed-size">
+          About {(bytes / 1024).toFixed(1)} KB: a program can be at most 32 KB once saved (with every default filled in, a little more than here).
+        </p>
+      ) : null}
       {error ? (
         <p className="note bad" role="alert" data-testid="ed-error">
           {error}

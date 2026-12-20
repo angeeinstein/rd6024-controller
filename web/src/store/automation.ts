@@ -36,6 +36,9 @@ export interface AutomationStore {
   resultsError: string | null;
   /** the end of a run could not be fetched, also after every retry: the sentence */
   lastError: string | null;
+  /** the program each run executes (GET /api/run/program), by run id; null: none (constant power,
+      or not known: older firmware, 404) */
+  runPrograms: Record<number, Program | null>;
 }
 
 export const useAutomation = create<AutomationStore>(() => ({
@@ -49,6 +52,7 @@ export const useAutomation = create<AutomationStore>(() => ({
   results: null,
   resultsError: null,
   lastError: null,
+  runPrograms: {},
 }));
 
 export async function loadPrograms(): Promise<void> {
@@ -144,6 +148,28 @@ export async function startChecked(request: RunRequest, passed: RunCheck, versio
     if (!c) return { error: errorMessage(e) };
     // a 409 (the program changed, or nothing can start now) is never a passed check
     return { check: e instanceof ApiError && e.status === 409 ? { ...c, ok: false, message: e.message } : c };
+  }
+}
+
+const runProgramAsked = new Set<number>();
+/** The steps a run executes, fetched once per run id (GET /api/run/program) and kept by run id:
+    never taken from the library, which may have changed since the start. An answer for another
+    run is dropped; a run without an id (older firmware) or a 404 shows no step list. */
+export async function loadRunProgram(r: Pick<Run, 'id' | 'kind'>): Promise<void> {
+  const id = r.id;
+  if (typeof id !== 'number' || r.kind !== 'program' || runProgramAsked.has(id)) return;
+  runProgramAsked.add(id);
+  try {
+    const a = await api.runProgram();
+    if (a.run_id !== id) {
+      // the answer is about a newer run: ask again for this one when it is shown again
+      runProgramAsked.delete(id);
+      return;
+    }
+    useAutomation.setState((s) => ({ runPrograms: { ...s.runPrograms, [id]: a.program } }));
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) useAutomation.setState((s) => ({ runPrograms: { ...s.runPrograms, [id]: null } }));
+    else runProgramAsked.delete(id); // a failed request: tried again when the card asks next
   }
 }
 

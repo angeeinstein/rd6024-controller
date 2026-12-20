@@ -404,7 +404,8 @@ bool unavailable(char *err, size_t err_len) {
 }
 
 // Parses a request body: the program and its notes. 200; 422 with *out = {"error", "problems"}.
-int parse_body(const char *body, size_t len, rdc::Program &p, char *notes_out, size_t notes_len, cJSON **out) {
+int parse_body(const char *body, size_t len, rdc::Program &p, char *notes_out, size_t notes_len, cJSON **out,
+               char *err, size_t err_len) {
     ext_ptr<ProgramProblems> pr = ext_new<ProgramProblems>();
     if (!pr) {
         return 500;
@@ -425,6 +426,21 @@ int parse_body(const char *body, size_t len, rdc::Program &p, char *notes_out, s
         snprintf(notes_out, notes_len, "%s", notes->valuestring);
     }
     cJSON_Delete(o);
+    // The limit is on what is saved and returned (every default filled in, compact), so whatever GET
+    // gives can always be saved again.
+    cJSON *norm = program_json(p, notes_out);
+    char *text = norm != nullptr ? cJSON_PrintUnformatted(norm) : nullptr;
+    cJSON_Delete(norm);
+    if (text == nullptr) {
+        return 500;
+    }
+    const size_t size = strlen(text);
+    cJSON_free(text);
+    if (size > kProgramMaxBytes) {
+        snprintf(err, err_len, "This program is %.1f KB once every default is filled in; at most %u KB can be saved.",
+                 static_cast<double>(size) / 1024.0, static_cast<unsigned>(kProgramMaxBytes / 1024));
+        return 413;
+    }
     return 200;
 }
 
@@ -613,13 +629,13 @@ int program_lib_create(const char *body, size_t len, cJSON **out, char *err, siz
         return 503;
     }
     ext_ptr<rdc::Program> p = ext_new<rdc::Program>();
-    char *notes = static_cast<char *>(mem_alloc_ext(kProgramMaxBytes + 1));
+    char *notes = static_cast<char *>(mem_alloc_ext(len + 1)); // the notes are part of the body
     if (!p || notes == nullptr) {
         free(notes);
         snprintf(err, err_len, "Out of memory.");
         return 500;
     }
-    int st = parse_body(body, len, *p, notes, kProgramMaxBytes + 1, out);
+    int st = parse_body(body, len, *p, notes, len + 1, out, err, err_len);
     if (st != 200) {
         free(notes);
         if (st == 500) {
@@ -677,13 +693,13 @@ int program_lib_update(const char *id, const char *body, size_t len, cJSON **out
         }
     }
     ext_ptr<rdc::Program> p = ext_new<rdc::Program>();
-    char *notes = static_cast<char *>(mem_alloc_ext(kProgramMaxBytes + 1));
+    char *notes = static_cast<char *>(mem_alloc_ext(len + 1)); // the notes are part of the body
     if (!p || notes == nullptr) {
         free(notes);
         snprintf(err, err_len, "Out of memory.");
         return 500;
     }
-    int st = parse_body(body, len, *p, notes, kProgramMaxBytes + 1, out);
+    int st = parse_body(body, len, *p, notes, len + 1, out, err, err_len);
     if (st != 200) {
         free(notes);
         if (st == 500) {

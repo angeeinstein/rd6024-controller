@@ -43,7 +43,7 @@ import {
   xyPoints,
 } from '../src/lib/program';
 import { applySnapshot, applyState, applyStatus, selectAutoOff, selectRun, useApp } from '../src/store/app';
-import { isFetchingEnd, LAST_TRIES, loadLast, loadResults, watchRun, PROGRAM_CHANGED, REFRESH_FAILED, retryDelayMs, shownRun, startChecked, useAutomation } from '../src/store/automation';
+import { isFetchingEnd, LAST_TRIES, loadLast, loadResults, loadRunProgram, watchRun, PROGRAM_CHANGED, REFRESH_FAILED, retryDelayMs, shownRun, startChecked, useAutomation } from '../src/store/automation';
 import { setFetch } from '../src/api/client';
 import { MockDevice, resultsFileName } from '../mock/device';
 import { parseProgram } from '../mock/automation';
@@ -463,5 +463,41 @@ describe('starting a checked program', () => {
     const r = await startChecked({ program_id: 'p1' }, passed, 'v1', () => Promise.resolve('v1'));
     expect(bodies).toEqual([{ program_id: 'p1', revision: '0a1b2c3d' }]);
     expect(r).toEqual({ check: { ...current, ok: false, message: 'The program was changed since the check: check it again.' } });
+  });
+});
+
+describe('the steps a run executes', () => {
+  afterEach(() => setFetch((...a) => fetch(...a)));
+
+  it('come from GET /api/run/program by run id, not from the library: an edit after the start does not change them', async () => {
+    const asIt: Program = { ...blankProgram(), name: 'Mine', steps: [{ set: { v: 5, i: 1, on: true } }, { hold: { time_s: 10 } }] };
+    const edited: Program = { ...asIt, steps: [{ set: { v: 9, i: 1, on: true } }, { hold: { time_s: 99 } }] };
+    let answer: Response | (() => Response) = () => new Response(JSON.stringify({ run_id: 7, program: asIt }), { status: 200 });
+    const asked: string[] = [];
+    setFetch((url) => {
+      asked.push(String(url));
+      return Promise.resolve(typeof answer === 'function' ? answer() : answer);
+    });
+    useAutomation.setState({ runPrograms: {}, cache: {} });
+    await loadRunProgram({ id: 7, kind: 'program' });
+    expect(asked).toEqual(['/api/run/program']);
+    // the program is edited in the library afterwards: the run keeps its own steps
+    useAutomation.setState({ cache: { p1: { program: edited, info: {} as never } } });
+    expect(useAutomation.getState().runPrograms[7]?.steps).toEqual(asIt.steps);
+    // once per run id
+    await loadRunProgram({ id: 7, kind: 'program' });
+    expect(asked.length).toBe(1);
+    // an answer about another run is dropped
+    await loadRunProgram({ id: 8, kind: 'program' });
+    expect(useAutomation.getState().runPrograms[8]).toBeUndefined();
+    // 404 (or older firmware without the endpoint): no step list
+    answer = () => new Response(JSON.stringify({ error: 'No program.' }), { status: 404 });
+    await loadRunProgram({ id: 9, kind: 'program' });
+    expect(useAutomation.getState().runPrograms[9]).toBeNull();
+    // without a run id, or for constant power: not asked at all
+    const n = asked.length;
+    await loadRunProgram({ kind: 'program' });
+    await loadRunProgram({ id: 10, kind: 'power' });
+    expect(asked.length).toBe(n);
   });
 });

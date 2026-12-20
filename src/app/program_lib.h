@@ -31,12 +31,19 @@
 #include "psu_service.h"
 
 constexpr size_t kMaxSavedPrograms = 32;
+// What is saved and returned: the program with every default filled in (write_program_json) and its
+// notes, as compact JSON, at most 32 KB. A request body may be larger (48 KB): the API's own output
+// plus an editor's indentation must always be accepted again.
 constexpr size_t kProgramMaxBytes = 32 * 1024;
+constexpr size_t kProgramBodyMaxBytes = 48 * 1024;
 constexpr size_t kProgramIdSize = 48; // "p123" or "builtin:<file name>"
 constexpr const char *kBuiltinPrefix = "builtin:";
 // The JSON reader's tokens: a value takes at least 2 bytes ("1,"), so len / 2 + a few is enough for
-// any text; 8192 tokens (160 KB of PSRAM, for the time of one parse) is far more than a program of
-// 256 steps needs (about 12 per step), so a longer text is refused as too large rather than read.
+// any text. Whitespace (a 48 KB body) adds none: what counts is the program. A step takes at most
+// about 20 tokens (a wait_until with its condition, timeout and on_timeout: object, key, object,
+// 7 keys and values), so 256 steps need at most about 5,100, plus 16 conditions of up to 11 and a
+// dozen at the top level: about 5,300. 8192 tokens (8192 x 20 B = 160 KB of PSRAM, for the time of
+// one parse) cover every valid program; a text that needs more is refused with a sentence.
 constexpr size_t kProgramMaxTokens = 8192;
 
 // Problems of a program, as the core writes them (sentences, the JSON path first).

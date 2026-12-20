@@ -12,7 +12,7 @@ import { Icon } from '../../lib/icons';
 import { modelInfo } from '../../lib/models';
 import { cellText, COLUMN_INFO, endClass, endWords, fmtSec, isActive, KIND_TEXT, runKey, stepLine, xyChoices, xyPoints } from '../../lib/program';
 import { applyState, isStale, useApp } from '../../store/app';
-import { dismissLast, loadLast, loadProgram, refreshProgram, useAutomation } from '../../store/automation';
+import { dismissLast, loadLast, loadProgram, loadRunProgram, refreshProgram, useAutomation } from '../../store/automation';
 import { Row } from '../../ui/Card';
 import { HelpButton } from '../../ui/HelpButton';
 import { toast } from '../../ui/overlay-store';
@@ -59,10 +59,17 @@ export function RunView({ run: r, fetching = false }: { run: Run; fetching?: boo
   const model = useApp((s) => modelInfo(s.supply?.psu.model ?? s.status?.psu.model));
   const programs = useAutomation((s) => s.programs);
   const results = useAutomation((s) => (s.results?.key === runKey(r) ? s.results.data : null));
-  const program = useAutomation((s) => (r.program_id ? (s.cache[r.program_id]?.program ?? null) : null));
+  // the steps the run executes, by run id (never the library's copy, which may have changed)
+  const program = useAutomation((s) => (typeof r.id === 'number' ? (s.runPrograms[r.id] ?? null) : null));
   useEffect(() => {
-    if (r.program_id) loadProgram(r.program_id).catch(() => undefined);
-  }, [r.program_id]);
+    void loadRunProgram(r);
+  }, [r.id, r.kind]);
+  // "Run it again" starts the saved program as it is now: the library's copy
+  const saved = useAutomation((s) => (r.program_id ? (s.cache[r.program_id]?.program ?? null) : null));
+  const ended0 = r.outcome === 'done' || r.outcome === 'aborted';
+  useEffect(() => {
+    if (r.program_id && ended0) loadProgram(r.program_id).catch(() => undefined);
+  }, [r.program_id, ended0]);
   const lastError = useAutomation((s) => s.lastError);
   const [stopping, setStopping] = useState(false);
   const running = r.outcome === 'running' && !fetching;
@@ -187,7 +194,7 @@ export function RunView({ run: r, fetching = false }: { run: Run; fetching?: boo
         {ended && r.program_id ? (
           <details className="again">
             <summary>Run it again</summary>
-            <CheckStart request={{ program_id: r.program_id }} testId="run-again" version={program ? JSON.stringify(program) : ''} refresh={() => refreshProgram(r.program_id as string)} />
+            <CheckStart request={{ program_id: r.program_id }} testId="run-again" version={saved ? JSON.stringify(saved) : ''} refresh={() => refreshProgram(r.program_id as string)} />
           </details>
         ) : null}
         <div className={`kv-grid sess-kv${grey ? ' stale' : ''}`}>
