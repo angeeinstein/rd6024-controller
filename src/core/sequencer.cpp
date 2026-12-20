@@ -240,18 +240,18 @@ bool Sequencer::ramp_tick(const Step& s, const AutoReading& r, int64_t t, bool w
   const int64_t dt = t - ramp_t_;
   ramp_t_ = t;
   // The ramp moves only while the supply is seen.
-  if (r.link_ok && r.v && r.i && dt > 0) ramp_pos_ += dir * ramp_rate_ * static_cast<float>(dt) / 1000.0f;
+  if (r.link_ok && r.v && r.i && dt > 0)
+    ramp_pos_ += static_cast<double>(dir) * ramp_rate_ * static_cast<double>(dt) / 1000.0;
   // Never more than 1 s of the rate (or one register step) ahead of the value last written.
-  const float lead = std::fmax(ramp_rate_ * 1.0f, step);
+  const double lead = std::fmax(static_cast<double>(ramp_rate_), static_cast<double>(step));
   if (dir > 0) {
-    ramp_pos_ = std::fmin(ramp_pos_, std::fmin(cur + lead, ramp_target_));
+    ramp_pos_ = std::fmin(ramp_pos_, std::fmin(cur + lead, static_cast<double>(ramp_target_)));
   } else {
-    ramp_pos_ = std::fmax(ramp_pos_, std::fmax(cur - lead, ramp_target_));
+    ramp_pos_ = std::fmax(ramp_pos_, std::fmax(cur - lead, static_cast<double>(ramp_target_)));
   }
   if (!writing && !write_ready) return false;
   // In register steps, never past the position (and so never past the target).
-  const double q = dir > 0 ? std::floor(static_cast<double>(ramp_pos_) / step + 1e-3)
-                           : std::ceil(static_cast<double>(ramp_pos_) / step - 1e-3);
+  const double q = dir > 0 ? std::floor(ramp_pos_ / step + 1e-3) : std::ceil(ramp_pos_ / step - 1e-3);
   const long long qu = static_cast<long long>(q);
   if (qu == units(cur, step)) return false;
   x = static_cast<float>(static_cast<double>(qu) * step);

@@ -82,7 +82,10 @@ class Sequencer {
   bool dirty_ = false;
   int64_t last_write_t_ = -1;  // the tick (program time) of the last command with a write
   // ramp
-  float ramp_target_ = 0, ramp_rate_ = 0, ramp_pos_ = 0, ramp_from_ = 0;
+  float ramp_target_ = 0, ramp_rate_ = 0, ramp_from_ = 0;
+  // In double: the slowest ramp (1 uV/s, 0.2 uV per tick) must still move at 60 V, below a float's
+  // resolution there.
+  double ramp_pos_ = 0;
   int64_t ramp_t_ = 0;
   // wait_until
   ConditionWatch wait_watch_;

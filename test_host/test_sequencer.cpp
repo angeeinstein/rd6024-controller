@@ -196,6 +196,18 @@ TEST(a_slow_ramp_writes_one_register_step_at_a_time) {
   for (size_t k = 2; k < r.writes.size(); ++k) CHECK_NEAR(r.writes[k] - r.writes[k - 1], 2000, 250);
 }
 
+TEST(the_slowest_ramp_moves_at_a_high_setpoint) {
+  // Found by Codex: at 12 V a float cannot add 0.0000002 V (1 uV/s over 200 ms), so the slowest
+  // allowed ramp never moved and the program ran into its maximum duration.
+  Rig r;
+  r.start(P(R"({"format": 1, "name": "t", "max_duration_s": 20000, "steps": [
+      {"set": {"v": 12, "i": 2, "on": true}}, {"ramp": {"v": 12.01, "rate": 0.000001}}]})"));
+  r.ohms = 100;
+  r.run(10500 * 1000LL);
+  CHECK_EQ(r.seq.outcome(), AutoOutcome::done);  // 0.01 V at 1 uV/s: 10000 s
+  CHECK_NEAR(*r.seq.status().v_cmd, 12.01, 1e-4);
+}
+
 TEST(a_ramp_over_a_time_and_downwards) {
   Rig r;
   r.start(P(R"({"format": 1, "name": "t", "max_duration_s": 60, "steps": [
