@@ -42,7 +42,7 @@ import {
   xyPoints,
 } from '../src/lib/program';
 import { applySnapshot, applyStatus, selectAutoOff, selectRun, useApp } from '../src/store/app';
-import { isFetchingEnd, LAST_TRIES, loadLast, PROGRAM_CHANGED, REFRESH_FAILED, retryDelayMs, shownRun, startChecked, useAutomation } from '../src/store/automation';
+import { isFetchingEnd, LAST_TRIES, loadLast, watchRun, PROGRAM_CHANGED, REFRESH_FAILED, retryDelayMs, shownRun, startChecked, useAutomation } from '../src/store/automation';
 import { setFetch } from '../src/api/client';
 import { MockDevice, resultsFileName } from '../mock/device';
 import { parseProgram } from '../mock/automation';
@@ -320,6 +320,25 @@ describe('the live run in the app store', () => {
     expect(isFetchingEnd(live, null, false)).toBe(false);
     expect(retryDelayMs(0)).toBe(1000);
     expect(retryDelayMs(10)).toBe(30_000);
+  });
+
+  it('follows a run seen only through the heartbeat (no WebSocket) and fetches its end', async () => {
+    const calls: string[] = [];
+    setFetch((url) => {
+      calls.push(String(url));
+      return Promise.resolve(new Response(JSON.stringify({ run: run({ name: 'Heartbeat only', outcome: 'done', end: 'finished' }) }), { status: 200 }));
+    });
+    try {
+      useAutomation.setState({ last: null, lastError: null, results: null });
+      watchRun();
+      applyStatus({ ...dev.status(false), run: run({ name: 'Heartbeat only' }) }, 1);
+      expect(useApp.getState().supply).toBeNull();
+      applyStatus({ ...dev.status(false), run: null }, 2);
+      await vi.waitFor(() => expect(useAutomation.getState().last?.outcome).toBe('done'));
+      expect(calls.some((u) => u.endsWith('/api/run'))).toBe(true);
+    } finally {
+      setFetch((...a) => fetch(...a));
+    }
   });
 
   it('a program from the editor reads back as the same program in the mock', () => {

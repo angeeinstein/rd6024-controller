@@ -7,7 +7,7 @@ import { create } from 'zustand';
 import { api, ApiError, errorMessage } from '../api/client';
 import type { Program, ProgramInfo, Run, RunCheck, RunRequest, RunResults } from '../api/types';
 import { isActive, runKey } from '../lib/program';
-import { useApp } from './app';
+import { selectRun, useApp } from './app';
 
 const DISMISSED_KEY = 'rd6024.runDismissed';
 function readDismissed(): string | null {
@@ -228,9 +228,11 @@ let watching = false;
 export function watchRun(): void {
   if (watching) return;
   watching = true;
-  let prev: Run | null = useApp.getState().supply?.run ?? null;
+  // The same source as the screen (selectRun): the WebSocket state, or the heartbeat's copy while
+  // the WebSocket is not up, so a run seen only through /api/status is followed too.
+  let prev: Run | null = selectRun(useApp.getState());
   useApp.subscribe((s) => {
-    const r = s.supply?.run ?? null;
+    const r = selectRun(s);
     if (prev && !r) {
       useAutomation.setState({ last: prev });
       void loadLast();
