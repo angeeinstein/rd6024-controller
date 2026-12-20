@@ -21,6 +21,9 @@
 #include "psu_service.h"
 #include "regulator.h"
 
+uint32_t psu_run_begin_pending(const char *id); // below
+void psu_run_end_pending(uint32_t token);
+
 // A <run request>, parsed (api_run.cpp). Holds a whole Program: allocate it in PSRAM.
 struct RunRequest {
     bool power = false;              // constant power (`regulator`), else a program (`program`)
@@ -39,12 +42,24 @@ struct RunRequest {
     bool have_revision = false;
     uint32_t revision = 0;
     bool revision_changed = false;
+    // The pending start's registration (psu_run_begin_pending), ended at the latest with the request.
+    uint32_t pending = 0;
+    RunRequest() = default;
+    RunRequest(const RunRequest &) = delete;
+    RunRequest &operator=(const RunRequest &) = delete;
+    ~RunRequest() { psu_run_end_pending(pending); }
 };
 
-// The stop generation (see RunRequest::generation), and a bump of it: program_lib calls this for a
-// changed or deleted saved program.
+// The stop generation (see RunRequest::generation), bumped by STOP, the run's stop and "output off".
 uint32_t psu_run_generation(void);
-void psu_run_cancel_waiting_starts(void);
+
+// A start of a saved program that is on its way (loaded, waiting for its fresh reading): its id
+// counts as busy (psu_run_program_busy), so a PUT or DELETE cannot change the file between the load
+// and the start. program_lib registers it while it holds its own mutex, in the same critical
+// section that reads and parses the file. One at a time: 0 when another start is on its way (else
+// a token). Ended when the start is decided (started, refused) or the request is dropped.
+uint32_t psu_run_begin_pending(const char *id);
+void psu_run_end_pending(uint32_t token);
 
 // POST /api/run/check (start = false) and /api/run/start (start = true). Waits up to 2 s for a
 // status read sent after the request (and the temperatures a condition needs) outside the lock:
@@ -61,7 +76,7 @@ cJSON *psu_run_get(void);
 // POST /api/run/stop: always accepted; ends a run with the output off, without latching STOP.
 cJSON *psu_run_stop(psu_source_t src);
 
-// True while the saved program `id` runs (or its run is ending).
+// True while the saved program `id` runs (or its run is ending), or a start of it is on its way.
 bool psu_run_program_busy(const char *id);
 
 // GET /api/run/results(.csv): a copy of the result table of the running or last run.
@@ -70,6 +85,7 @@ struct RunResults {
     char name[rdc::kProgramNameSize] = "";
     int64_t started_unix_ms = 0; // 0 = the clock was not set
     int64_t started_t_ms = 0;    // since boot
+    uint32_t id = 0;             // <run>.id
     rdc::ResultTable table;
 };
 // 200, or 404 (no run since boot) with the sentence. `out` is large (~10 KB): PSRAM.

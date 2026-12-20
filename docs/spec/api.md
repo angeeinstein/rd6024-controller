@@ -346,8 +346,8 @@ format of a program, every end and its sentence are in `docs/spec/automation.md`
 | `GET /api/programs` | | `{"programs": [<program info>...]}`: the built-in examples first, then the saved ones in creation order |
 | `GET /api/programs/<id>` | | `{"program": <program>, "info": <program info>}`; 404 |
 | `POST /api/programs` | `<program>` | 200 `{"info": <program info>}` with a new `id`; 422 `{"error", "problems": [...]}` when it does not validate; 409 when 32 are saved |
-| `PUT /api/programs/<id>` | `<program>` | 200 `{"info"}`; 422 as above; 404; 409 for a built-in one, or while it runs |
-| `DELETE /api/programs/<id>` | | 200; 404; 409 for a built-in one, or while it runs |
+| `PUT /api/programs/<id>` | `<program>` | 200 `{"info"}`; 422 as above; 404; 409 for a built-in one, or while it runs or its start is pending |
+| `DELETE /api/programs/<id>` | | 200; 404; 409 for a built-in one, or while it runs or its start is pending |
 
 - `<program>` is the program JSON of `docs/spec/automation.md`; answers carry it with every default
   filled in.
@@ -370,7 +370,7 @@ format of a program, every end and its sentence are in `docs/spec/automation.md`
 | `POST /api/run/check` | `<run request>` | 200 `{"check": <run check>}` (also when `ok` is false); 409 `{"error", "check": <run check>}` when nothing could start now (link not `ok`, Local mode, STOP latched, another owner, a charge running, the output on): the check then has `ok: false`, the reason as `message`, and the request's own `problems`, so an editor can show them while the output is on |
 | `POST /api/run/start` | `<run request>` | 200 `{"run": <run>}`; 422 `{"error", "check": <run check>}` when the check refuses; 409 as for check |
 | `POST /api/run/stop` | none | 200 `{"run": <run> \| null}`; always accepted (like STOP, but the STOP latch is not set) |
-| `GET /api/run/results` | | `{"columns": ["t_s","step","v_set","i_set","v","i","p","samples","cc","at_stop"], "rows": [[...]...], "run": {"name", "started_utc"}}` of the running or last run (constant power: `"rows": []`); 404 when there is none |
+| `GET /api/run/results` | | `{"columns": ["t_s","step","v_set","i_set","v","i","p","samples","cc","at_stop"], "rows": [[...]...], "run": {"id", "name", "started_utc"}}` of the running or last run (constant power: `"rows": []`); 404 when there is none |
 | `GET /api/run/results.csv` | | the same as CSV (`text/csv`, the header `t_s,step,v_set_V,i_set_A,v_V,i_A,p_W,samples,cc,at_stop`, `.` decimal point, UTF-8, CRLF line ends; `cc` and `at_stop` are `true` or `false`), with `Content-Disposition: attachment; filename="<name>_<YYYY-MM-DD_HHMMSS>.csv"` (UTC; without a clock `run_<t_ms>.csv`; the name in this header is the file's name, and the client does not build its own); 404 when there is none |
 
 `<run request>` is exactly one of:
@@ -397,6 +397,11 @@ program was changed since the check: check it again.", "check": <the check of th
 version>}`, so a program edited between the check and the start never runs unchecked. The check
 itself ignores it.
 
+A saved program's start counts as busy from the moment it reads the file until it has started or
+was refused: a `PUT` or `DELETE` of that program meanwhile answers 409 "This program is starting
+or running: stop it first.". One such start is on its way at a time; a second start of a saved
+program meanwhile answers 409 "Another start is on its way. Try again in a moment."
+
 `<run check>`:
 ```json
 {"ok": true, "message": "Ready: 12 steps, at most 10 min, ends with the output off.",
@@ -413,7 +418,7 @@ itself ignores it.
 
 `<run>`:
 ```json
-{"kind": "program"|"power", "name": "Burn-in cycle", "program_id": "builtin:burn-in-cycle" | null,
+{"id": 2718281828, "kind": "program"|"power", "name": "Burn-in cycle", "program_id": "builtin:burn-in-cycle" | null,
  "outcome": "running"|"finishing"|"ending"|"done"|"aborted", "end": null | "finished" | ...,
  "text": "Step 4 of 12 (hold 50 s), pass 3 of 10.",
  "started_utc": "...", "elapsed_ms": 123000, "max_duration_s": 3600,
@@ -422,6 +427,8 @@ itself ignores it.
  "v_set": 12.0, "i_set": 2.0, "on": true, "v": 11.98, "i": 1.20, "p": 14.4,
  "ah": 0.12, "wh": 1.4, "missed_ms": 0, "rows": 0, "end_off": true}
 ```
+- `id` is different for every start (a counter from a random value at boot), so two runs of the
+  same program are told apart; `GET /api/run/results` carries it in its `run` object too.
 - `max_duration_s` is `null` for constant power without a duration. `step.index` counts from 0
   (the flat list); messages and result rows count steps from 1.
 - `end`: the `AutoEnd` key (`finished`, `stop_condition`, `stop`, `abort_condition`,

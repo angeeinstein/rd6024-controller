@@ -205,6 +205,9 @@ describe('mock runs', () => {
     expect(end.end).toBe('stop_condition');
     expect(end.text).toMatch(/^Ended because of the supply in constant current \(CC\) for 1 s, at \d\.\d\d V and 0\.4\d\d A measured\. The output was switched off\.$/);
     const res = call('GET', '/api/run/results').body as RunResults;
+    // the table names its run by the run's id; every start gets a new one
+    expect(typeof end.id).toBe('number');
+    expect(res.run.id).toBe(end.id);
     expect(res.columns).toEqual(['t_s', 'step', 'v_set', 'i_set', 'v', 'i', 'p', 'samples', 'cc', 'at_stop']);
     // the step counts from 1: the first measure is step 2
     expect(res.rows[0][1]).toBe(2);

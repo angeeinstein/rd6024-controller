@@ -348,7 +348,7 @@ int parse_power(const cJSON *pw, RunRequest *r, char *err, size_t len) {
 
 // <run request> -> RunRequest. 200 (r->problems may hold what the check reports), or the status
 // with the sentence.
-int parse_run_request(const cJSON *o, RunRequest *r, char *err, size_t len) {
+int parse_run_request(const cJSON *o, RunRequest *r, bool start, char *err, size_t len) {
     const cJSON *prog = cJSON_GetObjectItemCaseSensitive(o, "program");
     const cJSON *pid = cJSON_GetObjectItemCaseSensitive(o, "program_id");
     const cJSON *builder = cJSON_GetObjectItemCaseSensitive(o, "builder");
@@ -395,7 +395,7 @@ int parse_run_request(const cJSON *o, RunRequest *r, char *err, size_t len) {
             return 422;
         }
         snprintf(r->program_id, sizeof(r->program_id), "%s", pid->valuestring);
-        const int st = program_lib_load(r->program_id, &r->program, &r->revision, err, len);
+        const int st = program_lib_load(r->program_id, &r->program, &r->revision, start ? &r->pending : nullptr, err, len);
         if (st == 200) {
             r->have_revision = true;
             // Compared with the revision of the very bytes parsed (program_lib_load); the check
@@ -489,7 +489,7 @@ esp_err_t run_check_or_start(httpd_req_t *req, bool start) {
     }
     r->generation = generation;
     char err[kErrLen] = "";
-    const int st = parse_run_request(body, r.get(), err, sizeof(err));
+    const int st = parse_run_request(body, r.get(), start, err, sizeof(err));
     cJSON_Delete(body);
     if (st != 200) {
         return http_send_error(req, st, err);
@@ -605,6 +605,7 @@ esp_err_t handler_results(httpd_req_t *req) {
         cJSON_AddItemToArray(cols, cJSON_CreateString(c));
     }
     cJSON *run = cJSON_AddObjectToObject(head, "run");
+    cJSON_AddNumberToObject(run, "id", static_cast<double>(res->id));
     cJSON_AddStringToObject(run, "name", res->name);
     char iso[32];
     if (res->started_unix_ms > 0 && time_format_iso(res->started_unix_ms, iso, sizeof(iso))) {

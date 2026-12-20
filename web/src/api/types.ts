@@ -753,6 +753,8 @@ export type AutoEnd =
   | 'no_load';
 
 export interface Run {
+  /** different for every start (u32); absent from firmware before it */
+  id?: number;
   kind: 'program' | 'power';
   name: string;
   /** null for a builder, an inline program, and constant power */
@@ -812,7 +814,8 @@ export const QUIET_EVENTS: readonly string[] = ['program_step', 'power_step'] sa
 export interface RunResults {
   columns: string[];
   rows: (number | boolean | null)[][];
-  run: { name: string; started_utc: Utc };
+  /** id: the run the table belongs to (as Run.id; absent from older firmware) */
+  run: { id?: number; name: string; started_utc: Utc };
 }
 
 /** At least one; null or missing = not used. */

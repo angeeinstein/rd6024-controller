@@ -360,8 +360,10 @@ export function endClass(r: Pick<Run, 'outcome' | 'end'>): 'ok' | 'warn' | 'bad'
 /** A key for a run: its kind, what it runs and its name. Not its start time: that is null until
     the clock is set. Two runs of the same program share it, so a new run clears what belonged to
     the last one (store/automation.ts, watchRun). */
-export function runKey(r: Pick<Run, 'kind' | 'name' | 'program_id'> | null): string {
-  return r ? `${r.kind}:${r.program_id ?? ''}:${r.name}` : '';
+export function runKey(r: Pick<Run, 'kind' | 'name' | 'program_id' | 'id'> | null): string {
+  if (!r) return '';
+  // the run's id tells two starts of the same program apart (older firmware has none)
+  return `${r.kind}:${r.program_id ?? ''}:${r.name}${typeof r.id === 'number' ? `#${r.id}` : ''}`;
 }
 
 export const isActive = (r: Pick<Run, 'outcome'> | null | undefined) => !!r && (r.outcome === 'running' || r.outcome === 'finishing' || r.outcome === 'ending');

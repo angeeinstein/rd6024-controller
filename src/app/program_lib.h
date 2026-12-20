@@ -71,6 +71,9 @@ int program_lib_update(const char *id, const char *body, size_t len, cJSON **out
 int program_lib_delete(const char *id, char *err, size_t err_len);
 
 // A program by id for a run (saved or built in), parsed and validated, and its revision: the CRC-32
-// of the very bytes parsed (read under the library mutex). 200, or 422 (no such program, or it
-// does not validate with this firmware) / 503 with the sentence.
-int program_lib_load(const char *id, rdc::Program *out, uint32_t *revision, char *err, size_t err_len);
+// of the very bytes parsed (read under the library mutex). `pending` (a start; NULL for a check):
+// a saved program's start is registered as pending in the same critical section
+// (psu_run_begin_pending; the caller ends it, RunRequest does). 200, or 409 (another start is on
+// its way), 422 (no such program, or it does not validate with this firmware), 503.
+int program_lib_load(const char *id, rdc::Program *out, uint32_t *revision, uint32_t *pending, char *err,
+                     size_t err_len);

@@ -748,6 +748,8 @@ export const CSV_HEADER = 't_s,step,v_set_V,i_set_A,v_V,i_A,p_W,samples,cc,at_st
 abstract class MockRunBase {
   abstract readonly kind: 'program' | 'power';
   name: string;
+  /** different for every start (u32); the device assigns it */
+  id = 0;
   programId: string | null = null;
   startedUtc: string | null;
   /** run time, s */
@@ -863,6 +865,7 @@ abstract class MockRunBase {
     return {
       kind: this.kind,
       name: this.name,
+      id: this.id,
       program_id: this.programId,
       outcome: this.outcome,
       end: this.end,

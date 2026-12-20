@@ -182,6 +182,9 @@ export async function loadResults(r: Run): Promise<void> {
   resultsBusy = true;
   try {
     const data = await api.runResults();
+    // the table of another run (a newer start answered first): not this run's; the newer run
+    // fetches its own
+    if (typeof data.run?.id === 'number' && typeof r.id === 'number' && data.run.id !== r.id) return;
     useAutomation.setState({ results: { key: runKey(r), data }, resultsError: null });
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) useAutomation.setState({ results: null, resultsError: null });
@@ -237,11 +240,12 @@ export function watchRun(): void {
       useAutomation.setState({ last: prev });
       void loadLast();
     }
-    // a new run: forget the last one's table and the put-away one (runs of the same program
-    // share a key)
-    if (r && isActive(r) && (!prev || runKey(prev) !== runKey(r))) useAutomation.setState({ results: null, lastError: null });
-    if (r && r.rows > 0 && (!prev || prev.rows !== r.rows || runKey(prev) !== runKey(r))) void loadResults(r);
-    if (!prev && r && isActive(r)) {
+    // a new run (another key: with the firmware's run id, every start is one): forget the last
+    // one's table first, then fetch this one's
+    const fresh = !!r && (!prev || runKey(prev) !== runKey(r));
+    if (r && fresh && useAutomation.getState().results?.key !== runKey(r)) useAutomation.setState({ results: null, lastError: null });
+    if (r && r.rows > 0 && (fresh || prev?.rows !== r.rows)) void loadResults(r);
+    if (fresh && r && isActive(r)) {
       if (useAutomation.getState().dismissed !== null) {
         useAutomation.setState({ dismissed: null });
         try {

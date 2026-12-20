@@ -14,6 +14,7 @@ import {
   hasNaN,
   rampByRate,
   rampOfI,
+  runKey,
   copyName,
   copyOf,
   draftShapeError,
@@ -41,8 +42,8 @@ import {
   xyChoices,
   xyPoints,
 } from '../src/lib/program';
-import { applySnapshot, applyStatus, selectAutoOff, selectRun, useApp } from '../src/store/app';
-import { isFetchingEnd, LAST_TRIES, loadLast, watchRun, PROGRAM_CHANGED, REFRESH_FAILED, retryDelayMs, shownRun, startChecked, useAutomation } from '../src/store/automation';
+import { applySnapshot, applyState, applyStatus, selectAutoOff, selectRun, useApp } from '../src/store/app';
+import { isFetchingEnd, LAST_TRIES, loadLast, loadResults, watchRun, PROGRAM_CHANGED, REFRESH_FAILED, retryDelayMs, shownRun, startChecked, useAutomation } from '../src/store/automation';
 import { setFetch } from '../src/api/client';
 import { MockDevice, resultsFileName } from '../mock/device';
 import { parseProgram } from '../mock/automation';
@@ -337,6 +338,42 @@ describe('the live run in the app store', () => {
       await vi.waitFor(() => expect(useAutomation.getState().last?.outcome).toBe('done'));
       expect(calls.some((u) => u.endsWith('/api/run'))).toBe(true);
     } finally {
+      setFetch((...a) => fetch(...a));
+    }
+  });
+
+  it('two starts of the same program (same name, program_id and rows) are told apart by their id: the old table is not shown', async () => {
+    let serverId = 101;
+    const asked: string[] = [];
+    setFetch((url) => {
+      asked.push(String(url));
+      const table = { columns: ['t_s', 'step'], rows: [[serverId, 2]], run: { id: serverId, name: 'Same', started_utc: null } };
+      return Promise.resolve(new Response(JSON.stringify(String(url).endsWith('/api/run/results') ? table : { run: null }), { status: 200 }));
+    });
+    try {
+      useAutomation.setState({ last: null, lastError: null, results: null });
+      watchRun();
+      const a = run({ id: 101, name: 'Same', program_id: 'p1', rows: 1 });
+      const b = run({ id: 102, name: 'Same', program_id: 'p1', rows: 1 });
+      expect(runKey(a)).not.toBe(runKey(b));
+      expect(runKey({ ...a, id: undefined })).toBe('program:p1:Same'); // older firmware: as before
+      applySnapshot({ ...dev.state(), run: a }, [], []);
+      await vi.waitFor(() => expect(useAutomation.getState().results?.data.rows[0][0]).toBe(101));
+      expect(useAutomation.getState().results?.key).toBe(runKey(a));
+      // the next start: the old table goes at once, the new one is fetched
+      serverId = 102;
+      const before = asked.length;
+      applyState({ ...dev.state(), run: b });
+      expect(useAutomation.getState().results).toBeNull();
+      await vi.waitFor(() => expect(useAutomation.getState().results?.data.rows[0][0]).toBe(102));
+      expect(useAutomation.getState().results?.key).toBe(runKey(b));
+      expect(asked.length).toBeGreaterThan(before);
+      // an answer for another run than the one asked for is dropped
+      await loadResults(a);
+      expect(useAutomation.getState().results?.key).toBe(runKey(b));
+      expect(useAutomation.getState().results?.data.rows[0][0]).toBe(102);
+    } finally {
+      applySnapshot({ ...dev.state(), run: null }, [], []);
       setFetch((...a) => fetch(...a));
     }
   });

@@ -42,6 +42,8 @@
 #include "crc32.h"
 #include "charger.h"
 #include "esp_heap_caps.h"
+#include "esp_random.h"
+#include "health.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
 #include "events.h"
@@ -173,6 +175,20 @@ std::atomic<bool> g_stop_req{false};
 // saved program: a run start still waiting for its fresh reading (psu_run_check) does not start
 // when it changed meanwhile. Lock-free, so STOP stays lock-free.
 std::atomic<uint32_t> g_run_gen{0};
+// The start of a saved program on its way (psu_run_begin_pending), under g_mtx: one at a time.
+char g_run_pending_id[kProgramIdSize] = "";
+uint32_t g_run_pending_token = 0;
+uint32_t g_run_pending_seq = 0;
+// <run>.id: a new number for every start, from a random start at boot (esp_random), so two runs
+// of the same program, also across reboots, are told apart. Under g_mtx.
+uint32_t g_run_next_id = 0;
+
+void end_pending_locked(uint32_t token) {
+    if (token != 0 && token == g_run_pending_token) {
+        g_run_pending_token = 0;
+        g_run_pending_id[0] = '\0';
+    }
+}
 std::atomic<int> g_stop_src{PSU_SRC_WEB};
 TaskHandle_t g_task = nullptr;
 
@@ -1666,6 +1682,7 @@ struct RunCtx {
     // The start on the wall clock, fixed once: at the start, or (the clock set later) at the first
     // poll with the clock, as now minus the time run. Stable during the run and after it.
     int64_t started_unix_ms = 0;
+    uint32_t run_id = 0; // <run>.id
     // The auto-off record on its way to NVS: one at a time; the watcher is marked saved only once
     // the store worker has written it, and a failed write is tried again after kAutoOffRetryMs.
     bool ao_in_flight = false;
@@ -1962,6 +1979,7 @@ bool run_ready_locked(char *err, size_t len, bool output_too) {
 // What <run> needs, copied under the lock.
 struct RunView {
     bool present = false;
+    uint32_t id = 0;
     rdc::AutoKind kind = rdc::AutoKind::none;
     rdc::AutomationSession::Mode mode = rdc::AutomationSession::Mode::idle;
     rdc::AutoStatus st;
@@ -1985,6 +2003,7 @@ void run_view_locked(RunView &v) {
     v.mode = x.session.mode();
     v.st = x.session.status();
     snprintf(v.program_id, sizeof(v.program_id), "%s", x.program_id);
+    v.id = x.run_id;
     if (v.st.end == rdc::AutoEnd::reboot) {
         snprintf(v.name, sizeof(v.name), "%s", x.session.marker().name); // refused after a reboot
         v.program_id[0] = '\0';
@@ -2030,6 +2049,7 @@ cJSON *run_object(const RunView &v) {
     const bool ended = v.mode == rdc::AutomationSession::Mode::idle;
     const bool power = v.kind == rdc::AutoKind::power;
     cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "id", static_cast<double>(v.id)); // different for every start
     cJSON_AddStringToObject(o, "kind", power ? "power" : "program");
     cJSON_AddStringToObject(o, "name", v.name);
     if (v.program_id[0] != '\0') {
@@ -2503,6 +2523,9 @@ bool psu_service_start(void) {
     ESP_LOGI(TAG, "charge engine %u B in %s", static_cast<unsigned>(sizeof(ChargeCtx)),
              s->chg != nullptr && esp_ptr_external_ram(s->chg) ? "PSRAM" : "not allocated");
 
+    // <run>.id differs across reboots too: random, mixed with the boot counter (before Wi-Fi is up
+    // the hardware RNG is not fully random).
+    g_run_next_id = esp_random() ^ (static_cast<uint32_t>(health_boot_count()) * 2654435761u);
     // Programs, constant power and auto-off: the session holds a whole program and its result table
     // (about 35 KB), so it lives in PSRAM. Without it the controller runs, only those are refused.
     {
@@ -2518,6 +2541,7 @@ bool psu_service_start(void) {
         if (marker != StoredRecord::none) {
             if (s->run != nullptr) {
                 s->run->session.stored(marker == StoredRecord::valid ? &m : nullptr);
+                s->run->run_id = g_run_next_id++; // the refused run is a run of its own in GET /api/run
             } else {
                 s->run_orphan_stored = true;
             }
@@ -4367,8 +4391,28 @@ uint32_t psu_run_generation(void) {
     return g_run_gen.load();
 }
 
-void psu_run_cancel_waiting_starts(void) {
-    g_run_gen.fetch_add(1);
+uint32_t psu_run_begin_pending(const char *id) {
+    xSemaphoreTake(main_mtx(), portMAX_DELAY); // also before psu_service_start
+    uint32_t token = 0;
+    if (g_run_pending_token == 0 && id != nullptr) {
+        token = ++g_run_pending_seq;
+        if (token == 0) {
+            token = ++g_run_pending_seq; // 0 means "none"
+        }
+        g_run_pending_token = token;
+        snprintf(g_run_pending_id, sizeof(g_run_pending_id), "%s", id);
+    }
+    xSemaphoreGive(main_mtx());
+    return token;
+}
+
+void psu_run_end_pending(uint32_t token) {
+    if (token == 0) {
+        return;
+    }
+    xSemaphoreTake(main_mtx(), portMAX_DELAY);
+    end_pending_locked(token);
+    xSemaphoreGive(main_mtx());
 }
 
 int psu_run_check(const RunRequest &req, bool start, cJSON **out, char *err, size_t err_len) {
@@ -4465,7 +4509,10 @@ int psu_run_check(const RunRequest &req, bool start, cJSON **out, char *err, siz
             if (!c->ok && !c->busy) {
                 s.guard.release_ownership(rdc::Source::sequence);
             }
+            // Decided: from here the program is busy because it runs (or not at all), not pending.
+            end_pending_locked(req.pending);
             if (c->ok) {
+                s.run->run_id = g_run_next_id++;
                 snprintf(s.run->program_id, sizeof(s.run->program_id), "%s", req.power ? "" : req.program_id);
                 s.run->started_t_ms = now;
                 s.run->started_unix_ms = s.run->session.marker().started_unix_ms;
@@ -4520,11 +4567,14 @@ cJSON *psu_run_stop(psu_source_t src) {
 }
 
 bool psu_run_program_busy(const char *id) {
-    if (g_svc == nullptr || id == nullptr || id[0] == '\0') {
+    if (id == nullptr || id[0] == '\0') {
         return false;
     }
     Lock lock;
-    return run_owns_locked() && strcmp(g_svc->run->program_id, id) == 0;
+    if (g_run_pending_token != 0 && strcmp(g_run_pending_id, id) == 0) {
+        return true; // a start of it is on its way
+    }
+    return g_svc != nullptr && run_owns_locked() && strcmp(g_svc->run->program_id, id) == 0;
 }
 
 int psu_run_results(RunResults *out, char *err, size_t err_len) {
@@ -4545,6 +4595,7 @@ int psu_run_results(RunResults *out, char *err, size_t err_len) {
     snprintf(out->name, sizeof(out->name), "%s", out->power ? x.regulator().name : x.program().name);
     out->started_unix_ms = s.run->started_unix_ms;
     out->started_t_ms = s.run->started_t_ms;
+    out->id = s.run->run_id;
     if (out->power) {
         out->table.clear();
     } else {

@@ -256,6 +256,8 @@ export class MockDevice {
   private autoAcc = 0;
   private autoEndWaitMs = 0;
   private showEndedRun = false;
+  /** the id of the next run (u32) */
+  private nextRunId = (Math.random() * 2 ** 32) >>> 0;
   /** test hook: change this saved program when the next start arrives */
   editOnStart: { id: string; program: unknown } | null = null;
   /** the simulated load: the resistor (loadOhms), or a power LED (test hook: sim_load) */
@@ -921,7 +923,7 @@ export class MockDevice {
     return { ...c, ok: false, message: busy, problems: c.ok ? [] : c.problems };
   }
 
-  private resultsBody(): { columns: string[]; rows: (number | boolean)[][]; run: { name: string; started_utc: string | null } } | null {
+  private resultsBody(): { columns: string[]; rows: (number | boolean)[][]; run: { id: number; name: string; started_utc: string | null } } | null {
     const a = this.auto;
     if (!a) return null;
     const rd = (v: number, d: number) => Number(v.toFixed(d));
@@ -929,7 +931,7 @@ export class MockDevice {
       columns: RESULT_COLUMNS,
       // the step counts from 1, as in the messages
       rows: a.rows.map((r) => [rd(r.t_s, 3), r.step + 1, rd(r.v_set, 3), rd(r.i_set, 4), rd(r.v, 4), rd(r.i, 4), rd(r.p, 4), r.n, r.cc, r.at_stop]),
-      run: { name: a.name, started_utc: a.startedUtc },
+      run: { id: a.id, name: a.name, started_utc: a.startedUtc },
     };
   }
 
@@ -973,6 +975,11 @@ export class MockDevice {
         if (typeof b.revision === 'string' && b.revision !== c.check.revision) return { status: 409, body: { error: 'The program was changed since the check: check it again.', check: c.check } };
         if (!c.check.ok) return { status: 422, body: { error: c.check.message, check: c.check } };
         const run = c.start();
+        if (run) {
+          // a u32, different for every start: a counter from a random start, as the firmware
+          run.id = this.nextRunId;
+          this.nextRunId = (this.nextRunId + 1) >>> 0;
+        }
         if (!run) return { status: 422, body: { error: c.check.message, check: c.check } };
         this.auto = run;
         this.autoAcc = 0;

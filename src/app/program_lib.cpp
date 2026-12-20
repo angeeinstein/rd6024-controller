@@ -698,9 +698,12 @@ int program_lib_update(const char *id, const char *body, size_t len, cJSON **out
         snprintf(err, err_len, "There is no program with this id.");
         return 404;
     }
+    // Checked and written under the library mutex: a start registers itself as pending under the
+    // same mutex while it loads the file (program_lib_load), so either it loads these new bytes (and
+    // a revision it was checked with no longer matches) or this answers 409.
     if (psu_run_program_busy(id)) {
         free(notes);
-        snprintf(err, err_len, "This program is running. Stop it before changing it.");
+        snprintf(err, err_len, "This program is starting or running: stop it first.");
         return 409;
     }
     uint32_t revision = 0;
@@ -709,7 +712,6 @@ int program_lib_update(const char *id, const char *body, size_t len, cJSON **out
         write_failed_text(len * 2, err, err_len);
         return 500;
     }
-    psu_run_cancel_waiting_starts(); // a start of the old version still waiting does not start
     i->revision = revision;
     fill_info(*i, *p);
     set_notes(*i, notes);
@@ -736,8 +738,8 @@ int program_lib_delete(const char *id, char *err, size_t err_len) {
         snprintf(err, err_len, "There is no program with this id.");
         return 404;
     }
-    if (psu_run_program_busy(id)) {
-        snprintf(err, err_len, "This program is running. Stop it before deleting it.");
+    if (psu_run_program_busy(id)) { // as in update: under the library mutex
+        snprintf(err, err_len, "This program is starting or running: stop it first.");
         return 409;
     }
     char path[64];
@@ -746,7 +748,6 @@ int program_lib_delete(const char *id, char *err, size_t err_len) {
         snprintf(err, err_len, "The program could not be deleted from the controller's flash.");
         return 500;
     }
-    psu_run_cancel_waiting_starts();
     free(i->notes);
     const size_t k = static_cast<size_t>(i - g_lib->saved);
     for (size_t j = k + 1; j < g_lib->saved_count; j++) {
@@ -757,7 +758,8 @@ int program_lib_delete(const char *id, char *err, size_t err_len) {
     return 200;
 }
 
-int program_lib_load(const char *id, rdc::Program *out, uint32_t *revision, char *err, size_t err_len) {
+int program_lib_load(const char *id, rdc::Program *out, uint32_t *revision, uint32_t *pending, char *err,
+                     size_t err_len) {
     if (g_lib == nullptr) {
         snprintf(err, err_len, "There is no program with this id.");
         return 422;
@@ -794,6 +796,15 @@ int program_lib_load(const char *id, rdc::Program *out, uint32_t *revision, char
     if (i == nullptr) {
         snprintf(err, err_len, "There is no program with this id.");
         return 422;
+    }
+    if (pending != nullptr) {
+        // A start: registered in the same critical section that reads the file, so no PUT or DELETE
+        // can come between this load and the start (psu_run_program_busy).
+        *pending = psu_run_begin_pending(id);
+        if (*pending == 0) {
+            snprintf(err, err_len, "Another start is on its way. Try again in a moment.");
+            return 409;
+        }
     }
     bool newer = false;
     // Read and parsed under the library mutex: the revision is that of the very bytes parsed.
