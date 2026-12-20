@@ -269,7 +269,8 @@ void AutoWatch::begin(int64_t now_ms, const ConditionList& abort_if, int64_t max
   what_ = what != nullptr ? what : "the program";
 }
 
-AutoEnd AutoWatch::check(const AutoReading& r, bool commanded_on, float ah, float wh, char* text, size_t len) {
+AutoEnd AutoWatch::check(const AutoReading& r, std::optional<bool> commanded_on, float ah, float wh, char* text,
+                         size_t len) {
   const int64_t now = r.now_ms;
   TextBuf t(text, len);
   if (r.front_panel) {
@@ -291,9 +292,16 @@ AutoEnd AutoWatch::check(const AutoReading& r, bool commanded_on, float ah, floa
   } else {
     missing_since_ = -1;
   }
-  if (valid && commanded_on && r.settled && r.new_status && !*r.output_on) {
+  if (valid && commanded_on && *commanded_on && r.settled && r.new_status && !*r.output_on) {
     t.s("The output went off without a command (at the supply, or by its own cut-off); ").s(what_).s(" stopped.");
     return AutoEnd::output_off;
+  }
+  // The other way round: commanded off, confirmed (nothing outstanding), and a fresh read still on.
+  // An "off" the supply acknowledged but ignored must not leave the output on through the run's
+  // off time: the run ends, and its end sends the off as a retried STOP write until read back.
+  if (valid && commanded_on && !*commanded_on && r.settled && r.new_status && *r.output_on) {
+    t.s("The supply's output is still on, not off as ").s(what_).s(" set it; ").s(what_).s(" stopped.");
+    return AutoEnd::external;
   }
   for (size_t k = 0; k < abort_if_.count; ++k) {
     const Condition& c = abort_if_.list[k];

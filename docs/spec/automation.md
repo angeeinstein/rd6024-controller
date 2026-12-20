@@ -222,7 +222,7 @@ as the event's text). Numbers are written as the code writes them ("60.0 °C", "
 | `front_panel` | aborted | "A setpoint or the output was changed at the supply itself; the program stopped." | off |
 | `output_off` | aborted | "The output went off without a command (at the supply, or by its own cut-off); the program stopped." | off |
 | `protection` | aborted | "The supply's own protection (OVP, OCP or temperature) switched the output off; the program stopped." | off |
-| `external` | aborted | "A write to the supply failed; the run stopped." / "A setpoint was refused: (the guard's sentence)" / "The supply holds 5.00 V and 0.50 A, not the 5.00 V and 1.00 A that were set; the run stopped." / for lowered limits, the firmware's sentence | off |
+| `external` | aborted | "The supply's output is still on, not off as the program set it; the program stopped." (an "off" the supply acknowledged but ignored, seen once nothing is outstanding) / "A write to the supply failed; the run stopped." / "A setpoint was refused: (the guard's sentence)" / "The supply holds 5.00 V and 0.50 A, not the 5.00 V and 1.00 A that were set; the run stopped." / for lowered limits, the firmware's sentence | off |
 | `no_load` | aborted | "No load, or the load needs less current than the supply measures (0.15 A); constant power stopped." | off |
 | `reboot` | aborted | "A program ("Burn-in") was running when the controller restarted. Runs do not resume after a restart; the output is switched off." | off |
 

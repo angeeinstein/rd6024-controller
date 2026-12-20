@@ -132,7 +132,8 @@ AutoCommand Sequencer::tick(const AutoReading& r, bool write_ready) {
   if (r.new_status && r.output_on) energy_.sample(t, *r.output_on, r.v.value_or(NAN), r.i.value_or(NAN));
   const AutoReading rel = shifted_reading(r, origin_);  // the checks run on the program's own clock
   char text[160];
-  const AutoEnd end = watch_.check(rel, on_cmd_, energy_.ah(), energy_.wh(), text, sizeof text);
+  const AutoEnd end = watch_.check(rel, last_write_t_ >= 0 ? std::optional<bool>(on_cmd_) : std::nullopt,
+                                   energy_.ah(), energy_.wh(), text, sizeof text);
   if (end != AutoEnd::none) {
     finish_abort(t, end, text);
     update_status(t, &rel);

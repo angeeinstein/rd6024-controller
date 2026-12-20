@@ -233,7 +233,8 @@ class AutoWatch {
   // output off without a command (commanded on, settled, a fresh reading shows it off), each
   // abort_if condition, a temperature an abort_if needs missing (kAutoTempMissingMs), the maximum
   // duration. Returns the end and writes its sentence into `text`; AutoEnd::none to go on.
-  AutoEnd check(const AutoReading& r, bool commanded_on, float ah, float wh, char* text, size_t len);
+  // commanded_on: the output state the engine last commanded (nullopt before its first write).
+  AutoEnd check(const AutoReading& r, std::optional<bool> commanded_on, float ah, float wh, char* text, size_t len);
   int64_t started_ms() const { return t0_; }
 
  private:
