@@ -697,7 +697,7 @@ changing the core.
 | 0. Hardware check | Section 2.3 with a USB-TTL adapter and `tools/rd_probe.py`; header pinout; ESP32 board chosen | `docs/hardware/rd6024.md` written; poll budget known |
 | 1. Skeleton | PlatformIO/ESP-IDF project with VibraShock's Wi-Fi, OTA, release script and UI shell taken over; NVS, health, simulated RD6024 | UI shows simulated values on a phone; OTA works |
 | 2. Supply control | Modbus driver, poll scheduler, guard and limits, Control and Supply screens, live chart, presets, settings, clock | Everything the Riden software does, on the real supply |
-| 3. benchlink | Manifest, traits, telemetry, events, STOP, NVS provisioning | Passes `benchlink-agent conform`; controllable from the dashboard and by Claude |
+| 3. benchlink (after 4–6, D14) | Manifest, traits, telemetry, events, STOP, NVS provisioning | Passes `benchlink-agent conform`; controllable from the dashboard and by Claude |
 | 4. Automation and recording | Ramps, timers, auto-off, constant power, sequences, recordings, CSV | |
 | 5. Battery charging | Library, profiles, state machine, IR, SoC, history; first in simulation, then on real batteries under supervision | One Li-ion, one LiFePO4 and one lead-acid charge recorded and checked |
 | 6. Extras | Sweeps/I-V, SCPI, Modbus TCP, MQTT, notifications, help pages complete | |
@@ -711,7 +711,8 @@ changing the core.
 | 0 | Tools ready (`tools/`, `docs/hardware/phase0.md`); measurements by the owner pending |
 | 1 | Built: core (tested on the PC), web UI (tested against a mock), firmware (builds with 0 warnings, includes a simulated supply). **The firmware has not been started on a board yet.** |
 | 2 | Partly built with phase 1: Control and Supply screens, live chart, presets, settings, limits. Waits for phase 0 for the transport (TTL/RS485), the speed and the new settings registers. |
-| 3–4 | Not started |
+| 3 | Not started; after phases 4–6 (D14) |
+| 4 | Automation engines built in the core and tested in simulation (programs with ramps, holds, conditions, repeats and measurements; sweeps; constant power; auto-off), sharing the charger's session safety; spec in `docs/spec/automation.md`. Not yet in the firmware or the UI; recording not started. |
 | 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot. In the firmware (supply task, battery library and session history on LittleFS, resume from NVS, simulated battery load) and the web UI (Battery screen), tested against the simulated supply and the mock. Never run on a real supply or battery. Max Power and the supply's battery cut-off are not set yet (registers unknown until phase 0). |
 | 6 | Not started |
 
@@ -733,6 +734,8 @@ changing the core.
 | D11 | 2026-12-18 | Expansions (SD card, balance input, PD controller, sensors, relay, fan) are optional modules, detected at boot and never blocking | Owner plans to add hardware later |
 | D12 | 2026-12-18 | A charge resumes after a controller reboot only when the gap is known and at most 10 min, the output and setpoints are as the charger left them, the battery voltage is within 5 % of the last reading, and the profile still gives the same plan; otherwise the output goes off with a reason | The supply keeps safe setpoints during a reboot, so a short one should not end a charge; anything that may have changed (another battery, an edited profile, a knob) ends it |
 | D13 | 2026-12-18 | Nickel faster than C/10 always needs the temperature probe; the profile format cannot allow more | A constant current does not stop by itself; the review showed a 1 C charge on the timer alone overheating the model battery |
+| D14 | 2026-12-20 | The supply's own features (automation, recording, extras) come before the benchlink integration; phase 3 moves after phases 4–6 | Owner: benchlink will probably need changes to expose everything the supply offers, so it is easier to do once those features exist |
+| D15 | 2026-12-20 | An armed auto-off (manual mode) is re-armed after a controller reboot, but only when the output is still on with the same setpoints as before; otherwise it is not, and an event says so | Owner: without it a reboot would silently drop "off after 2 h" and leave the output on |
 
 These move to `docs/decisions.md` with the first code.
 

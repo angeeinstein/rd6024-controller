@@ -66,18 +66,17 @@ CheckResult ChargeSession::start(ChargePort& port, int64_t now, const Battery& b
   have_backstop_ = false;
   not_set_ = 0;
   wrote_protection_ = false;
-  have_commanded_ = false;
+  core_.forget_commanded();
   last_tick_ms_ = now;
-  panel_latch_ = false;
-  erase_pending_ = false;  // this session's saves replace what an earlier one left
+  core_.take_front_panel();
+  core_.clear_erase_pending();  // this session's saves replace what an earlier one left
   // Stored before the output goes on: a reboot from here on finds the session. The first command
   // (backstop, setpoints, "on") waits until the save is committed (poll()).
   save(port, now);
   port.battery_fast(true);
-  await_commit_ = true;
-  await_since_ = now;
+  core_.begin_commit_wait(now);
   if (port.save_committed()) {
-    await_commit_ = false;
+    core_.cancel_commit_wait();
     apply(port, ch_.last_command(), Call::start, now);
   }
   return r;
@@ -138,21 +137,11 @@ void ChargeSession::apply(ChargePort& port, const ChargeCommand& c, Call call, i
     }
   }
   if (c.setpoints_changed && call != Call::stop && running) {
-    const Setpoints sp = changed_setpoints(c.setpoints, port.current(), port.v_step(), port.i_step());
-    if (sp.v_set || sp.i_set || sp.on) {
-      const int st = port.set_setpoints(sp, why, sizeof why);
-      if (st != 200) {
-        if (depth == 0) {
-          port.event(EventLevel::warning, "setpoint_refused", why);
-          apply(port, ch_.abort(now, AbortReason::external, why), call, now, 1);
-          return;
-        }
-      }
-    }
-    if (c.setpoints.v_set && c.setpoints.i_set) {
-      have_commanded_ = true;
-      commanded_v_ = *c.setpoints.v_set;
-      commanded_i_ = *c.setpoints.i_set;
+    // The changed part through the guard; the commanded V and I are kept for the read-back.
+    if (core_.send(port, c.setpoints, why, sizeof why) != 200 && depth == 0) {
+      port.event(EventLevel::warning, "setpoint_refused", why);
+      apply(port, ch_.abort(now, AbortReason::external, why), call, now, 1);
+      return;
     }
   }
   if (!running && c.outcome != ChargeOutcome::none) {
@@ -189,23 +178,14 @@ void ChargeSession::end(ChargePort& port, int64_t now) {
 }
 
 void ChargeSession::begin_ending(ChargePort& port, int64_t now) {
-  port.stop_write();
+  core_.begin_ending(port, now);
   mode_ = Mode::ending;
-  ending_since_ = now;
-  stop_done_ms_ = -1;
-}
-
-void ChargeSession::resend_off(ChargePort& port) {
-  // The off again, within the same end: the 30 s deadline of begin_ending() keeps running, so
-  // retries can never postpone the STOP latch.
-  port.stop_write();
-  stop_done_ms_ = -1;
 }
 
 void ChargeSession::release(ChargePort& port) {
   port.release_output();
   port.battery_fast(false);
-  if (!erase_pending_) port.erase();  // else: once the output reads off (poll_erase)
+  if (!core_.erase_pending()) port.erase();  // else: once the output reads off (SessionCore::poll_erase)
   mode_ = Mode::idle;
   meta_.tracker.clear();
   if (wrote_protection_) {
@@ -234,52 +214,10 @@ void ChargeSession::restore_protection(ChargePort& port) {
 }
 
 void ChargeSession::poll_ending(ChargePort& port, const LinkSnapshot& snap, bool owner_is_charger) {
-  const int64_t now = snap.now_ms;
-  if (port.stop_write_pending()) {
-    stop_done_ms_ = -1;
-  } else if (stop_done_ms_ < 0) {
-    stop_done_ms_ = now;
-  }
-  // STOP from the person took the output: once its STOP write is confirmed, STOP is in charge (also
-  // when it is released and the output is switched on by hand, or Local mode follows).
-  if (!owner_is_charger) {
-    if (stop_done_ms_ >= 0) release(port);
-    return;
-  }
-  const bool read_after = snap.state != nullptr && snap.state->output && snap.status_read_ms && stop_done_ms_ >= 0 &&
-                          *snap.status_read_ms > stop_done_ms_;
-  if (read_after && !*snap.state->output) {
-    release(port);
-    return;
-  }
-  if (read_after && *snap.state->output) {
-    // Confirmed, but on again (switched on at the supply): the off again, within the same deadline.
-    resend_off(port);
-  }
-  if (now - ending_since_ >= kEndConfirmMs) {
-    // Never left on unwatched: STOP is latched (the person releases it), and the stored session
-    // stays until a status read shows the output off.
-    port.latch_stop();
-    port.event(EventLevel::alarm, "charge_off_unconfirmed",
-               "The supply did not confirm the output off within 30 s; STOP is now latched.");
-    erase_pending_ = true;
-    erase_stop_done_ms_ = -1;
-    release(port);
-  }
-}
-
-void ChargeSession::poll_erase(ChargePort& port, const LinkSnapshot& snap) {
-  if (!erase_pending_) return;
-  if (port.stop_write_pending()) {
-    erase_stop_done_ms_ = -1;
-    return;
-  }
-  if (erase_stop_done_ms_ < 0) erase_stop_done_ms_ = snap.now_ms;
-  if (snap.state != nullptr && snap.state->output && !*snap.state->output && snap.status_read_ms &&
-      *snap.status_read_ms > erase_stop_done_ms_) {
-    erase_pending_ = false;
-    port.erase();
-  }
+  // The read-back of the off, the resend, the 30 s deadline with the STOP latch and its alarm:
+  // SessionCore. After an unconfirmed end the stored session stays (erase_pending) until a status
+  // read shows the output off.
+  if (core_.poll_ending(port, snap, owner_is_charger) != SessionCore::EndStep::waiting) release(port);
 }
 
 // ---- STOP, failures, aborts -----------------------------------------------------------------------
@@ -294,12 +232,12 @@ void ChargeSession::abort(ChargePort& port, int64_t now, AbortReason reason, con
   if (mode_ == Mode::ending) {
     // The off again (e.g. "output off" or "stop" while the end waits for its read-back), within
     // the same deadline.
-    resend_off(port);
+    core_.resend_off(port);
     return;
   }
-  if (mode_ == Mode::running && await_commit_) {
+  if (mode_ == Mode::running && core_.awaiting_commit()) {
     // Nothing was sent yet: end without a first "on".
-    await_commit_ = false;
+    core_.cancel_commit_wait();
   }
   if (mode_ == Mode::running) {
     apply(port, ch_.abort(now, reason, text), Call::tick, now);
@@ -312,12 +250,11 @@ void ChargeSession::abort(ChargePort& port, int64_t now, AbortReason reason, con
 
 bool ChargeSession::verify_setpoints(ChargePort& port, const Measurement& m, int64_t now) {
   // A front-panel change is the engine's own abort (with its own reason and sentence).
-  if (m.front_panel_change || !have_commanded_ || !m.v_set || !m.i_set || port.writes_outstanding()) return true;
-  const float tol_v = 1.5f * port.v_step(), tol_i = 1.5f * port.i_step();
-  if (std::fabs(*m.v_set - commanded_v_) <= tol_v && std::fabs(*m.i_set - commanded_i_) <= tol_i) return true;
+  const std::optional<SessionCore::Mismatch> x = core_.readback(port, m.v_set, m.i_set, m.front_panel_change);
+  if (!x) return true;
   char text[160];
-  TextBuf(text, sizeof text).s("The supply holds ").f(*m.v_set, 2).s(" V and ").f(*m.i_set, 2).s(" A, not the ")
-      .f(commanded_v_, 2).s(" V and ").f(commanded_i_, 2).s(" A the charger set; the charge stopped.");
+  TextBuf(text, sizeof text).s("The supply holds ").f(x->v_read, 2).s(" V and ").f(x->i_read, 2).s(" A, not the ")
+      .f(x->v_cmd, 2).s(" V and ").f(x->i_cmd, 2).s(" A the charger set; the charge stopped.");
   apply(port, ch_.abort(now, AbortReason::external, text), Call::tick, now);
   return false;
 }
@@ -401,7 +338,7 @@ void ChargeSession::resume_step(ChargePort& port, const LinkSnapshot& snap) {
   last_v_ = m.v;
   last_i_ = m.i;
   have_backstop_ = false;
-  have_commanded_ = false;
+  core_.forget_commanded();
   last_tick_ms_ = now;
   port.battery_fast(true);
   apply(port, ch_.last_command(), Call::resume, now);
@@ -414,7 +351,7 @@ void ChargeSession::poll(ChargePort& port, const LinkSnapshot& snap, bool owner_
   switch (mode_) {
     case Mode::idle:
       restore_protection(port);
-      poll_erase(port, snap);
+      if (core_.poll_erase(port, snap)) port.erase();
       return;
 
     case Mode::resume_pending:
@@ -435,17 +372,16 @@ void ChargeSession::poll(ChargePort& port, const LinkSnapshot& snap, bool owner_
 
   // A front-panel change counts at the next tick, whenever that is: the caller clears its flag
   // after every poll.
-  if (snap.front_panel_change) panel_latch_ = true;
-  if (await_commit_) {
+  core_.note_front_panel(snap.front_panel_change);
+  if (core_.awaiting_commit()) {
     if (!owner_is_charger) {  // STOP before anything was sent
-      await_commit_ = false;
+      core_.cancel_commit_wait();
       apply(port, ch_.stop(now), Call::stop, now);
       return;
     }
-    const bool committed = port.save_committed();
-    if (!committed && now - await_since_ < kCommitWaitMs) return;
-    await_commit_ = false;
-    if (!committed)
+    const SessionCore::Commit commit = core_.poll_commit(port.save_committed(), now);
+    if (commit == SessionCore::Commit::wait) return;
+    if (commit == SessionCore::Commit::go_late)
       port.event(EventLevel::warning, "charge_warning",
                  "The charge could not be saved in the controller's memory in time: this charge cannot resume after "
                  "a reboot.");
@@ -462,8 +398,7 @@ void ChargeSession::poll(ChargePort& port, const LinkSnapshot& snap, bool owner_
   if (since < kTickMs || (!status_read && since < kTickLateMs)) return;
   last_tick_ms_ = now;
   Measurement m = make_measurement(snap, terminal());
-  m.front_panel_change = panel_latch_;
-  panel_latch_ = false;
+  m.front_panel_change = core_.take_front_panel();
   meta_.tracker.observe(m);
   if (m.v) last_v_ = m.v;
   if (m.i) last_i_ = m.i;

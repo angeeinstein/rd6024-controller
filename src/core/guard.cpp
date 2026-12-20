@@ -90,6 +90,26 @@ size_t format_number(float value, char* buf, size_t size) {
   if (!std::isfinite(value)) {
     const char* text = std::isnan(value) ? "nan" : (value > 0 ? "inf" : "-inf");
     while (*text) tmp[n++] = *text++;
+  } else if (std::fabs(value) >= 1e15f) {
+    // Too large for the milli count below (it would overflow a long long): "1.235e+20".
+    double m = std::fabs(static_cast<double>(value));
+    int e = static_cast<int>(std::floor(std::log10(m)));
+    m /= std::pow(10.0, e);
+    long long mm = std::llround(m * 1000.0);  // 1000 .. 10000
+    if (mm >= 10000) {
+      mm /= 10;
+      ++e;
+    }
+    if (value < 0) tmp[n++] = '-';
+    tmp[n++] = static_cast<char>('0' + mm / 1000);
+    tmp[n++] = '.';
+    tmp[n++] = static_cast<char>('0' + (mm / 100) % 10);
+    tmp[n++] = static_cast<char>('0' + (mm / 10) % 10);
+    tmp[n++] = static_cast<char>('0' + mm % 10);
+    tmp[n++] = 'e';
+    tmp[n++] = '+';
+    if (e >= 10) tmp[n++] = static_cast<char>('0' + e / 10);
+    tmp[n++] = static_cast<char>('0' + e % 10);
   } else {
     long long milli = std::llround(static_cast<double>(value) * 1000.0);
     if (milli < 0) {

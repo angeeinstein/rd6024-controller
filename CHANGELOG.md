@@ -104,6 +104,20 @@ turns that section into its notes.
   - **Simulator:** the simulated supply can have a battery as its load (Settings › Device), so a
     charge can be tried without hardware.
 
+- Automation engines in the portable core (phase 4; not yet in the firmware or the UI), described
+  in `docs/spec/automation.md`:
+  - **programs:** step lists with set, ramp, hold, wait until, repeat and measure, with abort and
+    stop conditions and a time limit; soft start, timed output and sweeps (with a result table and
+    compliance stops) are built from a few fields; five example programs in `programs/`;
+  - **constant power:** holds a power by adjusting the voltage or the current, stable on resistors,
+    lamps and Peltier elements;
+  - **auto-off in manual mode:** off when the current stays low, after a set Ah or Wh, above a
+    voltage or temperature, at a set time, or after a set on-time, each with a sentence why;
+  - every engine owns the output through the guard and shares the charger's safeguards (one
+    session core for both): STOP, the confirmed "off" at the end, aborts on failed or mismatched
+    writes, front-panel changes, lost links and lowered limits;
+  - programs are not resumed after a controller reboot: the output goes off instead.
+
 ### Fixed
 - `rd_probe.py`:
   - closed input no longer counts as consent;

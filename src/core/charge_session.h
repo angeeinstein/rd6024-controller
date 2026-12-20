@@ -4,6 +4,9 @@
 //   idle ──start()──► running ──(done, abort, STOP, a failed write)──► ending ──(off read back)──► idle
 //   stored() at boot ──► resume_pending ──► running, or (refused) ──► ending / idle
 //
+//  - The read-back check, the front-panel latch, the commit wait and the end (STOP write, read
+//    back, 30 s deadline, STOP latch) are SessionCore (session_core.h), shared with the automation
+//    session (automation_session.h); this file adds what only a charge has.
 //  - The supply side is a ChargePort: the psu service in the firmware, the simulated supply in the
 //    tests. All calls come from one task (the firmware: under the service mutex).
 //  - running: poll() ticks the engine at 1 Hz (right after a status read, at the latest 1.25 s
@@ -42,6 +45,7 @@
 #include "charger.h"
 #include "events.h"
 #include "guard.h"
+#include "session_core.h"
 
 namespace rdc {
 
@@ -77,44 +81,23 @@ struct SessionMeta {
 };
 static_assert(std::is_trivially_copyable<SessionMeta>::value, "SessionMeta is stored as a blob");
 
-// The supply side, as the session needs it.
-class ChargePort {
+// The supply side, as the charge session needs it: the common part (session_core.h) with the
+// guard as Source::charger, plus what only a charge uses.
+class ChargePort : public OutputPort {
  public:
-  virtual ~ChargePort() = default;
-  // The setpoints in effect: the last read, overlaid with accepted writes not read back yet.
-  virtual Setpoints current() = 0;
-  // Register steps of the model (V, A).
-  virtual float v_step() = 0;
-  virtual float i_step() = 0;
-  // Writes accepted but not yet confirmed by a status read (queued, on the wire, or waiting for
-  // the read-back).
-  virtual bool writes_outstanding() = 0;
-  // The guard (Source::charger), then the write queue. 200, or the status with a sentence in why.
-  virtual int set_setpoints(const Setpoints& sp, char* why, size_t len) = 0;
   // M0 OVP/OCP (registers 82/83), checked against `against`. 200, or the status with a sentence.
   virtual int set_protection(std::optional<float> ovp, std::optional<float> ocp, const Setpoints& against, char* why,
                              size_t len) = 0;
   virtual bool model_known() = 0;
   virtual float ovp_ceiling() = 0;
   virtual float ocp_ceiling() = 0;
-  // Output off as the scheduler's STOP write: ahead of everything, retried until the supply
-  // confirms it, without latching STOP in the guard.
-  virtual void stop_write() = 0;
-  virtual bool stop_write_pending() = 0;
-  // STOP as the STOP button gives it: latched in the guard (the output goes back to manual), sent
-  // ahead of everything. For an end whose "off" the supply never confirmed.
-  virtual void latch_stop() = 0;
-  // The output goes back to manual (if the charger still owns it).
-  virtual void release_output() = 0;
   virtual void battery_fast(bool on) = 0;
-  virtual void event(EventLevel level, const char* name, const char* text) = 0;
   virtual void save(const SessionState& state, const SessionMeta& meta) = 0;
   // The newest save() is in NVS (the firmware writes it in a worker).
   virtual bool save_committed() = 0;
   virtual void erase() = 0;
   // A summary for the history of the battery `battery_id` ("" = none).
   virtual void history(const char* battery_id, const SessionSummary& summary) = 0;
-  virtual int64_t unix_ms() = 0;  // the wall clock; 0 = not set
 };
 
 // Who the session is for (start()).
@@ -133,9 +116,9 @@ class ChargeSession {
   static constexpr int64_t kTickMs = 1000;
   static constexpr int64_t kTickLateMs = 1250;      // tick without a status read after this
   static constexpr int64_t kSaveMs = 5 * 60 * 1000;
-  static constexpr int64_t kEndConfirmMs = 30000;   // the off must be read back within this
+  static constexpr int64_t kEndConfirmMs = SessionCore::kEndConfirmMs;  // the off must be read back within this
   static constexpr int64_t kResumePollMs = 500;
-  static constexpr int64_t kCommitWaitMs = 2000;    // the first "on" waits this long for the NVS commit
+  static constexpr int64_t kCommitWaitMs = SessionCore::kCommitWaitMs;  // the first "on" waits this long for the NVS commit
 
   CheckResult precheck(int64_t now_ms, const Battery& b, const Profile& p, const ChargeOptions& o,
                        const Measurement& rest) const {
@@ -187,13 +170,11 @@ class ChargeSession {
   void save(ChargePort& port, int64_t now);
   void end(ChargePort& port, int64_t now);
   void begin_ending(ChargePort& port, int64_t now);
-  void resend_off(ChargePort& port);
   void release(ChargePort& port);
   void refuse(ChargePort& port, int64_t now, const char* text, bool switch_off);
   void resume_step(ChargePort& port, const LinkSnapshot& snap);
   void restore_protection(ChargePort& port);
   void poll_ending(ChargePort& port, const LinkSnapshot& snap, bool owner_is_charger);
-  void poll_erase(ChargePort& port, const LinkSnapshot& snap);
   bool verify_setpoints(ChargePort& port, const Measurement& m, int64_t now);
   Terminal terminal() const;
 
@@ -207,25 +188,15 @@ class ChargeSession {
   ChargePhase saved_phase_ = ChargePhase::idle;
   uint8_t saved_stage_ = 0;
   std::optional<float> last_v_, last_i_;
-  bool panel_latch_ = false;
   Backstop backstop_;
   bool have_backstop_ = false;
   uint8_t not_set_ = 0;
   bool wrote_protection_ = false;
   bool restore_pending_ = false;  // M0 to put back once the model is known
   float restore_ovp_ = NAN, restore_ocp_ = NAN;
-  // The setpoints the charger commanded and that were accepted (compared with the read-back).
-  bool have_commanded_ = false;
-  float commanded_v_ = 0, commanded_i_ = 0;
-  // ending
-  int64_t ending_since_ = 0;
-  int64_t stop_done_ms_ = -1;
-  // After an unconfirmed end: the stored session is erased once a status read shows the output off.
-  bool erase_pending_ = false;
-  int64_t erase_stop_done_ms_ = -1;
-  // start: the first command waits for the NVS commit
-  bool await_commit_ = false;
-  int64_t await_since_ = 0;
+  // Commanded setpoints and the read-back, the front-panel latch, the commit wait, the end and
+  // the erase after an unconfirmed end: the part every session shares (session_core.h).
+  SessionCore core_{"charge_off_unconfirmed"};
   // resume
   SessionState saved_;
   bool have_saved_ = false;

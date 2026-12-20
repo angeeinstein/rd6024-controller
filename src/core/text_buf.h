@@ -75,6 +75,7 @@ class TextBuf {
   // A duration: "45 s", "12 min", "2 h 05 min".
   TextBuf& dur_ms(int64_t ms) {
     if (ms < 0) ms = 0;
+    if (ms > 1000000000000000LL) ms = 1000000000000000LL;  // 31700 years: no overflow below
     const long long sec = static_cast<long long>((ms + 500) / 1000);
     if (sec < 120) return i(sec).s(" s");
     const long long min = (sec + 30) / 60;

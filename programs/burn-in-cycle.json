@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "name": "Burn-in: 3 x 10 on/off cycles",
+  "notes": "12 V / 1.5 A, on for 50 s and off for 10 s, ten times, then a 5-minute rest; all of it three times (a repeat inside a repeat). Aborts if the probe on the device under test reads above 70 degrees C, or if the current stays above 1.4 A for 5 s (the device draws more than it should). Needs the temperature probe.",
+  "max_duration_s": 3000,
+  "end": "off",
+  "abort_if": [{"what": "temp", "above": 70}, {"what": "i", "above": 1.4, "for_s": 5}],
+  "steps": [
+    {"set": {"v": 12, "i": 1.5, "on": false}},
+    {"repeat": {"times": 3, "steps": [
+      {"repeat": {"times": 10, "steps": [
+        {"set": {"on": true}},
+        {"hold": {"time_s": 50}},
+        {"set": {"on": false}},
+        {"hold": {"time_s": 10}}
+      ]}},
+      {"hold": {"time_s": 300}}
+    ]}}
+  ]
+}
