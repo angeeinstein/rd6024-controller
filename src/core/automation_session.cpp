@@ -7,6 +7,25 @@
 
 namespace rdc {
 
+// ---- event names ----------------------------------------------------------------------------------
+
+namespace {
+
+enum Ev : int { kStarted, kInfo, kWarning, kStep, kDone, kAborted, kOffUnconfirmed, kResumeRefused, kEvCount };
+
+const char* const kProgramEvents[kEvCount] = {
+    "program_started", "program_info",    "program_warning",         "program_step",
+    "program_done",    "program_aborted", "program_off_unconfirmed", "program_resume_refused"};
+const char* const kPowerEvents[kEvCount] = {
+    "power_started", "power_info",    "power_warning",         "power_step",
+    "power_done",    "power_aborted", "power_off_unconfirmed", "power_resume_refused"};
+
+}  // namespace
+
+const char* AutomationSession::event_name(int which) const {
+  return (kind_ == AutoKind::power ? kPowerEvents : kProgramEvents)[which];
+}
+
 // ---- checks ---------------------------------------------------------------------------------------
 
 AutoCheck AutomationSession::check_common(const SupplyCaps& caps, const LinkSnapshot& snap) const {
@@ -127,6 +146,8 @@ void AutomationSession::begin(AutoPort& port, const char* name, bool need_probe)
   copy_text(marker_.name, sizeof marker_.name, name);
   marker_.started_unix_ms = port.unix_ms();
   marker_valid_ = true;
+  core_.set_off_event(event_name(kOffUnconfirmed));
+  last_step_event_ms_ = -1;
   core_.forget_commanded();
   core_.take_front_panel();
   core_.clear_erase_pending();  // this run's marker replaces what an earlier one left
@@ -137,7 +158,7 @@ void AutomationSession::begin(AutoPort& port, const char* name, bool need_probe)
   probe_fast_ = need_probe;
   if (need_probe) port.probe_fast(true);
   const AutoCommand& c = kind_ == AutoKind::power ? reg_.last_command() : seq_.last_command();
-  for (size_t k = 0; k < c.event_count; ++k) port.event(EventLevel::info, "program_started", c.events[k].text);
+  for (size_t k = 0; k < c.event_count; ++k) port.event(EventLevel::info, event_name(kStarted), c.events[k].text);
 }
 
 AutoCheck AutomationSession::start_program(AutoPort& port, const Program& p, const SupplyCaps& caps,
@@ -188,22 +209,29 @@ const AutoStatus& AutomationSession::status() const {
 
 // ---- applying commands ------------------------------------------------------------------------------
 
-void AutomationSession::events(AutoPort& port, const AutoCommand& c) {
+void AutomationSession::events(AutoPort& port, const AutoCommand& c, int64_t now) {
   for (size_t k = 0; k < c.event_count; ++k) {
     const AutoEvent& e = c.events[k];
     switch (e.kind) {
-      case AutoEventKind::info: port.event(EventLevel::info, "program_info", e.text); break;
-      case AutoEventKind::warning: port.event(EventLevel::warning, "program_warning", e.text); break;
-      case AutoEventKind::done: port.event(EventLevel::info, "program_done", e.text); break;
+      case AutoEventKind::info: port.event(EventLevel::info, event_name(kInfo), e.text); break;
+      case AutoEventKind::warning: port.event(EventLevel::warning, event_name(kWarning), e.text); break;
+      case AutoEventKind::step:
+        // A note now and then (kStepEventGapMs): the status and the result table hold every one.
+        if (last_step_event_ms_ < 0 || now - last_step_event_ms_ >= kStepEventGapMs) {
+          last_step_event_ms_ = now;
+          port.event(EventLevel::info, event_name(kStep), e.text);
+        }
+        break;
+      case AutoEventKind::done: port.event(EventLevel::info, event_name(kDone), e.text); break;
       case AutoEventKind::aborted:
-        port.event(c.end == AutoEnd::stop ? EventLevel::warning : EventLevel::alarm, "program_aborted", e.text);
+        port.event(c.end == AutoEnd::stop ? EventLevel::warning : EventLevel::alarm, event_name(kAborted), e.text);
         break;
     }
   }
 }
 
 void AutomationSession::apply(AutoPort& port, const AutoCommand& c, int64_t now, int depth) {
-  events(port, c);
+  events(port, c, now);
   const bool running = c.outcome == AutoOutcome::running;
   // The setpoints: while running, and the last ones of a run that ends with the output left on.
   const bool hold_end = c.outcome == AutoOutcome::done && !c.end_off;
@@ -319,6 +347,7 @@ void AutomationSession::stored(const AutoMarker* marker) {
   marker_ = marker != nullptr ? *marker : AutoMarker();
   kind_ = marker != nullptr && marker->kind == static_cast<uint8_t>(AutoKind::power) ? AutoKind::power
                                                                                      : AutoKind::program;
+  core_.set_off_event(event_name(kOffUnconfirmed));
 }
 
 void AutomationSession::refuse(AutoPort& port, int64_t now) {
@@ -327,7 +356,7 @@ void AutomationSession::refuse(AutoPort& port, int64_t now) {
   t.s("A ").s(kind_ == AutoKind::power ? "constant-power run" : "program");
   if (marker_valid_ && marker_.name[0] != '\0') t.s(" (\"").s(marker_.name).s("\")");
   t.s(" was running when the controller restarted. Runs do not resume after a restart; the output is switched off.");
-  port.event(EventLevel::alarm, "program_resume_refused", text);
+  port.event(EventLevel::alarm, event_name(kResumeRefused), text);
   refused_ = true;
   refused_status_ = AutoStatus();
   refused_status_.kind = kind_;
@@ -380,7 +409,7 @@ void AutomationSession::poll(AutoPort& port, const LinkSnapshot& snap, bool owne
     const SessionCore::Commit commit = core_.poll_commit(port.marker_committed(), now);
     if (commit == SessionCore::Commit::wait) return;
     if (commit == SessionCore::Commit::go_late)
-      port.event(EventLevel::warning, "program_warning",
+      port.event(EventLevel::warning, event_name(kWarning),
                  "The controller could not store in time that a run owns the output: after a reboot now it would not "
                  "know to switch the output off.");
   }

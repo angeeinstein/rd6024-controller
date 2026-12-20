@@ -30,14 +30,20 @@
 #include <new>
 #include <optional>
 
+#include "auto_off.h"
+#include "auto_store.h"
+#include "automation_session.h"
 #include "battery_model.h"
 #include "cJSON.h"
 #include "charge_link.h"
 #include "charge_profile.h"
 #include "charge_session.h"
 #include "charge_store.h"
+#include "crc32.h"
 #include "charger.h"
 #include "esp_heap_caps.h"
+#include "esp_random.h"
+#include "health.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
 #include "events.h"
@@ -52,9 +58,11 @@
 #include "pins.h"
 #include "poll_scheduler.h"
 #include "psu_charge.h"
+#include "psu_run.h"
 #include "rd_models.h"
 #include "sim_rd60xx.h"
 #include "store.h"
+#include "text_buf.h"
 #include "timeutil.h"
 #include "transport.h"
 #include "uart_transport.h"
@@ -163,6 +171,24 @@ SemaphoreHandle_t hist_mtx() {
 rdc::EventLog g_events(kEventCapacity); // one allocation at start-up (~26 KB, PSRAM)
 
 std::atomic<bool> g_stop_req{false};
+// Bumped by every stop of a run (STOP, the run's stop, "output off") and by a changed or deleted
+// saved program: a run start still waiting for its fresh reading (psu_run_check) does not start
+// when it changed meanwhile. Lock-free, so STOP stays lock-free.
+std::atomic<uint32_t> g_run_gen{0};
+// The start of a saved program on its way (psu_run_begin_pending), under g_mtx: one at a time.
+char g_run_pending_id[kProgramIdSize] = "";
+uint32_t g_run_pending_token = 0;
+uint32_t g_run_pending_seq = 0;
+// <run>.id: a new number for every start, from a random start at boot (esp_random), so two runs
+// of the same program, also across reboots, are told apart. Under g_mtx.
+uint32_t g_run_next_id = 0;
+
+void end_pending_locked(uint32_t token) {
+    if (token != 0 && token == g_run_pending_token) {
+        g_run_pending_token = 0;
+        g_run_pending_id[0] = '\0';
+    }
+}
 std::atomic<int> g_stop_src{PSU_SRC_WEB};
 TaskHandle_t g_task = nullptr;
 
@@ -191,6 +217,7 @@ struct SimBatteryBlob {
 enum : uint8_t { kLoadResistor = 0, kLoadBattery = 1 };
 
 struct ChargeCtx; // the charge session (below), in PSRAM
+struct RunCtx;    // programs, constant power and auto-off (below), in PSRAM
 
 struct Service {
     // Bus objects: psu task only.
@@ -267,6 +294,17 @@ struct Service {
     bool orphan_stored = false; // a stored session, but no memory for the session (refused)
     bool orphan_erase = false;  // ... erased once the output reads off
     int64_t orphan_stop_done_ms = -1;
+
+    RunCtx *run = nullptr;
+    bool run_orphan_stored = false; // a stored run marker, but no memory for the session (refused)
+    bool run_orphan_ending = false; // ... its off on the way (g_run_orphan_core)
+    bool run_orphan_autooff_off = false; // a fired, unconfirmed auto-off stored, no memory for it
+    // ... its off sent: the record stays until a status read after the confirmed STOP write shows
+    // the output off (as the watcher does in off_sent); STOP latched once after kAutoOffConfirmMs.
+    bool run_orphan_autooff_confirm = false;
+    int64_t run_orphan_autooff_sent_ms = -1;
+    int64_t run_orphan_autooff_done_ms = -1;
+    bool run_orphan_autooff_latched = false;
 };
 
 Service *g_svc = nullptr;
@@ -1072,6 +1110,8 @@ void check_link_locked(int64_t now) {
 
 void charge_poll_locked(int64_t now, bool status_read); // the charge session (below)
 void charge_write_failed_locked(int64_t now);
+void engines_poll_locked(int64_t now, bool status_read); // the charge session and the run (below)
+void run_write_failed_locked(int64_t now);
 
 Reply run_tx(rdc::ModbusMaster &m, const PollTx &tx) {
     if (tx.kind == PollKind::read) {
@@ -1104,7 +1144,7 @@ void psu_task(void *arg) {
             master = s.master.get();
             const int64_t now = now_ms();
             check_link_locked(now);
-            charge_poll_locked(now, false); // STOP, a resume waiting, ticks without status reads
+            engines_poll_locked(now, false); // STOP, a resume waiting, ticks without status reads
             if (master != nullptr) {
                 tx = s.sched.next(now);
                 if (tx.none()) {
@@ -1171,8 +1211,10 @@ void psu_task(void *arg) {
             s.fresh_read_after_ms = now;
             // A running charge ends when the write was one of its own registers (setpoints, output,
             // M0 OVP/OCP); a cancelled setpoint write of its own is caught by its read-back check.
+            // A run likewise (the same registers: setpoints, output, M0 OVP/OCP).
             if (tx.kind == PollKind::write && rdc::charge_relevant_write(tx.start, tx.count)) {
                 charge_write_failed_locked(now);
+                run_write_failed_locked(now);
             }
             add_event_locked(rdc::EventLevel::warning, "write_failed",
                              had_more ? "A write to the supply failed, so the changes queued after it were cancelled. "
@@ -1181,7 +1223,7 @@ void psu_task(void *arg) {
         }
         s.stats = master->stats();
         check_link_locked(now);
-        charge_poll_locked(now_ms(), status_read); // the charger ticks right after a status read
+        engines_poll_locked(now_ms(), status_read); // the engines tick right after a status read
     }
 }
 
@@ -1220,11 +1262,15 @@ rdc::LinkSnapshot snapshot_locked(int64_t now) {
     snap.now_ms = now;
     const int64_t st = s.group_read_ms[static_cast<size_t>(GroupId::status)];
     const int64_t bt = s.group_read_ms[static_cast<size_t>(GroupId::battery)];
+    const int64_t tt = s.group_read_ms[static_cast<size_t>(GroupId::temperature)];
     if (st >= 0) {
         snap.status_read_ms = st;
     }
     if (bt >= 0) {
         snap.battery_read_ms = bt;
+    }
+    if (tt >= 0) {
+        snap.temperature_read_ms = tt; // the internal temperature (a program's temp_int)
     }
     snap.front_panel_change = s.front_panel_flag;
     return snap;
@@ -1342,8 +1388,9 @@ void charge_poll_locked(int64_t now, bool status_read) {
     ChargeCtx &x = *s.chg;
     const rdc::ChargeSession::Mode before = x.session.mode();
     const int64_t elapsed = x.session.charger().status().elapsed_ms;
+    // The flag is cleared by engines_poll_locked once the run has seen it too (each session keeps it
+    // until its next tick).
     x.session.poll(g_port, snapshot_locked(now), s.guard.owner() == rdc::Source::charger, status_read);
-    s.front_panel_flag = false; // the session keeps it until its next tick
     if (x.session.mode() != before || x.session.charger().status().elapsed_ms != elapsed) {
         s.state_seq++;
     }
@@ -1355,8 +1402,11 @@ void charge_write_failed_locked(int64_t now) {
     }
 }
 
-// PUT /api/limits and a configuration restore that lower a limit in force during a charge: the
-// session ends (before the lowered setpoints are queued). A refused request, a raise, a removed or
+void abort_run_for_limits_locked(bool lowered); // below
+bool run_owns_locked();                          // below
+
+// PUT /api/limits and a configuration restore that lower a limit in force during a charge or a
+// run: it ends (before the lowered setpoints are queued). A refused request, a raise, a removed or
 // an unchanged limit leave it running.
 void abort_charge_for_limits_locked(bool lowered) {
     Service &s = *g_svc;
@@ -1366,6 +1416,7 @@ void abort_charge_for_limits_locked(bool lowered) {
                              "The limits were changed during the charge; it stopped.");
         s.state_seq++;
     }
+    abort_run_for_limits_locked(lowered);
 }
 
 // The 409 reasons of check and start (api.md). `output_too`: also the output state (checked after
@@ -1381,6 +1432,11 @@ bool charge_ready_locked(char *err, size_t len, bool output_too) {
         snprintf(err, len, s.chg->session.mode() == rdc::ChargeSession::Mode::ending
                                ? "The last charge is still ending (waiting for the supply to confirm its output is off)."
                                : "A charge is running. Stop it first.");
+        return false;
+    }
+    if (run_owns_locked()) {
+        snprintf(err, len, "A program or constant power is running. Stop it first: only one of them can control the "
+                           "output.");
         return false;
     }
     if (s.guard.local()) {
@@ -1605,6 +1661,531 @@ cJSON *check_object(const rdc::CheckResult &r, const std::optional<float> &v_mea
 }
 
 // ------------------------------------------------------------------------------------------------
+// Programs, constant power and auto-off (psu_run.h, docs/spec/api.md "Automation")
+//
+// The session is core/automation_session (tested on the PC with the same loop, test_host/
+// auto_station.h): it ticks the sequencer or the regulator, passes their setpoints through the
+// guard as Source::sequence, ends with a STOP write that is read back, and refuses a stored
+// marker after a reboot. The auto-off watcher (core/auto_off) does not own the output; it is
+// polled with the owner's state and only ever switches the output off. Here is their AutoPort on
+// top of the service (every call under g_mtx). NVS writes go to the store worker (auto_store.h).
+
+constexpr int64_t kRunFreshWaitMs = 2000; // a check waits this long for a fresh reading
+// A stored marker but no memory for the session: refused at the first poll after this.
+constexpr int64_t kRunOrphanRefuseAfterMs = 1000;
+
+struct RunCtx {
+    rdc::AutomationSession session;
+    rdc::AutoOffWatcher watcher;
+    char program_id[kProgramIdSize] = ""; // of the running or last run ("" inline, builder, power)
+    int64_t started_t_ms = 0;
+    // The start on the wall clock, fixed once: at the start, or (the clock set later) at the first
+    // poll with the clock, as now minus the time run. Stable during the run and after it.
+    int64_t started_unix_ms = 0;
+    uint32_t run_id = 0; // <run>.id
+    // The auto-off record on its way to NVS: one at a time; the watcher is marked saved only once
+    // the store worker has written it, and a failed write is tried again after kAutoOffRetryMs.
+    bool ao_in_flight = false;
+    uint32_t ao_seq = 0;
+    uint32_t ao_revision = 0;
+    int64_t ao_queued_ms = 0;
+    int64_t ao_retry_at_ms = 0;
+    bool stack_logged = false;
+};
+
+constexpr int64_t kAutoOffRetryMs = 5000;
+// The psu task's stack is logged once a run has ticked this long (its deepest paths have run).
+constexpr int64_t kStackLogAfterMs = 5000;
+
+// The end of a stored run marker when there is no memory for the session: the same end as a
+// session's (core/session_core.h): the off as a STOP write, owned until a status read shows it off,
+// STOP latched after 30 s without that, the marker erased once the output reads off.
+rdc::SessionCore g_run_orphan_core{"program_off_unconfirmed"};
+
+class RunPort final : public rdc::AutoPort {
+ public:
+    Setpoints current() override { return current_locked(); }
+    float v_step() override { return v_step_locked(); }
+    float i_step() override { return i_step_locked(); }
+    bool writes_outstanding() override {
+        const Service &s = *g_svc;
+        return s.sched.pending_writes() > 0 || s.sched.write_in_flight() || !s.pending.empty();
+    }
+    int set_setpoints(const Setpoints &sp, char *why, size_t len) override {
+        Service &s = *g_svc;
+        Setpoints n = sp;
+        normalize_to_registers_locked(n);
+        const rdc::Decision d = s.guard.check(rdc::Source::sequence, n, current_locked());
+        if (!d.ok()) {
+            snprintf(why, len, "%s", d.text());
+            return d.http();
+        }
+        return queue_setpoints_locked(d.setpoints, why, len);
+    }
+    void stop_write() override { stop_write_locked(); }
+    bool stop_write_pending() override { return g_svc->sched.stop_pending(); }
+    void latch_stop() override {
+        // As the STOP button (applied at once: this runs under g_mtx).
+        g_stop_src.store(PSU_SRC_SYSTEM);
+        g_stop_req.store(true);
+        apply_pending_stop_locked();
+        wake_task();
+    }
+    void release_output() override {
+        g_svc->guard.release_ownership(rdc::Source::sequence);
+        g_svc->state_seq++;
+    }
+    void event(rdc::EventLevel level, const char *name, const char *text) override {
+        add_event_locked(level, name, text);
+    }
+    int64_t unix_ms() override { return time_unix_ms(); }
+    void probe_fast(bool on) override { g_svc->sched.set_battery_fast(on, now_ms()); }
+    void save_marker(const rdc::AutoMarker &m) override { auto_store_save_marker(m); }
+    bool marker_committed() override { return auto_store_marker_committed(); }
+    void erase_marker() override { auto_store_erase_marker(); }
+};
+
+RunPort g_run_port;
+
+bool run_owns_locked() {
+    return g_svc->run != nullptr && g_svc->run->session.owns_output();
+}
+
+// Every loop of the psu task (and after each transaction): the run's STOP check, ticks, end
+// confirmation, the refusal of a stored marker; then the auto-off watcher and its NVS record.
+void run_poll_locked(int64_t now, bool status_read) {
+    Service &s = *g_svc;
+    if (s.run_orphan_stored) {
+        // A stored marker, but no memory for the session at boot: refused like any stored run.
+        if (now < kRunOrphanRefuseAfterMs) {
+            return;
+        }
+        s.run_orphan_stored = false;
+        add_event_locked(rdc::EventLevel::alarm, "program_resume_refused",
+                         "A program or constant power was running when the controller restarted. Runs do not resume "
+                         "after a restart; the output is switched off.");
+        const Setpoints cur = current_locked();
+        if (!cur.on || *cur.on) {
+            // Owned until the off is read back; the marker stays until then (a reboot meanwhile
+            // refuses it again and switches off).
+            g_run_orphan_core.begin_ending(g_run_port, now);
+            s.run_orphan_ending = true;
+        } else {
+            s.guard.release_ownership(rdc::Source::sequence);
+            auto_store_erase_marker();
+        }
+        return;
+    }
+    if (s.run_orphan_ending) {
+        const rdc::SessionCore::EndStep step = g_run_orphan_core.poll_ending(
+            g_run_port, snapshot_locked(now), s.guard.owner() == rdc::Source::sequence);
+        if (step != rdc::SessionCore::EndStep::waiting) {
+            s.run_orphan_ending = false;
+            s.guard.release_ownership(rdc::Source::sequence);
+            s.state_seq++;
+            if (!g_run_orphan_core.erase_pending()) {
+                auto_store_erase_marker(); // else once a read shows the output off (below)
+            }
+        }
+    } else if (g_run_orphan_core.poll_erase(g_run_port, snapshot_locked(now))) {
+        auto_store_erase_marker();
+    }
+    if (s.run_orphan_autooff_off) {
+        // A fired auto-off whose off was not confirmed before the reboot, and no memory for the
+        // watcher: switch off all the same (as the watcher would, auto_off.h).
+        if (now < kRunOrphanRefuseAfterMs) {
+            return;
+        }
+        s.run_orphan_autooff_off = false;
+        stop_write_locked();
+        add_event_locked(rdc::EventLevel::info, "autooff_fired",
+                         "The auto-off had switched the output off just before the controller restarted, but the "
+                         "supply had not confirmed it; the output is switched off again.");
+        s.run_orphan_autooff_confirm = true;
+        s.run_orphan_autooff_sent_ms = now;
+        s.run_orphan_autooff_done_ms = -1;
+        s.run_orphan_autooff_latched = false;
+    }
+    if (s.run_orphan_autooff_confirm) {
+        // As AutoOffWatcher in off_sent: done only once a status read taken after the confirmed STOP
+        // write shows the output off; a read that still shows it on sends the off again. The record
+        // is erased only then.
+        const int64_t st = s.group_read_ms[static_cast<size_t>(GroupId::status)];
+        if (s.sched.stop_pending()) {
+            s.run_orphan_autooff_done_ms = -1;
+        } else if (s.run_orphan_autooff_done_ms < 0) {
+            s.run_orphan_autooff_done_ms = now;
+        } else if (st > s.run_orphan_autooff_done_ms && s.state.output) {
+            if (!*s.state.output) {
+                s.run_orphan_autooff_confirm = false;
+                auto_store_erase_auto_off();
+            } else {
+                stop_write_locked();
+                s.run_orphan_autooff_done_ms = -1;
+            }
+        }
+        if (s.run_orphan_autooff_confirm && !s.run_orphan_autooff_latched &&
+            now - s.run_orphan_autooff_sent_ms >= rdc::AutoOffWatcher::kConfirmMs) {
+            s.run_orphan_autooff_latched = true;
+            g_run_port.latch_stop();
+            add_event_locked(rdc::EventLevel::alarm, "autooff_unconfirmed",
+                             "Auto-off: no confirmed off within 30 s, so STOP is now latched. The supply has not "
+                             "confirmed the off; it is sent again until it reads off.");
+        }
+    }
+    if (s.run == nullptr) {
+        return;
+    }
+    RunCtx &x = *s.run;
+    const rdc::LinkSnapshot snap = snapshot_locked(now);
+    const rdc::AutomationSession::Mode before = x.session.mode();
+    const int64_t elapsed = x.session.status().elapsed_ms;
+    x.session.poll(g_run_port, snap, s.guard.owner() == rdc::Source::sequence, status_read);
+    if (x.session.mode() != before || x.session.status().elapsed_ms != elapsed) {
+        s.state_seq++;
+    }
+    if (x.started_unix_ms <= 0 && x.session.running() && x.session.status().end != rdc::AutoEnd::reboot) {
+        const int64_t unix_now = time_unix_ms();
+        if (unix_now > 0) {
+            x.started_unix_ms = unix_now - x.session.status().elapsed_ms; // the clock was set after the start
+        }
+    }
+    const rdc::AutoOffWatcher::State w_before = x.watcher.state();
+    const bool rearmed = x.watcher.rearmed(), pending = x.watcher.restore_pending();
+    x.watcher.poll(g_run_port, snap, s.guard.owner() == rdc::Source::manual, status_read);
+    if (x.watcher.state() != w_before || x.watcher.rearmed() != rearmed || x.watcher.restore_pending() != pending) {
+        s.state_seq++;
+    }
+    // D15: the record of an armed watcher (or of a fired one whose off is unconfirmed), on every
+    // change and every 60 s while watching. Marked saved only once NVS has it; a failure is tried
+    // again, so a stale "watching" record can never outlive a disarm.
+    if (x.ao_in_flight) {
+        const AutoStoreResult r = auto_store_auto_off_result(x.ao_seq);
+        if (r == AutoStoreResult::done) {
+            x.watcher.mark_saved(x.ao_queued_ms, x.ao_revision);
+            x.ao_in_flight = false;
+        } else if (r == AutoStoreResult::failed) {
+            x.ao_in_flight = false;
+            x.ao_retry_at_ms = now + kAutoOffRetryMs;
+        }
+    }
+    if (!x.ao_in_flight && now >= x.ao_retry_at_ms && x.watcher.save_due(now)) {
+        x.ao_revision = x.watcher.revision();
+        x.ao_queued_ms = now;
+        x.ao_seq = x.watcher.should_store() ? auto_store_save_auto_off(x.watcher.save(now, time_unix_ms()))
+                                            : auto_store_erase_auto_off();
+        x.ao_in_flight = true;
+    }
+    // The psu task's stack (8 KB, internal RAM): its deepest paths are a run's ticks and a charge's
+    // resume. Logged once, after a run has ticked for a while.
+    if (!x.stack_logged && x.session.running() && x.session.status().elapsed_ms >= kStackLogAfterMs) {
+        x.stack_logged = true;
+        ESP_LOGI(TAG, "psu task stack: %u of %u bytes never used (after %lld ms of a run)",
+                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), static_cast<unsigned>(kTaskStack),
+                 static_cast<long long>(x.session.status().elapsed_ms));
+    }
+}
+
+void run_write_failed_locked(int64_t now) {
+    if (g_svc->run != nullptr) {
+        g_svc->run->session.write_failed(g_run_port, now);
+    }
+}
+
+// Lowered limits end a running program or constant power, as they end a charge
+// (abort_charge_for_limits_locked).
+void abort_run_for_limits_locked(bool lowered) {
+    Service &s = *g_svc;
+    if (!lowered || s.run == nullptr) {
+        return;
+    }
+    rdc::AutomationSession &x = s.run->session;
+    if (x.mode() == rdc::AutomationSession::Mode::running || x.mode() == rdc::AutomationSession::Mode::finishing) {
+        x.abort(g_run_port, now_ms(), rdc::AutoEnd::external,
+                x.kind() == rdc::AutoKind::power ? "The limits were changed during constant power; it stopped."
+                                                 : "The limits were changed during the program; it stopped.");
+        s.state_seq++;
+    }
+}
+
+// Both engines, with one front-panel flag: each session keeps a change until its next tick, so the
+// flag is cleared only after both have seen it.
+void engines_poll_locked(int64_t now, bool status_read) {
+    charge_poll_locked(now, status_read);
+    run_poll_locked(now, status_read);
+    g_svc->front_panel_flag = false;
+}
+
+// The 409 reasons of a run's check and start (api.md). `output_too`: also the output state (checked
+// after the wait for a fresh reading, so an "output off" sent just before can land first). Caller
+// holds g_mtx.
+bool run_ready_locked(char *err, size_t len, bool output_too) {
+    Service &s = *g_svc;
+    if (s.run == nullptr) {
+        snprintf(err, len, "Programs and constant power are not available: the controller has no memory for them.");
+        return false;
+    }
+    if (s.run->session.owns_output()) {
+        const rdc::AutomationSession::Mode m = s.run->session.mode();
+        snprintf(err, len, m == rdc::AutomationSession::Mode::ending
+                               ? "The last run is still ending (waiting for the supply to confirm its output is off)."
+                           : m == rdc::AutomationSession::Mode::finishing
+                               ? "The last run is still ending (waiting for its last setpoints to be read back)."
+                               : "A program or constant power is running. Stop it first.");
+        return false;
+    }
+    if (s.chg != nullptr && s.chg->session.owns_output()) {
+        snprintf(err, len, "A charge is running. Stop it first: only one of them can control the output.");
+        return false;
+    }
+    if (s.guard.local()) {
+        snprintf(err, len, "Local mode is on: the front panel is in use. Switch to Remote first.");
+        return false;
+    }
+    if (s.guard.stop_latched() || g_stop_req.load()) {
+        snprintf(err, len, "STOP is active. Release STOP first.");
+        return false;
+    }
+    if (s.guard.owner() != rdc::Source::manual) {
+        snprintf(err, len, "The output is controlled by another source. Stop it first.");
+        return false;
+    }
+    if (s.model == nullptr) {
+        no_model_text_locked(err, len);
+        return false;
+    }
+    if (!require_link_ok_locked(err, len)) {
+        return false;
+    }
+    if (!output_too) {
+        return true;
+    }
+    const Setpoints cur = current_locked();
+    if (!cur.on) {
+        snprintf(err, len, "The supply has not reported its output state yet. Try again in a moment.");
+        return false;
+    }
+    if (*cur.on) {
+        snprintf(err, len, "The output is on. Switch it off first: a program or constant power starts from the output off.");
+        return false;
+    }
+    if (s.sched.pending_writes() > 0 || s.sched.write_in_flight()) {
+        snprintf(err, len, "Writes to the supply are still on their way. Try again in a moment.");
+        return false;
+    }
+    return true;
+}
+
+// What <run> needs, copied under the lock.
+struct RunView {
+    bool present = false;
+    uint32_t id = 0;
+    rdc::AutoKind kind = rdc::AutoKind::none;
+    rdc::AutomationSession::Mode mode = rdc::AutomationSession::Mode::idle;
+    rdc::AutoStatus st;
+    char name[rdc::kProgramNameSize] = "";
+    char program_id[kProgramIdSize] = "";
+    int64_t max_duration_ms = 0;
+    bool end_hold = false;
+    bool have_step = false;
+    rdc::StepKind step_kind = rdc::StepKind::hold;
+    bool adjust_i = false;
+    float target_w = 0;
+    int64_t start_unix_ms = 0;
+    std::optional<float> v, i, p; // live, while the run owns the output
+};
+
+void run_view_locked(RunView &v) {
+    const Service &s = *g_svc;
+    const RunCtx &x = *s.run;
+    v.present = true;
+    v.kind = x.session.kind();
+    v.mode = x.session.mode();
+    v.st = x.session.status();
+    snprintf(v.program_id, sizeof(v.program_id), "%s", x.program_id);
+    v.id = x.run_id;
+    if (v.st.end == rdc::AutoEnd::reboot) {
+        snprintf(v.name, sizeof(v.name), "%s", x.session.marker().name); // refused after a reboot
+        v.program_id[0] = '\0';
+    } else if (v.kind == rdc::AutoKind::power) {
+        const rdc::RegulatorConfig &c = x.session.regulator();
+        snprintf(v.name, sizeof(v.name), "%s", c.name);
+        v.max_duration_ms = c.duration_ms;
+        v.adjust_i = c.adjust_i;
+        v.target_w = c.target_w;
+    } else {
+        const rdc::Program &p = x.session.program();
+        snprintf(v.name, sizeof(v.name), "%s", p.name);
+        v.max_duration_ms = p.max_duration_ms;
+        v.end_hold = p.end == rdc::EndState::hold;
+        if (v.st.step < p.step_count) {
+            v.have_step = true;
+            v.step_kind = p.steps[v.st.step].kind;
+        }
+    }
+    v.start_unix_ms = v.st.end == rdc::AutoEnd::reboot ? x.session.marker().started_unix_ms : x.started_unix_ms;
+    // Live readings while the run owns the output; null when stale (missing data is never 0).
+    if (v.mode != rdc::AutomationSession::Mode::idle) {
+        const rdc::AutoReading r = rdc::make_auto_reading(snapshot_locked(now_ms()), false, true);
+        v.v = r.v;
+        v.i = r.i;
+        v.p = r.p;
+    }
+}
+
+const char *run_outcome_key(const RunView &v) {
+    switch (v.mode) {
+        case rdc::AutomationSession::Mode::running: return "running";
+        case rdc::AutomationSession::Mode::finishing: return "finishing";
+        case rdc::AutomationSession::Mode::ending:
+        case rdc::AutomationSession::Mode::refuse_pending: return "ending";
+        case rdc::AutomationSession::Mode::idle: break;
+    }
+    return v.st.outcome == rdc::AutoOutcome::done ? "done" : "aborted";
+}
+
+cJSON *run_object(const RunView &v) {
+    const rdc::AutoStatus &st = v.st;
+    const bool ended = v.mode == rdc::AutomationSession::Mode::idle;
+    const bool power = v.kind == rdc::AutoKind::power;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "id", static_cast<double>(v.id)); // different for every start
+    cJSON_AddStringToObject(o, "kind", power ? "power" : "program");
+    cJSON_AddStringToObject(o, "name", v.name);
+    if (v.program_id[0] != '\0') {
+        cJSON_AddStringToObject(o, "program_id", v.program_id);
+    } else {
+        cJSON_AddNullToObject(o, "program_id");
+    }
+    cJSON_AddStringToObject(o, "outcome", run_outcome_key(v));
+    if (st.outcome != rdc::AutoOutcome::running && st.end != rdc::AutoEnd::none) {
+        cJSON_AddStringToObject(o, "end", rdc::auto_end_key(st.end));
+    } else {
+        cJSON_AddNullToObject(o, "end");
+    }
+    cJSON_AddStringToObject(o, "text", st.text);
+    add_utc(o, "started_utc", v.start_unix_ms); // fixed once (RunCtx::started_unix_ms)
+    cJSON_AddNumberToObject(o, "elapsed_ms", static_cast<double>(st.elapsed_ms));
+    if (v.max_duration_ms > 0) {
+        cJSON_AddNumberToObject(o, "max_duration_s", static_cast<double>(v.max_duration_ms) / 1000.0);
+    } else {
+        cJSON_AddNullToObject(o, "max_duration_s"); // constant power until stopped
+    }
+    if (!power && v.have_step) {
+        cJSON *sp = cJSON_AddObjectToObject(o, "step");
+        cJSON_AddNumberToObject(sp, "index", st.step);
+        cJSON_AddNumberToObject(sp, "count", st.step_count);
+        cJSON_AddStringToObject(sp, "kind", rdc::step_kind_key(v.step_kind));
+        cJSON *rep = cJSON_AddArrayToObject(sp, "repeat");
+        for (size_t k = 0; k < st.depth && k < rdc::kMaxRepeatDepth; k++) {
+            cJSON *r = cJSON_CreateObject();
+            cJSON_AddNumberToObject(r, "pass", st.pass[k]);
+            cJSON_AddNumberToObject(r, "times", st.times[k]);
+            cJSON_AddItemToArray(rep, r);
+        }
+    } else {
+        cJSON_AddNullToObject(o, "step");
+    }
+    if (power) {
+        cJSON *pw = cJSON_AddObjectToObject(o, "power");
+        cJSON_AddNumberToObject(pw, "target_w", round_to(v.target_w, 3));
+        add_opt(pw, "p_w", st.p_w, 3);
+        cJSON_AddStringToObject(pw, "adjust", v.adjust_i ? "i" : "v");
+    } else {
+        cJSON_AddNullToObject(o, "power");
+    }
+    add_opt(o, "v_set", st.v_cmd, 3);
+    add_opt(o, "i_set", st.i_cmd, 4);
+    cJSON_AddBoolToObject(o, "on", st.on_cmd);
+    add_opt(o, "v", ended ? std::nullopt : v.v, 3);
+    add_opt(o, "i", ended ? std::nullopt : v.i, 4);
+    add_opt(o, "p", ended ? std::nullopt : v.p, 3);
+    cJSON_AddNumberToObject(o, "ah", round_to(st.ah, 4));
+    cJSON_AddNumberToObject(o, "wh", round_to(st.wh, 3));
+    cJSON_AddNumberToObject(o, "missed_ms", static_cast<double>(st.missed_ms));
+    cJSON_AddNumberToObject(o, "rows", st.rows);
+    // Whether the end switches the output off: every abort does; a done end unless "end": "hold".
+    cJSON_AddBoolToObject(o, "end_off", st.outcome == rdc::AutoOutcome::aborted || !v.end_hold);
+    return o;
+}
+
+// What <auto_off> needs, copied under the lock.
+struct AutoOffView {
+    bool present = false;
+    rdc::AutoOffWatcher::State state = rdc::AutoOffWatcher::State::disarmed;
+    bool paused = false;
+    rdc::AutoOffConfig config;
+    char text[160] = "";
+    int64_t on_since_unix_ms = 0;
+    float ah = 0, wh = 0;
+    int64_t missed_ms = 0;
+    bool rearmed = false;
+};
+
+void auto_off_view_locked(AutoOffView &v) {
+    const Service &s = *g_svc;
+    const rdc::AutoOffWatcher &w = s.run->watcher;
+    v.present = true;
+    v.state = w.state();
+    v.paused = w.armed() && s.guard.owner() != rdc::Source::manual;
+    v.config = w.config();
+    snprintf(v.text, sizeof(v.text), "%s", w.text());
+    const int64_t unix_now = time_unix_ms();
+    if (v.state == rdc::AutoOffWatcher::State::watching && unix_now > 0) {
+        v.on_since_unix_ms = unix_now - w.on_ms(now_ms());
+    }
+    v.ah = w.ah();
+    v.wh = w.wh();
+    v.missed_ms = w.missed_ms();
+    v.rearmed = w.rearmed();
+}
+
+cJSON *auto_off_config_object(const rdc::AutoOffConfig &c) {
+    cJSON *o = cJSON_CreateObject();
+    add_opt(o, "i_below_a", c.i_below_a, 4);
+    if (c.i_below_a) {
+        cJSON_AddNumberToObject(o, "i_below_for_s", static_cast<double>(c.i_below_for_ms) / 1000.0);
+    } else {
+        cJSON_AddNullToObject(o, "i_below_for_s");
+    }
+    add_opt(o, "ah_above", c.ah_above, 4);
+    add_opt(o, "wh_above", c.wh_above, 3);
+    add_opt(o, "v_above", c.v_above, 3);
+    add_opt(o, "temp_above_c", c.temp_above_c, 1);
+    add_utc(o, "at_utc", c.at_unix_ms.value_or(0));
+    if (c.on_for_ms) {
+        cJSON_AddNumberToObject(o, "on_for_s", static_cast<double>(*c.on_for_ms) / 1000.0);
+    } else {
+        cJSON_AddNullToObject(o, "on_for_s");
+    }
+    return o;
+}
+
+cJSON *auto_off_object(const AutoOffView &v) {
+    cJSON *o = cJSON_CreateObject();
+    const char *state = "disarmed";
+    switch (v.state) {
+        case rdc::AutoOffWatcher::State::disarmed: state = "disarmed"; break;
+        case rdc::AutoOffWatcher::State::armed: state = v.paused ? "paused" : "armed"; break;
+        case rdc::AutoOffWatcher::State::watching: state = v.paused ? "paused" : "watching"; break;
+        case rdc::AutoOffWatcher::State::off_sent: state = "off_sent"; break;
+    }
+    cJSON_AddStringToObject(o, "state", state);
+    if (v.state != rdc::AutoOffWatcher::State::disarmed) {
+        cJSON_AddItemToObject(o, "config", auto_off_config_object(v.config));
+    } else {
+        cJSON_AddNullToObject(o, "config");
+    }
+    cJSON_AddStringToObject(o, "text", v.text);
+    add_utc(o, "on_since_utc", v.on_since_unix_ms);
+    cJSON_AddNumberToObject(o, "ah", round_to(v.ah, 4));
+    cJSON_AddNumberToObject(o, "wh", round_to(v.wh, 3));
+    cJSON_AddNumberToObject(o, "missed_ms", static_cast<double>(v.missed_ms));
+    cJSON_AddBoolToObject(o, "rearmed", v.rearmed);
+    return o;
+}
+
+// ------------------------------------------------------------------------------------------------
 // JSON building from a consistent copy (built outside the lock)
 
 struct Snap {
@@ -1629,6 +2210,8 @@ struct Snap {
     float rate_hz = 0;
     char names[10][kPresetNameLen] = {};
     ChargeView charge; // present only while a session runs (state.charge)
+    RunView run;       // present only while a run owns the output (state.run)
+    AutoOffView auto_off;
 };
 
 // Caller holds g_mtx.
@@ -1659,6 +2242,16 @@ void snap_locked(Snap &o) {
     if (s.chg != nullptr && (s.chg->session.running() || s.chg->session.mode() == rdc::ChargeSession::Mode::ending) &&
         s.chg->session.any()) {
         charge_view_locked(o.charge);
+    }
+    // state.run: the run while it owns the output (running, finishing, ending); then null, as for
+    // the charge (GET /api/run keeps the last one).
+    if (s.run != nullptr) {
+        const rdc::AutomationSession::Mode m = s.run->session.mode();
+        if (m == rdc::AutomationSession::Mode::running || m == rdc::AutomationSession::Mode::finishing ||
+            m == rdc::AutomationSession::Mode::ending) {
+            run_view_locked(o.run);
+        }
+        auto_off_view_locked(o.auto_off);
     }
 }
 
@@ -1713,6 +2306,16 @@ void status_members(cJSON *o, const Snap &s) {
         cJSON_AddItemToObject(o, "charge", charge_object(s.charge));
     } else {
         cJSON_AddNullToObject(o, "charge");
+    }
+    if (s.run.present) {
+        cJSON_AddItemToObject(o, "run", run_object(s.run));
+    } else {
+        cJSON_AddNullToObject(o, "run");
+    }
+    if (s.auto_off.present) {
+        cJSON_AddItemToObject(o, "auto_off", auto_off_object(s.auto_off));
+    } else {
+        cJSON_AddNullToObject(o, "auto_off"); // no memory for the automation engines
     }
 }
 
@@ -1919,6 +2522,54 @@ bool psu_service_start(void) {
     }
     ESP_LOGI(TAG, "charge engine %u B in %s", static_cast<unsigned>(sizeof(ChargeCtx)),
              s->chg != nullptr && esp_ptr_external_ram(s->chg) ? "PSRAM" : "not allocated");
+
+    // <run>.id differs across reboots too: random, mixed with the boot counter (before Wi-Fi is up
+    // the hardware RNG is not fully random).
+    g_run_next_id = esp_random() ^ (static_cast<uint32_t>(health_boot_count()) * 2654435761u);
+    // Programs, constant power and auto-off: the session holds a whole program and its result table
+    // (about 35 KB), so it lives in PSRAM. Without it the controller runs, only those are refused.
+    {
+        if (void *mem = mem_calloc_ext(1, sizeof(RunCtx))) {
+            s->run = new (mem) RunCtx();
+        } else {
+            ESP_LOGW(TAG, "no memory for the automation engines: programs, constant power and auto-off are not available");
+        }
+        // A run that owned the output before the reboot is never resumed: it is refused at the first
+        // poll with the output off, and owned by the sequence source until then.
+        rdc::AutoMarker m;
+        const StoredRecord marker = auto_store_load_marker(&m);
+        if (marker != StoredRecord::none) {
+            if (s->run != nullptr) {
+                s->run->session.stored(marker == StoredRecord::valid ? &m : nullptr);
+                s->run->run_id = g_run_next_id++; // the refused run is a run of its own in GET /api/run
+            } else {
+                s->run_orphan_stored = true;
+            }
+            if (!s->guard.take_ownership(rdc::Source::sequence).ok()) {
+                ESP_LOGW(TAG, "a run marker and a charge were both stored: the run's refusal switches the output off");
+            }
+            ESP_LOGI(TAG, "a run was stored before the reboot: it is refused, the output goes off");
+        }
+        // D15: an armed auto-off, re-armed only when the output is still on with the same setpoints.
+        rdc::AutoOffSaved a;
+        const StoredRecord ao = auto_store_load_auto_off(&a);
+        if (ao != StoredRecord::none && s->run != nullptr) {
+            s->run->watcher.stored(ao == StoredRecord::valid ? &a : nullptr);
+            ESP_LOGI(TAG, "an auto-off was armed before the reboot: deciding whether it is armed again");
+        } else if (ao != StoredRecord::none) {
+            // No watcher to decide on it: erased, so a later boot with memory does not re-arm an old
+            // record. One that had fired without its off confirmed still switches the output off.
+            s->run_orphan_autooff_off =
+                ao == StoredRecord::valid && a.state == static_cast<uint8_t>(rdc::AutoOffWatcher::State::off_sent);
+            if (!s->run_orphan_autooff_off) {
+                auto_store_erase_auto_off();
+            } // else kept until the off is read back (run_poll_locked), so a reboot meanwhile still
+              // finds it and switches off again
+            ESP_LOGW(TAG, "an auto-off was stored, but there is no memory for the watcher: not armed again");
+        }
+    }
+    ESP_LOGI(TAG, "automation engines %u B in %s", static_cast<unsigned>(sizeof(RunCtx)),
+             s->run != nullptr && esp_ptr_external_ram(s->run) ? "PSRAM" : "not allocated");
 
     {
         Lock lock;
@@ -2303,17 +2954,25 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
         Lock lock;
         Service &s = *g_svc;
         const bool off_only = !req.v_set && !req.i_set && req.on && !*req.on;
+        if (off_only) {
+            g_run_gen.fetch_add(1); // "output off" also cancels a run start still waiting
+        }
         int status;
         if (off_only && s.guard.owner() != rdc::Source::manual) {
             // Switching the output off always passes (api.md), also while an engine owns the
             // output: it ends that engine's session, with the output off.
             const int64_t now = now_ms();
             char text[120];
-            snprintf(text, sizeof(text), "The output was switched off from %s; the charge is stopped.",
-                     source_phrase(src));
             if (s.chg != nullptr && s.chg->session.owns_output()) {
                 // Ends the session; its "off" goes out as a STOP write and is read back.
+                snprintf(text, sizeof(text), "The output was switched off from %s; the charge is stopped.",
+                         source_phrase(src));
                 s.chg->session.abort(g_port, now, rdc::AbortReason::stop, text);
+            } else if (run_owns_locked()) {
+                // The same for a program or constant power (an end already under way sends the off again).
+                snprintf(text, sizeof(text), "The output was switched off from %s; %s stopped.", source_phrase(src),
+                         s.run->session.kind() == rdc::AutoKind::power ? "constant power" : "the program");
+                s.run->session.abort(g_run_port, now, rdc::AutoEnd::stop, text);
             } else {
                 stop_write_locked();
             }
@@ -2351,6 +3010,7 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
 
 void psu_service_stop(psu_source_t src) {
     // Lock-free: never blocks the button or the httpd task. Applied at the next lock.
+    g_run_gen.fetch_add(1); // a run start still waiting does not start
     g_stop_src.store(src);
     g_stop_req.store(true);
     wake_task();
@@ -2469,8 +3129,13 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
     }
     if (s.guard.owner() != rdc::Source::manual) {
         // The charger sets OVP and OCP as its backstop (docs/spec/charging.md).
-        snprintf(err, err_len, "The output is controlled by %s, which sets OVP and OCP itself. Stop it first.",
-                 s.guard.owner() == rdc::Source::charger ? "the charger" : "another source");
+        if (s.guard.owner() == rdc::Source::charger) {
+            snprintf(err, err_len, "The output is controlled by the charger, which sets OVP and OCP itself. Stop it first.");
+        } else if (s.guard.owner() == rdc::Source::sequence) {
+            snprintf(err, err_len, "A program or constant power controls the output. Stop it before changing OVP or OCP.");
+        } else {
+            snprintf(err, err_len, "The output is controlled by another source. Stop it first.");
+        }
         return 409;
     }
     // Compared with the setpoints in effect, including accepted writes not read back yet.
@@ -2955,9 +3620,12 @@ int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_le
         if (enabled && !sim_enable_allowed_locked(err, err_len)) {
             return 409;
         }
-        if (s.guard.owner() != rdc::Source::manual || (s.chg != nullptr && s.chg->session.owns_output())) {
+        if (s.guard.owner() != rdc::Source::manual || (s.chg != nullptr && s.chg->session.owns_output()) ||
+            run_owns_locked()) {
             // A new transport would leave the session without its supply.
-            snprintf(err, err_len, "A charge owns the output. Stop it before switching the supply.");
+            snprintf(err, err_len, "%s owns the output. Stop it before switching the supply.",
+                     run_owns_locked() || s.guard.owner() == rdc::Source::sequence ? "A program or constant power"
+                                                                                   : "A charge");
             return 409;
         }
         s.want_sim = enabled;
@@ -3068,10 +3736,11 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
             // A new baud rate re-opens the UART: a running charge (or one waiting to resume) would
             // lose its supply. Refused like the simulator switch.
             Lock lock;
-            if (g_svc->chg != nullptr && g_svc->chg->session.owns_output() &&
-                static_cast<uint32_t>(baud_in->valuedouble) != g_svc->baud) {
+            const bool chg = g_svc->chg != nullptr && g_svc->chg->session.owns_output();
+            if ((chg || run_owns_locked()) && static_cast<uint32_t>(baud_in->valuedouble) != g_svc->baud) {
                 cJSON_Delete(o);
-                snprintf(err, err_len, "A charge owns the output. Stop it before changing the baud rate.");
+                snprintf(err, err_len, "%s owns the output. Stop it before changing the baud rate.",
+                         chg ? "A charge" : "A program or constant power");
                 return 409;
             }
         }
@@ -3175,9 +3844,11 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
                 Lock lock;
                 if (g_svc->baud != b) { // reset the transport only for a real change
                     // Checked again where it applies: a charge may have started since the check above.
-                    if (g_svc->chg != nullptr && g_svc->chg->session.owns_output()) {
+                    const bool chg = g_svc->chg != nullptr && g_svc->chg->session.owns_output();
+                    if (chg || run_owns_locked()) {
                         cJSON_Delete(o);
-                        snprintf(err, err_len, "A charge owns the output. Stop it before changing the baud rate.");
+                        snprintf(err, err_len, "%s owns the output. Stop it before changing the baud rate.",
+                                 chg ? "A charge" : "A program or constant power");
                         return 409;
                     }
                     g_svc->baud = b;
@@ -3212,10 +3883,10 @@ bool psu_service_owns_output_engine(char *why, size_t why_len) {
     }
     Lock lock;
     const rdc::Source owner = g_svc->guard.owner();
-    if (owner == rdc::Source::charger || owner == rdc::Source::sequence) {
+    if (owner == rdc::Source::charger || owner == rdc::Source::sequence || run_owns_locked()) {
         if (why != nullptr) {
             snprintf(why, why_len, "%s is running. Stop it first.",
-                     owner == rdc::Source::charger ? "A charge" : "A sequence");
+                     owner == rdc::Source::charger ? "A charge" : "A program or constant power");
         }
         return true;
     }
@@ -3519,4 +4190,547 @@ bool psu_charge_battery_busy(const char *id) {
     }
     Lock lock;
     return g_svc->chg != nullptr && g_svc->chg->session.busy_battery(id);
+}
+
+// ================================================================================================
+// Programs, constant power and auto-off (psu_run.h)
+
+namespace {
+
+// <run check> (api.md).
+cJSON *run_check_object(const rdc::AutoCheck &c, const ProgramProblems &problems, const RunRequest &req,
+                        bool parsed) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", c.ok);
+    cJSON_AddStringToObject(o, "message", c.message);
+    cJSON_AddItemToObject(o, "problems", program_problems_json(problems));
+    if (req.have_revision) {
+        char rev[9];
+        rdc::crc32_hex(req.revision, rev, sizeof(rev));
+        cJSON_AddStringToObject(o, "revision", rev); // always the current one
+    } else {
+        cJSON_AddNullToObject(o, "revision");
+    }
+    cJSON *env = nullptr;
+    if (req.power) {
+        cJSON_AddNullToObject(o, "program");
+        const rdc::RegulatorConfig &r = req.regulator;
+        if (r.duration_ms > 0) {
+            cJSON_AddNumberToObject(o, "max_duration_s", static_cast<double>(r.duration_ms) / 1000.0);
+        } else {
+            cJSON_AddNullToObject(o, "max_duration_s"); // until stopped
+        }
+        cJSON_AddNumberToObject(o, "rows_max", 0);
+        if (parsed) {
+            // What the supply may deliver if the controller stops: the fixed setpoint at its limit.
+            env = cJSON_CreateObject();
+            cJSON_AddNumberToObject(env, "v_max", round_to(r.v_max, 3));
+            cJSON_AddNumberToObject(env, "i_max", round_to(r.i_max, 4));
+            cJSON_AddNumberToObject(env, "p_max", round_to(r.v_max * r.i_max, 2));
+        }
+    } else if (parsed) {
+        cJSON *prog = program_json(req.program, nullptr);
+        if (prog != nullptr) {
+            cJSON_AddItemToObject(o, "program", prog);
+        } else {
+            cJSON_AddNullToObject(o, "program");
+        }
+        cJSON_AddNumberToObject(o, "max_duration_s", static_cast<double>(req.program.max_duration_ms) / 1000.0);
+        const rdc::ProgramFacts f = rdc::program_facts(req.program);
+        cJSON_AddNumberToObject(o, "rows_max", f.rows);
+        env = cJSON_CreateObject();
+        cJSON_AddNumberToObject(env, "v_max", round_to(f.v_max, 3));
+        cJSON_AddNumberToObject(env, "i_max", round_to(f.i_max, 4));
+        cJSON_AddNumberToObject(env, "p_max", round_to(f.p_max, 2));
+    } else {
+        cJSON_AddNullToObject(o, "program");
+        cJSON_AddNullToObject(o, "max_duration_s");
+        cJSON_AddNumberToObject(o, "rows_max", 0);
+    }
+    if (env != nullptr) {
+        cJSON_AddItemToObject(o, "envelope", env);
+    } else {
+        cJSON_AddNullToObject(o, "envelope");
+    }
+    return o;
+}
+
+void temps_needed(const RunRequest &req, bool &temp, bool &temp_int) {
+    temp = temp_int = false;
+    if (req.problems.count > 0) {
+        return;
+    }
+    if (req.power) {
+        for (size_t k = 0; k < req.regulator.abort_if.count && k < rdc::kMaxConditions; k++) {
+            temp = temp || req.regulator.abort_if.list[k].what == rdc::Quantity::temp;
+            temp_int = temp_int || req.regulator.abort_if.list[k].what == rdc::Quantity::temp_int;
+        }
+        return;
+    }
+    const rdc::ProgramFacts f = rdc::program_facts(req.program);
+    temp = f.uses_temp;
+    temp_int = f.uses_temp_int;
+}
+
+cJSON *run_answer_locked() {
+    cJSON *o = cJSON_CreateObject();
+    ext_ptr<RunView> v = ext_new<RunView>();
+    // The running one, or the last one since boot (a stored one still waiting to be refused is not
+    // shown yet).
+    if (v && g_svc != nullptr && g_svc->run != nullptr && g_svc->run->session.any() &&
+        g_svc->run->session.mode() != rdc::AutomationSession::Mode::refuse_pending) {
+        run_view_locked(*v);
+    }
+    if (v && v->present) {
+        cJSON_AddItemToObject(o, "run", run_object(*v));
+    } else {
+        cJSON_AddNullToObject(o, "run");
+    }
+    return o;
+}
+
+cJSON *auto_off_answer_locked() {
+    cJSON *o = cJSON_CreateObject();
+    AutoOffView v;
+    if (g_svc != nullptr && g_svc->run != nullptr) {
+        auto_off_view_locked(v);
+        cJSON_AddItemToObject(o, "auto_off", auto_off_object(v));
+    } else {
+        cJSON_AddNullToObject(o, "auto_off");
+    }
+    return o;
+}
+
+// A number field of the auto-off config: null and missing are "not used". False with the sentence.
+bool auto_off_number(const cJSON *body, const char *key, const char *what, std::optional<float> &out, char *err,
+                     size_t len) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(body, key);
+    if (v == nullptr || cJSON_IsNull(v)) {
+        return true;
+    }
+    if (!cJSON_IsNumber(v) || !std::isfinite(v->valuedouble)) {
+        snprintf(err, len, "%s must be a number, or empty when it is not used.", what);
+        return false;
+    }
+    out = static_cast<float>(v->valuedouble);
+    return true;
+}
+
+bool auto_off_seconds(const cJSON *body, const char *key, const char *what, std::optional<int64_t> &out, char *err,
+                      size_t len) {
+    std::optional<float> s;
+    if (!auto_off_number(body, key, what, s, err, len)) {
+        return false;
+    }
+    if (s) {
+        if (!(*s >= 1.0f)) {
+            snprintf(err, len, "%s must be at least 1 s.", what);
+            return false;
+        }
+        // Above 1e9 s every range check refuses it anyway (with the range in its sentence).
+        out = static_cast<int64_t>(std::llround(static_cast<double>(*s > 1e9f ? 1e9f : *s) * 1000.0));
+    }
+    return true;
+}
+
+}  // namespace
+
+namespace {
+
+// Every problem of the request as a sentence (the core's check says only the first): the
+// program's own rules, and the supply's limits when the model is known. *parsed: a program that
+// could run, the supply's limits aside (its program and envelope are shown). Caller holds g_mtx.
+void request_problems_locked(const RunRequest &req, ProgramProblems &problems, bool &parsed) {
+    const Service &s = *g_svc;
+    problems = req.problems;
+    parsed = req.problems.count == 0;
+    if (!parsed) {
+        return;
+    }
+    std::optional<rdc::SupplyCaps> caps;
+    if (s.model != nullptr) {
+        caps = rdc::supply_caps(*s.model, s.guard.limits(), s.guard.power_cap());
+    }
+    if (!req.power) {
+        const size_t invalid = rdc::validate_program(req.program, problems.list, ProgramProblems::kMax);
+        problems.count = invalid;
+        if (invalid == 0 && caps) {
+            problems.count = rdc::check_program_supply(req.program, *caps, problems.list, ProgramProblems::kMax);
+        }
+        parsed = invalid == 0;
+    } else if (caps) {
+        char why[160];
+        if (!rdc::validate_regulator(req.regulator, *caps, why, sizeof(why))) {
+            problems.count = 1;
+            rdc::copy_text(problems.list[0].text, sizeof(problems.list[0].text), why);
+        }
+    }
+}
+
+// A 409 (nothing can start now) still shows the request's own problems, so an editor can show
+// them while, say, the output is on: {"error", "check": {ok: false, message: the sentence, ...}}.
+int refuse_with_check_locked(const RunRequest &req, const char *sentence, cJSON **out) {
+    ext_ptr<ProgramProblems> problems = ext_new<ProgramProblems>();
+    ext_ptr<rdc::AutoCheck> c = ext_new<rdc::AutoCheck>();
+    if (problems && c) {
+        bool parsed = false;
+        request_problems_locked(req, *problems, parsed);
+        c->ok = false;
+        rdc::copy_text(c->message, sizeof(c->message), sentence);
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "error", sentence);
+        cJSON_AddItemToObject(o, "check", run_check_object(*c, *problems, req, parsed));
+        *out = o;
+    }
+    return 409;
+}
+
+}  // namespace
+
+uint32_t psu_run_generation(void) {
+    return g_run_gen.load();
+}
+
+uint32_t psu_run_begin_pending(const char *id) {
+    xSemaphoreTake(main_mtx(), portMAX_DELAY); // also before psu_service_start
+    uint32_t token = 0;
+    if (g_run_pending_token == 0 && id != nullptr) {
+        token = ++g_run_pending_seq;
+        if (token == 0) {
+            token = ++g_run_pending_seq; // 0 means "none"
+        }
+        g_run_pending_token = token;
+        snprintf(g_run_pending_id, sizeof(g_run_pending_id), "%s", id);
+    }
+    xSemaphoreGive(main_mtx());
+    return token;
+}
+
+void psu_run_end_pending(uint32_t token) {
+    if (token == 0) {
+        return;
+    }
+    xSemaphoreTake(main_mtx(), portMAX_DELAY);
+    end_pending_locked(token);
+    xSemaphoreGive(main_mtx());
+}
+
+int psu_run_check(const RunRequest &req, bool start, cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    bool temp = false, temp_int = false;
+    temps_needed(req, temp, temp_int);
+    int64_t t_req;
+    {
+        Lock lock;
+        if (start && req.revision_changed) {
+            // Checked with another version of the program: the person must see this one first.
+            snprintf(err, err_len, "The program was changed since the check: check it again.");
+            return refuse_with_check_locked(req, err, out);
+        }
+        if (!run_ready_locked(err, err_len, false)) {
+            return refuse_with_check_locked(req, err, out);
+        }
+        if (temp) {
+            g_svc->sched.refresh(GroupId::battery); // the probe
+        }
+        if (temp_int) {
+            g_svc->sched.refresh(GroupId::temperature);
+        }
+        t_req = now_ms();
+    }
+    wake_task();
+    // Runs on the run request worker (api_run.cpp), not on the httpd task: STOP over REST and the
+    // WebSocket stays served while this waits for a status read sent after the request (so an
+    // "output off" sent just before has landed) and the temperatures a condition needs.
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        Lock lock;
+        const int64_t st = g_svc->group_read_ms[static_cast<size_t>(GroupId::status)];
+        const int64_t bt = g_svc->group_read_ms[static_cast<size_t>(GroupId::battery)];
+        const int64_t tt = g_svc->group_read_ms[static_cast<size_t>(GroupId::temperature)];
+        if ((st > t_req && (!temp || bt > t_req) && (!temp_int || tt > t_req)) || now_ms() - t_req >= kRunFreshWaitMs) {
+            break; // after 2 s the check decides on what there is (it says what is missing)
+        }
+    }
+
+    ext_ptr<ProgramProblems> problems = ext_new<ProgramProblems>();
+    ext_ptr<rdc::AutoCheck> c = ext_new<rdc::AutoCheck>();
+    ext_ptr<RunView> view = ext_new<RunView>();
+    if (!problems || !c || !view) {
+        snprintf(err, err_len, "Out of memory.");
+        return 503;
+    }
+    bool parsed = false;
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        if (!run_ready_locked(err, err_len, true)) {
+            return refuse_with_check_locked(req, err, out);
+        }
+        // A stop (the run's stop, STOP, "output off") or a changed saved program since the request
+        // came in: it does not start. Without this, Stop pressed during the wait above would be
+        // overtaken by the start.
+        if (start && g_run_gen.load() != req.generation) {
+            snprintf(err, err_len, "Stopped before it started.");
+            return refuse_with_check_locked(req, err, out);
+        }
+        const int64_t now = now_ms();
+        const rdc::SupplyCaps caps = rdc::supply_caps(*s.model, s.guard.limits(), s.guard.power_cap());
+        request_problems_locked(req, *problems, parsed);
+        if (req.problems.count > 0) {
+            c->ok = false;
+            if (req.power) {
+                rdc::TextBuf t(c->message, sizeof(c->message));
+                t.s("Constant power cannot start: ").s(req.problems.list[0].text);
+            } else {
+                program_problems_sentence(req.problems, c->message, sizeof(c->message));
+            }
+        } else if (!start) {
+            const rdc::LinkSnapshot snap = snapshot_locked(now);
+            *c = req.power ? s.run->session.check_regulator(req.regulator, caps, snap)
+                           : s.run->session.check_program(req.program, caps, snap);
+        } else {
+            // The caller pattern of automation_session.h: refused above while a run owns the output or
+            // the owner is not manual; take the output; give it back on a refusal unless busy.
+            const rdc::Decision own = s.guard.take_ownership(rdc::Source::sequence);
+            if (!own.ok()) {
+                snprintf(err, err_len, "%s", own.text());
+                refuse_with_check_locked(req, err, out);
+                return own.http();
+            }
+            s.front_panel_flag = false;
+            const rdc::LinkSnapshot snap = snapshot_locked(now);
+            *c = req.power ? s.run->session.start_regulator(g_run_port, req.regulator, caps, snap)
+                           : s.run->session.start_program(g_run_port, req.program, caps, snap);
+            if (!c->ok && !c->busy) {
+                s.guard.release_ownership(rdc::Source::sequence);
+            }
+            // Decided: from here the program is busy because it runs (or not at all), not pending.
+            end_pending_locked(req.pending);
+            if (c->ok) {
+                s.run->run_id = g_run_next_id++;
+                snprintf(s.run->program_id, sizeof(s.run->program_id), "%s", req.power ? "" : req.program_id);
+                s.run->started_t_ms = now;
+                s.run->started_unix_ms = s.run->session.marker().started_unix_ms;
+                run_view_locked(*view);
+            }
+            s.state_seq++;
+        }
+    }
+    wake_task();
+    if (start && c->ok) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddItemToObject(o, "run", run_object(*view));
+        *out = o;
+        return 200;
+    }
+    cJSON *o = cJSON_CreateObject();
+    if (start) {
+        cJSON_AddStringToObject(o, "error", c->message);
+    }
+    cJSON_AddItemToObject(o, "check", run_check_object(*c, *problems, req, parsed));
+    *out = o;
+    return start ? 422 : 200;
+}
+
+cJSON *psu_run_get(void) {
+    if (g_svc == nullptr) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNullToObject(o, "run");
+        return o;
+    }
+    Lock lock;
+    return run_answer_locked();
+}
+
+cJSON *psu_run_stop(psu_source_t src) {
+    if (g_svc == nullptr) {
+        return psu_run_get();
+    }
+    g_run_gen.fetch_add(1); // also a start that is still waiting for its reading
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        if (run_owns_locked()) {
+            char text[120];
+            snprintf(text, sizeof(text), "Stopped from %s; the output is off.", source_phrase(src));
+            s.run->session.abort(g_run_port, now_ms(), rdc::AutoEnd::stop, text);
+            s.state_seq++;
+        }
+    }
+    wake_task();
+    return psu_run_get();
+}
+
+bool psu_run_program_busy(const char *id) {
+    if (id == nullptr || id[0] == '\0') {
+        return false;
+    }
+    Lock lock;
+    if (g_run_pending_token != 0 && strcmp(g_run_pending_id, id) == 0) {
+        return true; // a start of it is on its way
+    }
+    return g_svc != nullptr && run_owns_locked() && strcmp(g_svc->run->program_id, id) == 0;
+}
+
+int psu_run_program(cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    // A copy (19 KB, PSRAM) under the lock; the JSON is built outside it, on the heap.
+    ext_ptr<rdc::Program> p = ext_new<rdc::Program>();
+    if (!p) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    uint32_t run_id = 0;
+    {
+        if (g_svc == nullptr) {
+            snprintf(err, err_len, "No program has run since the controller started.");
+            return 404;
+        }
+        Lock lock;
+        const Service &s = *g_svc;
+        if (s.run == nullptr || !s.run->session.any() ||
+            s.run->session.mode() == rdc::AutomationSession::Mode::refuse_pending ||
+            s.run->session.status().end == rdc::AutoEnd::reboot) {
+            snprintf(err, err_len, "No program has run since the controller started.");
+            return 404;
+        }
+        if (s.run->session.kind() == rdc::AutoKind::power) {
+            snprintf(err, err_len, "The last run is constant power, which has no program.");
+            return 404;
+        }
+        *p = s.run->session.program();
+        run_id = s.run->run_id;
+    }
+    cJSON *prog = program_json(*p, nullptr);
+    if (prog == nullptr) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "run_id", static_cast<double>(run_id));
+    cJSON_AddItemToObject(o, "program", prog);
+    *out = o;
+    return 200;
+}
+
+int psu_run_results(RunResults *out, char *err, size_t err_len) {
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "No program has run since the controller started.");
+        return 404;
+    }
+    Lock lock;
+    const Service &s = *g_svc;
+    if (s.run == nullptr || !s.run->session.any() ||
+        s.run->session.mode() == rdc::AutomationSession::Mode::refuse_pending ||
+        s.run->session.status().end == rdc::AutoEnd::reboot) {
+        snprintf(err, err_len, "No program has run since the controller started.");
+        return 404;
+    }
+    const rdc::AutomationSession &x = s.run->session;
+    out->power = x.kind() == rdc::AutoKind::power;
+    snprintf(out->name, sizeof(out->name), "%s", out->power ? x.regulator().name : x.program().name);
+    out->started_unix_ms = s.run->started_unix_ms;
+    out->started_t_ms = s.run->started_t_ms;
+    out->id = s.run->run_id;
+    if (out->power) {
+        out->table.clear();
+    } else {
+        out->table = x.results();
+    }
+    return 200;
+}
+
+cJSON *psu_auto_off_get(void) {
+    if (g_svc == nullptr) {
+        return auto_off_answer_locked();
+    }
+    Lock lock;
+    return auto_off_answer_locked();
+}
+
+int psu_auto_off_put(const cJSON *body, cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    if (!cJSON_IsObject(body)) {
+        snprintf(err, err_len, "The auto-off settings must be sent as a JSON object.");
+        return 422;
+    }
+    static const char *const kKeys[] = {"i_below_a", "i_below_for_s", "ah_above", "wh_above",
+                                        "v_above",   "temp_above_c",  "at_utc",   "on_for_s"};
+    for (const cJSON *it = body->child; it != nullptr; it = it->next) {
+        bool known = false;
+        for (const char *k : kKeys) {
+            known = known || strcmp(it->string, k) == 0;
+        }
+        if (!known) {
+            snprintf(err, err_len, "The auto-off does not know the setting \"%.40s\".", it->string);
+            return 422;
+        }
+    }
+    rdc::AutoOffConfig c;
+    std::optional<int64_t> i_for;
+    if (!auto_off_number(body, "i_below_a", "The current", c.i_below_a, err, err_len) ||
+        !auto_off_seconds(body, "i_below_for_s", "The time the current must stay below", i_for, err, err_len) ||
+        !auto_off_number(body, "ah_above", "The charge (Ah)", c.ah_above, err, err_len) ||
+        !auto_off_number(body, "wh_above", "The energy (Wh)", c.wh_above, err, err_len) ||
+        !auto_off_number(body, "v_above", "The voltage", c.v_above, err, err_len) ||
+        !auto_off_number(body, "temp_above_c", "The temperature", c.temp_above_c, err, err_len) ||
+        !auto_off_seconds(body, "on_for_s", "The time on", c.on_for_ms, err, err_len)) {
+        return 422;
+    }
+    c.i_below_for_ms = i_for.value_or(0);
+    const cJSON *at = cJSON_GetObjectItemCaseSensitive(body, "at_utc");
+    if (at != nullptr && !cJSON_IsNull(at)) {
+        const std::optional<int64_t> t = cJSON_IsString(at) ? rdc::parse_utc_iso8601(at->valuestring) : std::nullopt;
+        if (!t || *t <= 0) {
+            snprintf(err, err_len, "The switch-off time must be a date and time such as 2026-12-18T18:00:00Z.");
+            return 422;
+        }
+        c.at_unix_ms = *t;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    if (s.run == nullptr) {
+        snprintf(err, err_len, "Auto-off is not available: the controller has no memory for it.");
+        return 409;
+    }
+    if (s.run->watcher.state() == rdc::AutoOffWatcher::State::off_sent) {
+        snprintf(err, err_len, "The output is still being switched off by the last auto-off; try again once it reads off.");
+        return 409;
+    }
+    if (s.model == nullptr) {
+        no_model_text_locked(err, err_len); // the ranges depend on the supply
+        return 409;
+    }
+    const rdc::SupplyCaps caps = rdc::supply_caps(*s.model, s.guard.limits(), s.guard.power_cap());
+    if (!s.run->watcher.arm(c, time_unix_ms(), caps, err, err_len)) {
+        return 422;
+    }
+    s.state_seq++;
+    wake_task();
+    *out = auto_off_answer_locked();
+    return 200;
+}
+
+cJSON *psu_auto_off_delete(void) {
+    if (g_svc == nullptr) {
+        return auto_off_answer_locked();
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    if (s.run != nullptr) {
+        // Also ends a decision still waiting after a reboot; the "off" of one that fired finishes.
+        s.run->watcher.disarm();
+        s.state_seq++;
+    }
+    wake_task();
+    return auto_off_answer_locked();
 }

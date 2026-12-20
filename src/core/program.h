@@ -150,6 +150,13 @@ ProgramFacts program_facts(const Program& p);
 size_t parse_program(const char* json, size_t len, JsonToken* tokens, size_t max_tokens, Program& out,
                      ProgramProblem* problems, size_t max_problems);
 
+// A list of conditions alone, as in a program's abort_if (the abort_if of constant power,
+// RegulatorConfig): the same fields and sentences. `path` names the list in the problems
+// ("power.abort_if"). Only reads: validate_regulator() checks the ranges. Returns the number of
+// problems (0 = `out` holds the list).
+size_t parse_conditions(const char* json, size_t len, JsonToken* tokens, size_t max_tokens, const char* path,
+                        ConditionList& out, ProgramProblem* problems, size_t max_problems);
+
 // The program as JSON (the format parse_program() reads; numbers with up to 6 decimals). Returns
 // the length, or 0 when it did not fit into `size` bytes.
 size_t write_program_json(const Program& p, char* buf, size_t size);

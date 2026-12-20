@@ -399,3 +399,449 @@ TEST(auto_off_refuses_nonsense) {
   CHECK(!w.arm(t, 0, s.caps(), why, sizeof why));
   CHECK_EQ(w.state(), AutoOffWatcher::State::disarmed);
 }
+
+// ---- D15: an armed auto-off over a controller reboot ------------------------------------------------
+
+namespace {
+
+constexpr int64_t kUnix0 = 1'800'000'000'000LL;
+
+// A station whose clock (wall and supply) runs together.
+void run(Station& s, int64_t ms) {
+  for (int64_t done = 0; done < ms; done += 500) {
+    s.loop_for(500);
+    s.unix_now += 500;
+  }
+}
+
+// The supply as it is after the controller restarted: it kept its setpoints and its output.
+void rebooted_supply(Station& s, float v, float i, bool on) {
+  s.sim.set_reg(reg::kVSet, static_cast<uint16_t>(std::lround(v * 100)));
+  s.sim.set_reg(reg::kISet, static_cast<uint16_t>(std::lround(i * 100)));
+  s.sim.set_reg(reg::kOutput, on ? 1 : 0);
+  s.loop_for(600);  // read once (the firmware reads it fresh after the boot)
+}
+
+// Watching on for 40 s at 10 V / 1 A on 10 ohm, with on_for 100 s and Ah above 0.05; returns
+// what the firmware would have stored at the reboot.
+AutoOffSaved watched_then_saved(Station& a) {
+  a.unix_now = kUnix0;
+  a.sim.internal_load().set_ohms(10.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 100'000;
+  c.ah_above = 0.05f;
+  CHECK(arm(a, c));
+  manual_on(a, 10, 2);
+  run(a, 40'000);
+  CHECK(a.watcher.state() == AutoOffWatcher::State::watching);
+  return a.watcher.save(a.clock.now_ms(), a.unix_now);
+}
+
+}  // namespace
+
+TEST(the_auto_off_record_is_due_on_every_change_and_every_60_s_while_watching) {
+  Station s;
+  s.unix_now = kUnix0;
+  s.sim.internal_load().set_ohms(10.0f);
+  CHECK(!s.watcher.save_due(s.clock.now_ms()));  // nothing armed, nothing stored
+  AutoOffConfig c;
+  c.on_for_ms = 600'000;
+  REQUIRE(arm(s, c));
+  CHECK(s.watcher.save_due(s.clock.now_ms()));  // armed: stored at once
+  s.watcher.mark_saved(s.clock.now_ms());
+  CHECK(!s.watcher.save_due(s.clock.now_ms()));
+  manual_on(s, 10, 2);  // the setpoints change and the output comes on: watching
+  CHECK(s.watcher.save_due(s.clock.now_ms()));
+  s.watcher.mark_saved(s.clock.now_ms());
+  run(s, 30'000);
+  CHECK(!s.watcher.save_due(s.clock.now_ms()));  // Ah moved, but only every 60 s
+  run(s, 31'000);
+  CHECK(s.watcher.save_due(s.clock.now_ms()));
+  s.watcher.mark_saved(s.clock.now_ms());
+  // A knob turned by the person: stored at once (a re-arm compares the setpoints).
+  s.sim.set_reg(reg::kVSet, 1100);
+  s.loop_for(1000);
+  CHECK(s.watcher.save_due(s.clock.now_ms()));
+  s.watcher.mark_saved(s.clock.now_ms());
+  const AutoOffSaved sv = s.watcher.save(s.clock.now_ms(), s.unix_now);
+  CHECK_NEAR(sv.v_set, 11.0, 1e-4);
+  CHECK_NEAR(sv.i_set, 2.0, 1e-4);
+  CHECK_EQ(sv.state, static_cast<uint8_t>(AutoOffWatcher::State::watching));
+  CHECK(sv.has & AutoOffSaved::kHasOnFor);
+  CHECK_EQ(sv.on_for_ms, 600'000);
+  CHECK(sv.on_since_unix_ms > kUnix0 - 3000 && sv.on_since_unix_ms < kUnix0 + 3000);
+  // Disarmed: due, so the firmware erases the record.
+  s.watcher.disarm();
+  CHECK(s.watcher.save_due(s.clock.now_ms()));
+  CHECK(!s.watcher.armed());
+}
+
+TEST(an_armed_auto_off_is_rearmed_after_a_reboot_with_its_time_and_energy) {
+  Station a;
+  const AutoOffSaved sv = watched_then_saved(a);
+  const float ah_before = a.watcher.ah();
+  CHECK_NEAR(ah_before, 40.0 / 3600, 0.0008);
+  // The controller is off for 20 s; the supply keeps 10 V / 2 A and its output on.
+  Station b;
+  b.sim.internal_load().set_ohms(10.0f);
+  b.unix_now = a.unix_now + 20'000;
+  rebooted_supply(b, 10, 2, true);
+  b.watcher.stored(&sv);
+  b.watcher_on = true;
+  CHECK(b.watcher.restore_pending());
+  CHECK(!b.watcher.save_due(b.clock.now_ms()));  // the record stays until it is decided
+  run(b, 1000);
+  REQUIRE(!b.watcher.restore_pending());
+  CHECK_EQ(b.watcher.state(), AutoOffWatcher::State::watching);
+  CHECK(b.watcher.rearmed());
+  CHECK(b.saw_event("autooff_rearmed", EventLevel::info));
+  CHECK(b.saw_text("armed again after the restart"));
+  CHECK(b.watcher.save_due(b.clock.now_ms()));  // the new state is stored
+  // Ah: the stored count plus 20 s at the last current (1 A).
+  CHECK(b.watcher.ah() >= ah_before + 20.0f / 3600 - 0.0002f);
+  // on_for 100 s counts the time off: 40 s before, 20 s off, so it fires about 40 s from here.
+  // (Ah above 0.05 Ah at 1 A takes 180 s.)
+  run(b, 35'000);
+  CHECK(b.output());
+  run(b, 8'000);
+  if (!b.saw_text("The output was on for 100 s, the time set")) {
+    b.dump_events();
+    CHECK(false);
+  }
+  run(b, 2000);
+  CHECK(!b.output());
+  CHECK(!b.watcher.rearmed());  // fired: no longer the re-armed one
+}
+
+TEST(an_auto_off_is_not_rearmed_when_anything_changed) {
+  Station a;
+  const AutoOffSaved sv = watched_then_saved(a);
+  struct Case {
+    const char* what;
+    float v, i;
+    bool on;
+    bool clock;
+    const char* text;
+  };
+  const Case cases[] = {
+      {"other setpoints", 12, 2, true, true, "the setpoints changed (10.00 V and 2.000 A before, 12.00 V and 2.000 A now)"},
+      {"output off", 10, 2, false, true, "the output is off now"},
+      {"no clock", 10, 2, true, false, "the controller's clock was not set within 60 s after the restart"},
+  };
+  for (const Case& k : cases) {
+    std::printf("    case: %s\n", k.what);
+    Station b;
+    b.unix_now = k.clock ? a.unix_now + 5000 : 0;
+    rebooted_supply(b, k.v, k.i, k.on);
+    b.watcher.stored(&sv);
+    b.watcher_on = true;
+    for (int n = 0; n < 130 && b.watcher.restore_pending(); ++n) {
+      b.loop_for(500);
+      if (k.clock) b.unix_now += 500;
+    }
+    CHECK(!b.watcher.restore_pending());
+    CHECK_EQ(b.watcher.state(), AutoOffWatcher::State::disarmed);
+    CHECK(b.saw_event("autooff_not_rearmed", EventLevel::warning));
+    if (!b.saw_text(k.text)) {
+      std::printf("    expected \"%s\"\n", k.text);
+      b.dump_events();
+      CHECK(false);
+    }
+    CHECK(b.watcher.save_due(b.clock.now_ms()));  // the record is erased
+    CHECK_EQ(b.output(), k.on);                   // nothing is switched
+  }
+  // No reading of the supply for 60 s.
+  Station d;
+  d.unix_now = a.unix_now;
+  d.dead = true;
+  d.watcher.stored(&sv);
+  d.watcher_on = true;
+  const int64_t t0 = d.clock.now_ms();
+  while (d.clock.now_ms() - t0 < 55'000) d.loop_for(500);
+  CHECK(d.watcher.restore_pending());
+  d.loop_for(8000);
+  CHECK(d.saw_text("there was no reading of the supply within 60 s after the restart"));
+  // A record that could not be read, and one stored while not watching (the output off).
+  Station e;
+  e.unix_now = kUnix0;
+  e.watcher.stored(nullptr);
+  e.watcher_on = true;
+  e.loop_for(500);
+  CHECK(e.saw_text("what was stored could not be read"));
+  AutoOffSaved armed_off = sv;
+  armed_off.state = static_cast<uint8_t>(AutoOffWatcher::State::armed);
+  Station f;
+  f.unix_now = kUnix0;
+  rebooted_supply(f, 10, 2, true);
+  f.watcher.stored(&armed_off);
+  f.watcher_on = true;
+  f.loop_for(500);
+  CHECK(f.saw_text("so it was not watching"));
+  // Arming anew while the decision waits replaces the stored record.
+  Station g;
+  g.unix_now = 0;
+  g.watcher.stored(&sv);
+  g.watcher_on = true;
+  g.loop_for(500);
+  REQUIRE(g.watcher.restore_pending());
+  AutoOffConfig c;
+  c.on_for_ms = 5000;
+  REQUIRE(arm(g, c));
+  CHECK(!g.watcher.restore_pending());
+  g.loop_for(70'000);
+  CHECK(!g.saw("autooff_not_rearmed"));
+}
+
+TEST(a_clock_time_passed_during_the_reboot_fires_at_once_after_the_re_arm) {
+  Station a;
+  a.unix_now = kUnix0;
+  a.sim.internal_load().set_ohms(10.0f);
+  AutoOffConfig c;
+  c.at_unix_ms = kUnix0 + 30'000;
+  REQUIRE(arm(a, c));
+  manual_on(a, 5, 1);
+  run(a, 10'000);
+  const AutoOffSaved sv = a.watcher.save(a.clock.now_ms(), a.unix_now);
+  Station b;
+  b.unix_now = kUnix0 + 60'000;  // the time passed while the controller was off
+  rebooted_supply(b, 5, 1, true);
+  b.watcher.stored(&sv);
+  b.watcher_on = true;
+  run(b, 2000);
+  CHECK(b.saw("autooff_rearmed"));
+  CHECK(b.saw_text("The switch-off time set was reached"));
+  run(b, 1000);
+  CHECK(!b.output());
+}
+
+// ---- review fixes: flash wear, the record after a re-arm, a fired off over a reboot ---------------
+
+namespace {
+
+// The firmware's save loop (run_poll_locked): every poll, a due record is written at once.
+int loop_saving(Station& s, int64_t ms) {
+  int saves = 0;
+  const int64_t until = s.clock.now_ms() + ms;
+  while (s.clock.now_ms() < until) {
+    s.loop_for(50);
+    s.unix_now += 50;
+    if (s.watcher.save_due(s.clock.now_ms())) {
+      ++saves;
+      s.watcher.mark_saved(s.clock.now_ms());
+    }
+  }
+  return saves;
+}
+
+}  // namespace
+
+TEST(a_paused_watcher_does_not_save_on_every_setpoint_change_of_the_engine) {
+  Station s;
+  s.unix_now = kUnix0;
+  s.sim.internal_load().set_ohms(10.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 3'600'000;
+  REQUIRE(arm(s, c));
+  loop_saving(s, 2000);
+  RegulatorConfig r;
+  r.target_w = 10;
+  r.v_max = 20;
+  r.i_max = 2;
+  REQUIRE(s.start(r).ok);
+  int saves = 0;
+  for (int k = 0; k < 60; ++k) {  // the load changes, so constant power keeps adjusting V
+    s.sim.internal_load().set_ohms(k % 2 ? 10.0f : 12.0f);
+    saves += loop_saving(s, 1000);
+  }
+  CHECK_EQ(s.watcher.state(), AutoOffWatcher::State::armed);  // paused
+  CHECK(saves <= 2);
+  // While watching in manual mode, a knob turned by the person is still stored at once.
+  Station t;
+  t.unix_now = kUnix0;
+  t.sim.internal_load().set_ohms(10.0f);
+  REQUIRE(arm(t, c));
+  manual_on(t, 10, 2);
+  loop_saving(t, 2000);
+  t.sim.set_reg(reg::kVSet, 1100);
+  CHECK(loop_saving(t, 1000) >= 1);
+}
+
+TEST(the_record_right_after_a_re_arm_keeps_the_last_current) {
+  Station a;
+  const AutoOffSaved sv = watched_then_saved(a);
+  REQUIRE(sv.i > 0.5f);
+  Station b;
+  b.sim.internal_load().set_ohms(10.0f);
+  b.unix_now = a.unix_now + 5000;
+  rebooted_supply(b, 10, 2, true);
+  b.watcher.stored(&sv);
+  b.watcher_on = true;
+  for (int k = 0; k < 40 && b.watcher.restore_pending(); ++k) {
+    b.loop_for(50);
+    b.unix_now += 50;
+  }
+  REQUIRE(b.watcher.rearmed());
+  const AutoOffSaved first = b.watcher.save(b.clock.now_ms(), b.unix_now);
+  CHECK(first.i > 0.5f);  // a second reboot within the minute counts Ah and Wh on at this current
+  CHECK(first.v > 5.0f);
+  // Arming anew forgets the last reading of the earlier watch.
+  AutoOffConfig c;
+  c.on_for_ms = 60'000;
+  b.sim.set_reg(reg::kOutput, 0);
+  b.loop_for(600);
+  REQUIRE(arm(b, c));
+  CHECK_EQ(b.watcher.save(b.clock.now_ms(), b.unix_now).i, 0.0f);
+}
+
+TEST(a_fired_auto_off_keeps_its_record_until_the_off_is_confirmed_and_a_reboot_switches_off_again) {
+  Station s;
+  s.unix_now = kUnix0;
+  s.sim.internal_load().set_ohms(10.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 5000;
+  REQUIRE(arm(s, c));
+  manual_on(s, 10, 1);
+  s.swallow_stop_writes = 3;  // the supply acknowledges the first offs but ignores them
+  bool erased_while_on = false;
+  AutoOffSaved fired{};
+  bool have_fired = false;
+  for (int k = 0; k < 400; ++k) {
+    s.loop_for(50);
+    s.unix_now += 50;
+    if (s.watcher.save_due(s.clock.now_ms())) {
+      if (!s.watcher.should_store() && s.output()) erased_while_on = true;
+      if (s.watcher.state() == AutoOffWatcher::State::off_sent && !have_fired) {
+        fired = s.watcher.save(s.clock.now_ms(), s.unix_now);
+        have_fired = true;
+      }
+      s.watcher.mark_saved(s.clock.now_ms());
+    }
+  }
+  CHECK(!erased_while_on);
+  REQUIRE(have_fired);
+  CHECK_EQ(fired.state, static_cast<uint8_t>(AutoOffWatcher::State::off_sent));
+  CHECK(!s.output());
+  CHECK(!s.watcher.should_store());  // confirmed: now it goes
+  // A reboot while that off was unconfirmed: the output goes off at once (no clock, no reading
+  // needed), and it is confirmed like any off.
+  Station b;
+  b.unix_now = 0;
+  rebooted_supply(b, 10, 1, true);
+  b.watcher.stored(&fired);
+  b.watcher_on = true;
+  b.loop_for(100);
+  CHECK(!b.watcher.restore_pending());
+  CHECK_EQ(b.watcher.state(), AutoOffWatcher::State::off_sent);
+  CHECK(b.saw_text("had switched the output off just before the controller restarted"));
+  CHECK(b.watcher.should_store());
+  b.loop_for(3000);
+  CHECK(!b.output());
+  CHECK_EQ(b.watcher.state(), AutoOffWatcher::State::disarmed);
+}
+
+TEST(a_record_marked_saved_for_an_older_revision_stays_due) {
+  Station s;
+  s.unix_now = kUnix0;
+  AutoOffConfig c;
+  c.on_for_ms = 600'000;
+  REQUIRE(arm(s, c));
+  REQUIRE(s.watcher.save_due(s.clock.now_ms()));
+  const uint32_t handed_over = s.watcher.revision();  // queued for NVS
+  s.watcher.disarm();                                // changed before the commit
+  s.watcher.mark_saved(s.clock.now_ms(), handed_over);
+  CHECK(s.watcher.save_due(s.clock.now_ms()));  // the erase must still be written
+  s.watcher.mark_saved(s.clock.now_ms(), s.watcher.revision());
+  CHECK(!s.watcher.save_due(s.clock.now_ms()));
+}
+
+TEST(changing_the_auto_off_while_it_watches_keeps_the_time_on_and_the_counts) {
+  Station s;
+  s.unix_now = kUnix0;
+  s.sim.internal_load().set_ohms(10.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 60'000;
+  REQUIRE(arm(s, c));
+  manual_on(s, 10, 2);  // 1 A
+  const int64_t t_on = s.clock.now_ms();
+  run(s, 40'000);
+  REQUIRE(s.watcher.state() == AutoOffWatcher::State::watching);
+  const float ah = s.watcher.ah();
+  CHECK(ah > 0.01f);
+  // The same time and an added condition: it still ends 60 s after the output came on.
+  AutoOffConfig d = c;
+  d.v_above = 30;
+  REQUIRE(arm(s, d));
+  CHECK_EQ(s.watcher.state(), AutoOffWatcher::State::watching);
+  CHECK(std::strstr(s.watcher.text(), "the time on and the Ah and Wh counted since the output came on are kept") !=
+        nullptr);
+  CHECK(s.watcher.ah() >= ah);
+  CHECK(s.watcher.on_ms(s.clock.now_ms()) >= 40'000);
+  int64_t fired = -1;
+  for (int k = 0; k < 600 && fired < 0; ++k) {
+    s.loop_for(100);
+    s.unix_now += 100;
+    if (s.saw("autooff_fired")) fired = s.clock.now_ms();
+  }
+  REQUIRE(fired > 0);
+  CHECK(fired - t_on <= 62'000);
+  // Armed with the output off, it starts counting when the output comes on, as before.
+  Station t;
+  REQUIRE(arm(t, c));
+  REQUIRE(arm(t, d));
+  CHECK_EQ(t.watcher.state(), AutoOffWatcher::State::armed);
+}
+
+TEST(an_unconfirmed_auto_off_stays_off_sent_and_stored_until_the_supply_reads_off) {
+  Station s;
+  s.unix_now = kUnix0;
+  s.sim.internal_load().set_ohms(10.0f);
+  AutoOffConfig c;
+  c.on_for_ms = 5000;
+  REQUIRE(arm(s, c));
+  manual_on(s, 10, 1);
+  run(s, 3000);
+  s.dead = true;  // the link is lost when it fires
+  run(s, 3000);
+  REQUIRE(s.watcher.state() == AutoOffWatcher::State::off_sent);
+  run(s, AutoOffWatcher::kConfirmMs + 2000);
+  CHECK_EQ(s.latched_stops, 1);
+  CHECK(s.saw_event("autooff_unconfirmed", EventLevel::alarm));
+  CHECK(s.saw_text("it is sent again until it reads off"));
+  CHECK_EQ(s.watcher.state(), AutoOffWatcher::State::off_sent);  // the latch is only in RAM
+  CHECK(s.watcher.should_store());                                 // so the record stays
+  CHECK_EQ(s.watcher.save(s.clock.now_ms(), s.unix_now).state, static_cast<uint8_t>(AutoOffWatcher::State::off_sent));
+  // The link comes back, and the supply acknowledges the first offs but ignores them: it reads on,
+  // so the off goes out again; no second alarm, no second latch.
+  s.swallow_stop_writes = 2;
+  const int stops = s.stop_writes;
+  s.dead = false;
+  run(s, 2000);
+  CHECK(s.stop_writes > stops);
+  // Then it reads off: disarmed, and the record goes.
+  run(s, 3000);
+  CHECK(!s.output());
+  CHECK_EQ(s.watcher.state(), AutoOffWatcher::State::disarmed);
+  CHECK(!s.watcher.should_store());
+  CHECK(s.watcher.save_due(s.clock.now_ms()));
+  CHECK_EQ(s.latched_stops, 1);
+  int alarms = 0;
+  for (const autotest::Ev& e : s.events)
+    if (e.name == "autooff_unconfirmed") ++alarms;
+  CHECK_EQ(alarms, 1);
+  // The boot path with an off_sent record still switches off and confirms.
+  const AutoOffSaved fired = [] {
+    AutoOffSaved f;
+    f.state = static_cast<uint8_t>(AutoOffWatcher::State::off_sent);
+    f.has = AutoOffSaved::kHasOnFor;
+    f.on_for_ms = 5000;
+    return f;
+  }();
+  Station b;
+  rebooted_supply(b, 10, 1, true);
+  b.watcher.stored(&fired);
+  b.watcher_on = true;
+  b.loop_for(3000);
+  CHECK(!b.output());
+  CHECK_EQ(b.watcher.state(), AutoOffWatcher::State::disarmed);
+  CHECK(!b.watcher.should_store());
+}

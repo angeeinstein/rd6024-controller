@@ -225,6 +225,9 @@ void Sequencer::advance() {
     if (l.pass < l.times) {
       ++l.pass;
       pc_ = static_cast<uint16_t>(l.at + 1);
+      char text[160];
+      TextBuf(text, sizeof text).s("Step ").i(l.at + 1).s(" (repeat): pass ").i(l.pass).s(" of ").i(l.times).s(".");
+      event(AutoEventKind::step, text);
       break;
     }
     --depth_;  // pc_ is at the end of the block: the block around it may end here too
@@ -358,7 +361,13 @@ void Sequencer::run_steps(const AutoReading& r, bool write_ready) {
         row.p = static_cast<float>(sum_p_ / n_);
         row.samples = n_;
         row.cc = cc_seen_;
-        table_.add(row);
+        if (table_.add(row)) {
+          char text[160];
+          TextBuf(text, sizeof text).s("Step ").i(pc_ + 1).s(": row ").i(table_.count).s(", ").f(row.v, 3)
+              .s(" V and ").f(row.i, 3).s(" A (").f(row.p, 3).s(" W) at ").n(row.v_set).s(" V and ").n(row.i_set)
+              .s(" A set.");
+          event(AutoEventKind::step, text);
+        }
         advance();
         continue;
       }

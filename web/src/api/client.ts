@@ -2,6 +2,8 @@
    shows as it is (spec: Errors). Network failures get a sentence of their own. */
 import type {
   AdminUnlock,
+  AutoOff,
+  AutoOffConfig,
   Battery,
   BatteryInput,
   Charge,
@@ -19,6 +21,12 @@ import type {
   OutputRequest,
   PresetWrite,
   Profile,
+  Program,
+  ProgramInfo,
+  Run,
+  RunCheck,
+  RunRequest,
+  RunResults,
   ScanAnswer,
   SimRequest,
   Status,
@@ -199,7 +207,32 @@ export const api = {
   chargeStart: (r: ChargeRequest) => post<{ charge: Charge }>('/api/charge/start', r, { timeoutMs: 10000 }),
   /** always accepted, like STOP but without the latch */
   chargeStop: () => post<{ charge: Charge | null }>('/api/charge/stop', undefined, { timeoutMs: 3000 }),
+
+  /** built-in examples first, then the saved ones in creation order */
+  programs: () => get<{ programs: ProgramInfo[] }>('/api/programs'),
+  program: (id: string) => get<{ program: Program; info: ProgramInfo }>(`/api/programs/${encodeURIComponent(id)}`),
+  /** 422 {"error", "problems"} when it does not validate (ApiError.data) */
+  programAdd: (p: Program) => post<{ info: ProgramInfo }>('/api/programs', p),
+  programSave: (id: string, p: Program) => put<{ info: ProgramInfo }>(`/api/programs/${encodeURIComponent(id)}`, p),
+  programDelete: (id: string) => del<unknown>(`/api/programs/${encodeURIComponent(id)}`),
+  /** the running run, or the last one since boot */
+  run: () => get<{ run: Run | null }>('/api/run'),
+  /** 200 also when check.ok is false; 409 when nothing could start now */
+  runCheck: (r: RunRequest) => post<{ check: RunCheck }>('/api/run/check', r, { timeoutMs: 10000 }),
+  /** a refused check answers 422 with {"error", "check"} (ApiError.data) */
+  runStart: (r: RunRequest) => post<{ run: Run }>('/api/run/start', r, { timeoutMs: 10000 }),
+  /** always accepted, like STOP but without the latch */
+  runStop: () => post<{ run: Run | null }>('/api/run/stop', undefined, { timeoutMs: 3000 }),
+  runResults: () => get<RunResults>('/api/run/results'),
+  /** the program the running or last run executes, as it runs; 404 for constant power or none */
+  runProgram: () => get<{ run_id: number; program: Program }>('/api/run/program'),
+  autoOff: () => get<{ auto_off: AutoOff }>('/api/auto_off'),
+  autoOffArm: (c: AutoOffConfig) => put<{ auto_off: AutoOff }>('/api/auto_off', c),
+  autoOffDisarm: () => del<{ auto_off?: AutoOff } | null>('/api/auto_off'),
 };
+
+/** The result table of the running or last run as a CSV file (the controller names it). */
+export const RESULTS_CSV_URL = '/api/run/results.csv';
 
 /** Uploads a firmware file with progress (fetch has no upload progress; XHR has). */
 export function uploadFirmware(file: Blob, onProgress: (f: number) => void): Promise<void> {

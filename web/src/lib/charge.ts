@@ -422,19 +422,7 @@ export function fmtMs(ms: number | null | undefined): string {
   return isNum(ms) ? fmtDuration(ms / 1000) : DASH;
 }
 
-/** The value of a <input type="datetime-local"> (the browser's local time) as UTC ISO 8601. */
-export function localInputToUtc(v: string): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) return null;
-  const t = new Date(v).getTime();
-  return Number.isFinite(t) ? new Date(t).toISOString().replace(/\.\d+Z$/, 'Z') : null;
-}
-
-/** Epoch ms as the value of a <input type="datetime-local"> (local time, minutes). */
-export function utcToLocalInput(ms: number): string {
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
-}
+export { localInputToUtc, utcToLocalInput } from './format';
 
 /** Backstop setting names in words. */
 export const BACKSTOP_TEXT: Record<string, string> = {

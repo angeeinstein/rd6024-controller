@@ -233,7 +233,9 @@ TEST(constant_power_with_a_duration_ends_as_done) {
   CHECK_EQ(s.session.status().outcome, AutoOutcome::done);
   CHECK_EQ(s.session.status().end, AutoEnd::finished);
   CHECK(!s.output());
-  CHECK(s.saw_event("program_done", EventLevel::info));
+  CHECK(s.saw_event("power_done", EventLevel::info));  // constant power: power_ events
+  CHECK(s.saw_event("power_started", EventLevel::info));
+  CHECK(!s.saw("program_done"));
   // It starts at 0.5 V and rises by at most x 1.25 per step (a write, then a settled reading):
   // most of the 10 s go to the soft start on 10 ohm.
   CHECK(s.session.status().wh > 10.0f * 0.5f / 3600.0f);

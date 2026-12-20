@@ -126,3 +126,35 @@ TEST(json_refuses_more_than_64_keys_in_an_object) {
   Doc e(u.c_str(), 256);
   CHECK(e.ok);
 }
+
+// ---- the depth guard before cJSON (json_depth.h) --------------------------------------------------
+
+#include <string>
+
+#include "json_depth.h"
+
+TEST(the_depth_guard_counts_nesting_outside_strings) {
+  auto depth = [](const std::string& s) { return rdc_json_depth(s.data(), s.size()); };
+  CHECK_EQ(depth(""), 0u);
+  CHECK_EQ(depth("12"), 0u);
+  CHECK_EQ(depth("{}"), 1u);
+  CHECK_EQ(depth(R"({"a": [1, {"b": [[]]}], "c": {}})"), 5u);
+  // Brackets inside strings, also after escaped quotes and backslashes, do not count.
+  CHECK_EQ(depth(R"({"a": "[[[[{{{{", "b": "\"[[[", "c": "\\", "d": [1]})"), 2u);
+  // 200 '[' (the review's crash) and a deep object chain.
+  CHECK_EQ(depth(std::string(200, '[')), 200u);
+  std::string chain;
+  for (int k = 0; k < 40; ++k) chain += "{\"a\":";
+  chain += "1";
+  for (int k = 0; k < 40; ++k) chain += "}";
+  CHECK_EQ(depth(chain), 40u);
+  CHECK(depth(chain) > RDC_JSON_MAX_DEPTH);
+  // Unbalanced closers never go below zero; an unterminated string ends the count.
+  CHECK_EQ(depth("]]]["), 1u);
+  CHECK_EQ(depth("[\"[[["), 1u);
+  CHECK_EQ(rdc_json_depth(nullptr, 5), 0u);
+  // A real program nests far below the limit.
+  const char* prog = R"({"steps": [{"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [
+      {"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [{"hold": {"time_s": 1}}]}}]}}]}}]}}]})";
+  CHECK(rdc_json_depth(prog, std::strlen(prog)) <= 20u);
+}

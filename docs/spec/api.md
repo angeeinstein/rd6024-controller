@@ -17,7 +17,11 @@ Conventions:
   - 401 means the admin PIN is needed; 429 means too many wrong PINs;
   - 403 means the `X-RD6024` header is missing; 421 means a foreign `Host`;
   - 408 means a request body stalled (the server does not wait for it, so one stalled client
-    cannot block the others);
+    cannot block the others): the whole body must arrive within 10 s;
+  - 400 means a body that is not JSON, or one that nests lists or objects more than 32 levels deep
+    (the parser would run out of stack);
+  - after a refused body (400, 408, 413) the server closes the connection, so it does not have to
+    read the rest;
   - 503 means the supply's write queue is full.
 - Every response carries `Cache-Control: no-store`, except hashed static assets.
 - **Against requests from other web sites (CSRF):**
@@ -67,6 +71,7 @@ successful answer (VibraShock). It is small and complete enough to draw the stat
 | `out.mode` | `CV`, `CC`, `OFF`, or `null` when unknown |
 | `owner` | `manual`, `charger`, `sequence`, `remote` (benchlink) |
 | `charge` | see "Battery charging": the running session, or `null` |
+| `run`, `auto_off` | see "Automation": the running program or constant power, or `null`; the auto-off watcher |
 | `sd` | `null` when no card, else `{"free_mb": 1234, "total_mb": 30000}` |
 
 ## Live data: WebSocket `/ws`
@@ -325,6 +330,170 @@ and again within 60 s after it; otherwise the output is switched off (when it is
 the simulated supply then charges the battery model of `src/core/battery_model`, so the charger
 can be tried without a battery. 409 while a charge owns the output. `GET /api/config` → `psu.sim`
 carries `load` and `battery` too.
+
+## Automation: programs, constant power, auto-off (PLAN 5, `docs/spec/automation.md`)
+
+The engines of `src/core` (`sequencer`, `regulator`, `auto_off`, `automation_session`) run in
+the supply task. A **run** is either a program or constant power: it owns the output
+(`owner` = `sequence`) like a charge, every setpoint passes the guard, and STOP, "output off",
+a front-panel change or a lost link end it. One run at a time, and never during a charge. The
+format of a program, every end and its sentence are in `docs/spec/automation.md`.
+
+### Programs
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/programs` | | `{"programs": [<program info>...]}`: the built-in examples first, then the saved ones in creation order |
+| `GET /api/programs/<id>` | | `{"program": <program>, "info": <program info>}`; 404 |
+| `POST /api/programs` | `<program>` | 200 `{"info": <program info>}` with a new `id`; 422 `{"error", "problems": [...]}` when it does not validate; 409 when 32 are saved |
+| `PUT /api/programs/<id>` | `<program>` | 200 `{"info"}`; 422 as above; 404; 409 for a built-in one, or while it runs or its start is pending |
+| `DELETE /api/programs/<id>` | | 200; 404; 409 for a built-in one, or while it runs or its start is pending |
+
+- `<program>` is the program JSON of `docs/spec/automation.md`; answers carry it with every default
+  filled in.
+- `<program info>`: `{"id": "p3" | "builtin:soft-start-12v", "name", "notes", "builtin": bool,
+  "steps": 12, "max_duration_s": 600, "end": "off"|"hold", "measures": 0, "created_utc": null,
+  "revision": "1a2b3c4d"}`.
+- `revision`: the CRC-32 of the stored file as 8 lowercase hex digits (of the built-in text for a
+  built-in one). It changes with every save. It is also in `GET /api/programs/<id>` and in the
+  check of a `program_id` request.
+- Saved programs: LittleFS `/data/programs/`, at most 32, each at most 32 KB of JSON as stored,
+  with every default filled in (the form `GET` returns; a larger one: 413 with its size). A body
+  may be up to 48 KB, so the API always accepts its own output, whitespace included; ids `p` + a number, never reused; a built-in's id is `builtin:` + its file name, at most 39 characters in all. `DELETE` answers `{"ok": true}`. Without the file system the list holds the built-in ones only, and saving
+  answers 503 with a sentence.
+- The built-in examples are the files in `programs/`, built into the firmware (checked in CI).
+
+### A run
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/run` | | `{"run": <run> \| null}`: the running one, or the last one since boot |
+| `POST /api/run/check` | `<run request>` | 200 `{"check": <run check>}` (also when `ok` is false); 409 `{"error", "check": <run check>}` when nothing could start now (link not `ok`, Local mode, STOP latched, another owner, a charge running, the output on): the check then has `ok: false`, the reason as `message`, and the request's own `problems`, so an editor can show them while the output is on |
+| `POST /api/run/start` | `<run request>` | 200 `{"run": <run>}`; 422 `{"error", "check": <run check>}` when the check refuses; 409 as for check |
+| `POST /api/run/stop` | none | 200 `{"run": <run> \| null}`; always accepted (like STOP, but the STOP latch is not set) |
+| `GET /api/run/program` | | `{"run_id", "program": <program>}`: the program the running or last run executes (built ones included), as it runs, with every default filled in; 404 for constant power or when there is no run. The UI shows a run's steps from this, keyed on the run id, never from the library (which may have changed since). |
+| `GET /api/run/results` | | `{"columns": ["t_s","step","v_set","i_set","v","i","p","samples","cc","at_stop"], "rows": [[...]...], "run": {"id", "name", "started_utc"}}` of the running or last run (constant power: `"rows": []`); 404 when there is none |
+| `GET /api/run/results.csv` | | the same as CSV (`text/csv`, the header `t_s,step,v_set_V,i_set_A,v_V,i_A,p_W,samples,cc,at_stop`, `.` decimal point, UTF-8, CRLF line ends; `cc` and `at_stop` are `true` or `false`), with `Content-Disposition: attachment; filename="<name>_<YYYY-MM-DD_HHMMSS>.csv"` (UTC; without a clock `run_<t_ms>.csv`; the name in this header is the file's name, and the client does not build its own); 404 when there is none |
+
+`<run request>` is exactly one of:
+```json
+{"program": <program>}
+{"program_id": "p3", "revision": "1a2b3c4d"}
+{"builder": {"kind": "soft_start", "v": 12, "i": 2, "ramp_s": 5}}
+{"builder": {"kind": "timed_output", "v": 12, "i": 2, "on_s": 600}}
+{"builder": {"kind": "sweep", "of": "v"|"i", "from": 0, "to": 3.4, "step": 0.05, "limit": 0.4,
+             "settle_s": 0.5, "samples": 3, "stop_at_compliance": true, "compliance_for_s": 0.5,
+             "stop_i_above": null, "stop_v_above": null, "stop_p_above": null, "name": ""}}
+{"power": {"target_w": 25, "adjust": "v"|"i", "v_max": 30, "i_max": 3, "start": null,
+           "duration_s": 0, "tolerance": 0.01, "abort_if": [<condition>...], "name": ""}}
+```
+The fields of the builders and of `power` are those of `build_soft_start`, `build_timed_output`,
+`SweepSpec` and `RegulatorConfig` (`docs/spec/automation.md`), in seconds instead of ms. Not
+exactly one of the four, an unknown `program_id`, builder kind or field: 422 with a sentence; a
+body above 49 KB (48 KB for the program plus 1 KB for the request around it): 413 (the same as for saving, so "Run without saving" accepts every draft that
+Save accepts). A program that does not validate, or a builder that cannot build, gives
+`ok: false` with every problem (start: 422).
+
+`revision` with a `program_id` is optional, and the UI always sends the one from the check it
+passed. When it no longer matches the stored program, the start answers 409 `{"error": "The
+program was changed since the check: check it again.", "check": <the check of the current
+version>}`, so a program edited between the check and the start never runs unchecked. The check
+itself ignores it.
+
+A saved program's start counts as busy from the moment it reads the file until it has started or
+was refused: a `PUT` or `DELETE` of that program meanwhile answers 409 "This program is starting
+or running: stop it first.". One such start is on its way at a time; a second start of a saved
+program meanwhile answers 409 "Another start is on its way. Try again in a moment."
+
+`<run check>`:
+```json
+{"ok": true, "message": "Ready: 12 steps, at most 10 min, ends with the output off.",
+ "problems": [], "program": <program> | null, "max_duration_s": 600, "rows_max": 0,
+ "envelope": {"v_max": 12.0, "i_max": 2.0, "p_max": 24.0}, "revision": "1a2b3c4d" | null}
+```
+- `revision`: the checked program's for a `program_id` request, else `null`.
+- `problems`: every validation problem as a sentence (`"steps[3].ramp: give either rate or
+  time_s, not both."`); `message` sums up, or says why nothing can start.
+- `program`: the program that would run (a builder's result too), or `null` for `power`.
+- `envelope`: the highest V, I and V × I the run may set (checked against the limits and the
+  power cap before it starts); for constant power `v_max`, `i_max` and their product.
+- `program`, `max_duration_s` and `envelope` are `null` when the program does not validate.
+
+`<run>`:
+```json
+{"id": 2718281828, "kind": "program"|"power", "name": "Burn-in cycle", "program_id": "builtin:burn-in-cycle" | null,
+ "outcome": "running"|"finishing"|"ending"|"done"|"aborted", "end": null | "finished" | ...,
+ "text": "Step 4 of 12 (hold 50 s), pass 3 of 10.",
+ "started_utc": "...", "elapsed_ms": 123000, "max_duration_s": 3600,
+ "step": {"index": 3, "count": 12, "kind": "hold", "repeat": [{"pass": 3, "times": 10}]} | null,
+ "power": {"target_w": 25, "p_w": 24.9, "adjust": "v"} | null,
+ "v_set": 12.0, "i_set": 2.0, "on": true, "v": 11.98, "i": 1.20, "p": 14.4,
+ "ah": 0.12, "wh": 1.4, "missed_ms": 0, "rows": 0, "end_off": true}
+```
+- `id` is different for every start (a counter from a random value at boot), so two runs of the
+  same program are told apart; `GET /api/run/results` carries it in its `run` object too.
+- `max_duration_s` is `null` for constant power without a duration. `step.index` counts from 0
+  (the flat list); messages and result rows count steps from 1.
+- `end`: the `AutoEnd` key (`finished`, `stop_condition`, `stop`, `abort_condition`,
+  `wait_timeout`, `max_duration`, `link_lost`, `probe_lost`, `front_panel`, `output_off`,
+  `protection`, `external`, `reboot`, `no_load`) as soon as the end is decided, also while
+  `finishing` or `ending`, else `null`; `text` is then the end's sentence.
+- `started_utc` is fixed once: at the start, or, when the clock was set later, at the first moment
+  it is valid (now minus the elapsed time). It does not change after that.
+- `finishing`: an `"end": "hold"` program waiting for its last setpoints to be read back;
+  `ending`: the "off" is on its way and not yet read back. The output stays owned in both.
+- In an ended run `v`, `i`, `p` are `null`; `ah`, `wh`, `rows` keep their last values.
+- `<state>` (WebSocket and `GET /api/status`) carries `"run": <run> | null` (the running one,
+  `null` once it ended, as for `charge`) and `"auto_off": <auto_off>`.
+
+### Auto-off (manual mode)
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/auto_off` | | `{"auto_off": <auto_off>}` |
+| `PUT /api/auto_off` | `<auto_off config>` | 200 `{"auto_off"}`; 422 with the sentence (`arm()`); 409 while the last auto-off's "off" is not yet read back. A change while `watching` keeps the time on and the Ah and Wh counted so far; only the conditions change. |
+| `DELETE /api/auto_off` | | 200 `{"auto_off"}`; disarms (the "off" of one that already fired still finishes) |
+
+`PUT`: an unknown key is 422; 409 while the supply's model is not known yet. `config` is `null`
+while disarmed; `state.auto_off` is `null` only when the controller had no memory for the engines.
+
+`<auto_off config>` (at least one; `null` or missing = not used):
+`{"i_below_a", "i_below_for_s", "ah_above", "wh_above", "v_above", "temp_above_c", "at_utc",
+"on_for_s"}`.
+
+`<auto_off>`: `{"state": "disarmed"|"armed"|"watching"|"paused"|"off_sent", "config": <auto_off
+config> | null, "text": "Watching the output: 1 h 12 min of 2 h on.", "on_since_utc": null,
+"ah": 0.31, "wh": 3.7, "missed_ms": 0, "rearmed": false}`.
+
+**After a controller reboot (D15)** an armed watcher is re-armed only when the output is still on
+with the same setpoints as before; the time conditions keep their moments (the time off counts),
+Ah and Wh go on from the stored count plus the time off at the last current. Otherwise it stays
+disarmed and `autooff_not_rearmed` (warning) says why. `rearmed` is true until it fires or is
+changed.
+
+### Events
+
+| Event | Level | When |
+|---|---|---|
+| `program_started` | info | at the start, with the engine's start sentence |
+| `program_step` | info | a `measure` row or a repeat pass, not every step, and at most one every 30 s |
+| `program_warning` | warning | the first "on" went ahead without the stored marker after 2 s; a `wait_until` timed out with `on_timeout: next` |
+| `program_info` | info | reserved; not sent today |
+| `program_done` | info | the program finished |
+| `program_aborted` | warning for `stop`, alarm otherwise | the run was aborted |
+| `program_off_unconfirmed` | alarm | the end's off was not read back within 30 s; STOP is latched |
+| `program_resume_refused` | alarm | a run was in progress at the reboot; runs are never resumed, so the output is switched off |
+| `setpoint_refused` | warning | the guard refused a setpoint of the run |
+
+Constant power sends the same with `power_` instead of `program_`. It has no steps, so it never sends
+`power_step`. Two firmware cases always use the `program_` name: a failed NVS write of the run
+marker (`program_warning`), and a run found at boot when there is no memory for the engines
+(`program_resume_refused`).
+
+Auto-off: `autooff_fired` (info), `autooff_warning` (warning: no readings for 10 s, or a lost
+probe), `autooff_unconfirmed` (alarm: the off was not read back within 30 s), `autooff_rearmed`
+(info, D15), `autooff_not_rearmed` (warning: after a reboot the output or the setpoints had
+changed).
 
 ## Wi-Fi (VibraShock's Wi-Fi manager)
 

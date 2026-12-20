@@ -71,6 +71,8 @@ class SessionCore {
   // `off_unconfirmed_event`: the event name of the alarm when the off is not read back in time
   // ("charge_off_unconfirmed", "program_off_unconfirmed"). Not copied: a string literal.
   explicit SessionCore(const char* off_unconfirmed_event) : off_event_(off_unconfirmed_event) {}
+  // Another name for that alarm (a session whose engine changes: "power_off_unconfirmed").
+  void set_off_event(const char* off_unconfirmed_event) { off_event_ = off_unconfirmed_event; }
 
   // ---- setpoints
   // Sends what of `want` differs from what is in effect: 200, or the port's refusal with its

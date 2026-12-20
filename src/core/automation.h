@@ -175,7 +175,9 @@ enum class AutoEnd : uint8_t {
 const char* auto_end_key(AutoEnd e);  // "finished", "stop_condition", "stop", ...
 bool auto_end_is_done(AutoEnd e);     // finished, stop_condition
 
-enum class AutoEventKind : uint8_t { info, warning, done, aborted };
+// step: a measure row or the start of a repeat pass (the session forwards these as program_step,
+// at most one every AutomationSession::kStepEventGapMs, so a long run cannot flood the event ring).
+enum class AutoEventKind : uint8_t { info, warning, done, aborted, step };
 struct AutoEvent {
   AutoEventKind kind = AutoEventKind::info;
   char text[160] = {};

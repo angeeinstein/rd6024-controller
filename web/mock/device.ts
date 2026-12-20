@@ -27,7 +27,28 @@ import type {
   WsServerMsg,
 } from '../src/api/types';
 import { BatteryModel, fillProfile, MockCharger, precheck, sortProfiles, type Meas, type Rest } from './charge.ts';
-import type { Profile } from '../src/api/types';
+import type { Program, Profile, RunCheck } from '../src/api/types';
+import {
+  buildProgram,
+  type Caps,
+  MockAutoOff,
+  MockPowerRun,
+  MockProgramRun,
+  type AutoMeas,
+  type MockRun,
+  parseProgram,
+  powerCheck,
+  programCheck,
+  programInfo,
+  readPower,
+  refusedCheck,
+  RESULT_COLUMNS,
+  CSV_HEADER,
+  builderRequestError,
+  powerRequestError,
+  SAMPLE_S,
+  revisionOf,
+} from './automation.ts';
 
 export const ADMIN_PIN = '1234';
 export const UI_HASH = 'mock00000000';
@@ -68,6 +89,39 @@ export interface MockResponse {
   status: number;
   body?: unknown;
   headers?: Record<string, string>;
+  /** a body that is not JSON (the CSV), sent as it is with its own Content-Type header */
+  text?: string;
+}
+
+/** A request body (a program to save, or a run request) may be up to 48 KB, so that the API
+    always accepts its own output, whitespace included. */
+const BODY_MAX = 48 * 1024;
+const BODY_TOO_LARGE = 'The request is larger than 48 KB.';
+/** A saved program is at most 32 KB of JSON as stored, with every default filled in. */
+function storedTooLarge(p: Program): string | null {
+  const n = new TextEncoder().encode(JSON.stringify(p)).length;
+  return n > 32 * 1024 ? `The program is ${(n / 1024).toFixed(1)} KB as stored, more than 32 KB. Make it shorter (fewer steps or shorter notes).` : null;
+}
+
+export const STORAGE_DOWN = 'The program cannot be saved: the controller’s storage is not available.';
+
+/** The file name of the result CSV (docs/spec/api.md): the run's name and its start in UTC;
+    without a clock run_<t_ms>.csv. */
+export function resultsFileName(name: string, startedUtc: string | null, tMs = 0): string {
+  if (!startedUtc) return `run_${Math.round(tMs)}.csv`;
+  const d = new Date(startedUtc);
+  const p = (x: number) => String(x).padStart(2, '0');
+  // as the firmware's csv_filename(): letters, digits, "-" and "." kept, anything else one "_"
+  // (none at the start), at most 40, no "_" or "." at the end
+  let base = '';
+  for (const ch of new TextEncoder().encode(name)) {
+    if (base.length >= 40) break;
+    const c = String.fromCharCode(ch);
+    if (/[A-Za-z0-9.-]/.test(c)) base += c;
+    else if (base && !base.endsWith('_')) base += '_';
+  }
+  base = base.replace(/[_.]+$/, '') || 'run';
+  return `${base}_${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}_${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}.csv`;
 }
 
 const CHANNELS: Channel[] = [
@@ -194,6 +248,35 @@ export class MockDevice {
   /** M0's OVP and OCP before the session, put back when it ends */
   private savedProtection: { ovp: number; ocp: number } | null = null;
 
+  // automation
+  /** the built-in examples (programs/*.json), "builtin:<file name>" */
+  builtinPrograms: { id: string; program: Program }[] = [];
+  savedPrograms: { id: string; program: Program; created_utc: string | null }[] = [];
+  private nextProgramId = 1;
+  /** test hook: false as if the file system could not be mounted (saving: 503) */
+  programsFsOk = true;
+  /** the running run, or the last one since boot */
+  auto: MockRun | null = null;
+  /** run time goes this much faster than real time (test hook: auto_speed) */
+  autoSpeed = 1;
+  /** real ms until the supply "confirms" the end of a run (test hook: auto_confirm_ms) */
+  autoConfirmMs = 600;
+  /** test hook: the end of a run is never confirmed (ending forever, until 30 s) */
+  autoHoldEnd = false;
+  private autoAcc = 0;
+  private autoEndWaitMs = 0;
+  private showEndedRun = false;
+  /** the id of the next run (u32) */
+  private nextRunId = (Math.random() * 2 ** 32) >>> 0;
+  /** test hook: change this saved program when the next start arrives */
+  editOnStart: { id: string; program: unknown } | null = null;
+  /** the simulated load: the resistor (loadOhms), or a power LED (test hook: sim_load) */
+  simLoad: 'resistor' | 'led' = 'resistor';
+  /** test hook: a probe temperature without a battery (°C), or null */
+  probeC: number | null = null;
+  autoOff = new MockAutoOff();
+  private autoOffWaitMs = 0;
+
   // controller
   private events: DevEvent[] = [];
   private nextEventId = 1;
@@ -215,9 +298,14 @@ export class MockDevice {
   private hV: Record<string, (number | null)[]> = {};
   private lastStateJson = '';
 
-  constructor(opts: { now?: () => number; profiles?: unknown[]; chargeSpeed?: number } = {}) {
+  constructor(opts: { now?: () => number; profiles?: unknown[]; chargeSpeed?: number; programs?: { id: string; program: unknown }[] } = {}) {
     this.now = opts.now ?? (() => Date.now());
     this.profiles = sortProfiles((opts.profiles ?? []).map(fillProfile));
+    for (const b of opts.programs ?? []) {
+      const parsed = parseProgram(b.program);
+      if (parsed.program) this.builtinPrograms.push({ id: b.id, program: parsed.program });
+      else console.warn(`mock: the example ${b.id} does not validate: ${parsed.problems.join(' ')}`);
+    }
     if (opts.chargeSpeed) this.chargeSpeed = opts.chargeSpeed;
     if (this.profiles.some((p) => p.id === 'li-ion-nmc-4v20'))
       this.batteries.push({ id: `b${this.nextBatteryId++}`, name: 'Drone pack 1', profile_id: 'li-ion-nmc-4v20', cells: 4, capacity_ah: 5, max_charge_a: null, has_bms: true, temp_probe: false, notes: '', created_utc: null });
@@ -254,10 +342,36 @@ export class MockDevice {
       this.charger.abort('resume_refused', 'The charge was not resumed: the controller restarted (the mock does not resume sessions).');
       this.endCharge();
     }
+    const wasRun = this.auto?.active ? this.auto : null;
+    const ao = this.autoOff;
+    const aoArmed = ao.state === 'armed' || ao.state === 'watching' || ao.state === 'paused';
     this.adminTokens.clear();
     this.ota = { state: 'idle', progress: 0, startedAt: 0 };
     this.lastStateJson = '';
     this.event('info', 'boot', `The controller started (start ${this.bootCount}).`);
+    if (wasRun) {
+      // a run is never resumed after a restart: the output is switched off
+      const text = `A ${wasRun.kind === 'power' ? 'constant-power run' : 'program'} ("${wasRun.name}") was running when the controller restarted. Runs do not resume after a restart; the output is switched off.`;
+      wasRun.outcome = 'aborted';
+      wasRun.end = 'reboot';
+      wasRun.text = text;
+      wasRun.events = [];
+      this.out.on = false;
+      this.owner = 'manual';
+      this.event('alarm', wasRun.kind === 'power' ? 'power_resume_refused' : 'program_resume_refused', text);
+    }
+    if (aoArmed) {
+      // D15: re-armed only with the output still on at the same setpoints
+      const same = ao.armedSetpoints && Math.abs(ao.armedSetpoints.v - this.out.v_set) < 0.005 && Math.abs(ao.armedSetpoints.i - this.out.i_set) < 0.005;
+      if (this.out.on && same && this.owner === 'manual') {
+        ao.rearmed = true;
+        this.event('info', 'autooff_rearmed', 'Auto-off was armed again after the restart: the output is still on with the same setpoints. The time conditions keep their moments; Ah and Wh go on from the stored count.');
+      } else {
+        const why = !this.out.on ? 'the output is off' : 'the setpoints are not the same as before';
+        ao.disarm();
+        this.event('warning', 'autooff_not_rearmed', `Auto-off was not armed again after the restart: ${why}. Arm it again if you still need it.`);
+      }
+    }
     this.pending = [];
   }
 
@@ -279,7 +393,8 @@ export class MockDevice {
   }
   /** The probe on the battery (the supply's external temperature), when the sim battery has one. */
   private probeTemp(): number | null {
-    return this.simBattery?.probe ? Math.round(this.simBattery.tempC * 10) / 10 : null;
+    if (this.simBattery?.probe) return Math.round(this.simBattery.tempC * 10) / 10;
+    return this.probeC;
   }
 
   state(): SupplyState {
@@ -303,7 +418,14 @@ export class MockDevice {
       budget: this.budget(),
       battery: this.simBattery && this.batteryMode ? { mode: true, v: r2(this.simBattery.emf()) } : { mode: false, v: null },
       charge: this.liveCharge(),
+      run: this.liveRun(),
+      auto_off: this.autoOff.toAutoOff(this.tMs()),
     };
+  }
+
+  /** The running run for state.run, or null (the ended one shows in one state message). */
+  private liveRun() {
+    return this.auto && (this.auto.active || this.showEndedRun) ? this.auto.toRun() : null;
   }
 
   /** The running session for state.charge, or null. */
@@ -329,6 +451,8 @@ export class MockDevice {
       sd: null,
       heap: { internal_free: 182_344, psram_free: 7_912_448 },
       charge: s.charge ?? null,
+      run: s.run ?? null,
+      auto_off: s.auto_off ?? null,
     };
   }
 
@@ -347,6 +471,7 @@ export class MockDevice {
     }
     // the ended session went out in this state message; from the next one on: null
     if (this.showEnded) this.showEnded = false;
+    if (this.showEndedRun) this.showEndedRun = false;
     return out;
   }
 
@@ -412,22 +537,52 @@ export class MockDevice {
 
   private simulate(dt: number): void {
     if (this.local) return;
+    if (this.auto?.active) this.simulateAuto(dt);
+    else this.simulateSupply(dt);
+    this.autoOffTick(dt);
+  }
+
+  /** The load's current at a voltage, and the voltage at a current (the resistor, or a power
+      LED: 0.35 A at 3.2 V, 110 mV per factor e, with 0.3 Ω in series). */
+  private loadI(v: number): number {
+    if (this.simLoad === 'led') return v <= 0 ? 0 : this.ledI(v);
+    return v / this.loadOhms;
+  }
+  private loadV(i: number): number {
+    if (this.simLoad === 'led') {
+      if (i <= 0) return 0;
+      // solve v = vd(i) + i R: the diode's voltage at the current, plus the series resistance
+      return 3.2 + 0.11 * Math.log(i / 0.35) + 0.3 * i;
+    }
+    return i * this.loadOhms;
+  }
+  private ledI(v: number): number {
+    // i = 0.35 exp((v - 0.3 i - 3.2) / 0.11), by a few Newton steps
+    let i = Math.min(10, 0.35 * Math.exp((v - 3.2) / 0.11));
+    for (let k = 0; k < 30; k++) {
+      const f = i - 0.35 * Math.exp((v - 0.3 * i - 3.2) / 0.11);
+      const df = 1 + ((0.35 * 0.3) / 0.11) * Math.exp((v - 0.3 * i - 3.2) / 0.11);
+      i = Math.max(0, i - f / df);
+    }
+    return i;
+  }
+
+  private simulateSupply(dt: number): void {
     if (this.simBattery || this.charger?.active) {
       this.simulateBattery(dt);
       return;
     }
-    const R = this.loadOhms;
     let mode: 'CV' | 'CC' | 'OFF' = 'OFF';
     if (this.out.on) {
-      const iCv = this.out.v_set / R;
+      const iCv = this.loadI(this.out.v_set);
       if (iCv <= this.out.i_set) {
         mode = 'CV';
         this.out.v = this.out.v_set + noise(this.seed) * 0.006;
-        this.out.i = this.out.v / R;
+        this.out.i = this.loadI(this.out.v);
       } else {
         mode = 'CC';
         this.out.i = this.out.i_set + noise(this.seed) * 0.004;
-        this.out.v = this.out.i * R;
+        this.out.v = this.loadV(this.out.i);
       }
       this.out.v = Math.max(0, this.out.v);
       this.out.i = Math.max(0, this.out.i);
@@ -448,7 +603,7 @@ export class MockDevice {
     if (mode !== this.mode) {
       this.mode = mode;
       this.ccCvSince = mode === 'OFF' ? null : this.tMs();
-      if (mode === 'CC' && this.owner !== 'charger') this.event('info', 'cc', `Constant current: the load takes the full ${num(this.out.i_set)} A, so the voltage is lower than set.`);
+      if (mode === 'CC' && this.owner === 'manual') this.event('info', 'cc', `Constant current: the load takes the full ${num(this.out.i_set)} A, so the voltage is lower than set.`);
     }
     this.vIn = 48 - this.out.p * 0.004 + noise(this.seed) * 0.02;
     const target = 25 + this.out.p * 0.04;
@@ -507,15 +662,14 @@ export class MockDevice {
         }
         bat.advance(this.out.i, h);
       } else {
-        const R = this.loadOhms;
-        if (this.out.v_set / R <= this.out.i_set) {
+        if (this.loadI(this.out.v_set) <= this.out.i_set) {
           mode = 'CV';
-          this.out.v = this.out.v_set;
-          this.out.i = this.out.v / R;
+          this.out.v = this.out.v_set + noise(this.seed) * 0.004;
+          this.out.i = this.loadI(this.out.v);
         } else {
           mode = 'CC';
-          this.out.i = this.out.i_set;
-          this.out.v = this.out.i * R;
+          this.out.i = this.out.i_set + noise(this.seed) * 0.003;
+          this.out.v = this.loadV(this.out.i);
         }
       }
       this.out.v = Math.max(0, this.out.v);
@@ -571,6 +725,345 @@ export class MockDevice {
       this.charger.abort('protection', "The supply's protection tripped (OVP, OCP or over-temperature); the charge stopped.");
       this.endCharge();
     }
+    if (this.auto?.outcome === 'running') this.auto.abort('protection', `The supply's own protection (OVP, OCP or temperature) switched the output off; ${this.auto.kind === 'power' ? 'constant power' : 'the program'} stopped.`, this.autoConfirmMs);
+  }
+
+  // ------------------------------------------------------------------ automation
+  /** What the engines read: nothing while the link is lost (missing, never 0). */
+  private autoMeas(): AutoMeas {
+    const m = this.measure();
+    return { ...m, tempInt: this.linkOverride === 'lost' ? null : Math.round(this.tempInt * 10) / 10 };
+  }
+
+  /** The supply's limits for a check: the limits in force and the power cap. */
+  private caps(): Caps {
+    const r = MODEL_RATINGS[this.model] ?? MODEL_RATINGS.RD6024;
+    return { vMax: Math.min(this.limits.v_max, r.v), iMax: Math.min(this.limits.i_max, r.i), pAvailable: Math.min(this.budgetW ?? Infinity, this.limits.p_max, r.p) };
+  }
+
+  private flushAutoEvents(): void {
+    if (this.auto) {
+      for (const e of this.auto.events) this.event(e.level, e.name, e.text);
+      this.auto.events = [];
+    }
+    for (const e of this.autoOff.events) this.event(e.level, e.name, e.text);
+    this.autoOff.events = [];
+  }
+
+  /** A run owns the output: run time goes autoSpeed× faster, in ticks of 0.2 s, the engine
+      deciding before each and the supply following its setpoints. Then the end waits for the
+      supply's confirmation (autoConfirmMs of real time). */
+  private simulateAuto(dt: number): void {
+    const run = this.auto as MockRun;
+    let mode: 'CV' | 'CC' | 'OFF' = this.liveMode;
+    if (run.outcome === 'running') {
+      this.autoAcc += dt * this.autoSpeed;
+      const n = Math.floor(this.autoAcc / SAMPLE_S + 1e-9);
+      this.autoAcc -= n * SAMPLE_S;
+      for (let k = 0; k < n && run.outcome === 'running'; k++) {
+        run.step(this.autoMeas(), this.autoConfirmMs);
+        this.applyRun(run);
+        mode = this.physics(SAMPLE_S);
+        this.liveMode = mode;
+        this.flushAutoEvents();
+        if (this.protection !== 'none') break;
+      }
+    }
+    if (run.outcome !== 'running') {
+      this.applyRun(run);
+      this.autoEndWaitMs += dt * 1000;
+      if (!this.autoHoldEnd) run.confirmLeftMs -= dt * 1000;
+      if (run.confirmLeftMs <= 0) this.endRun();
+      else if (this.autoEndWaitMs >= 30_000 && run.outcome === 'ending') {
+        // not confirmed in 30 s: STOP is latched, an alarm says so (the output is never left on unwatched)
+        this.stopLatched = true;
+        this.event('alarm', run.kind === 'power' ? 'power_off_unconfirmed' : 'program_off_unconfirmed', 'The supply did not confirm that the output is off within 30 s. STOP is latched; check the supply.');
+        this.endRun();
+      }
+    }
+    if (dt === 0 || run.outcome !== 'running') {
+      mode = this.physics(0);
+      this.liveMode = mode;
+    }
+    this.flushAutoEvents();
+    this.afterPhysics(mode, dt);
+  }
+
+  private applyRun(run: MockRun): void {
+    this.out.v_set = Math.round(run.sp.v * 100) / 100;
+    this.out.i_set = Math.round(run.sp.i * 1000) / 1000;
+    if (this.protection === 'none' || !run.sp.on) this.out.on = run.sp.on;
+  }
+
+  /** The end was confirmed: the output is manual again (on, after a "hold" end). */
+  private endRun(): void {
+    const run = this.auto;
+    if (!run) return;
+    run.confirm(this.utc());
+    this.autoEndWaitMs = 0;
+    if (this.owner === 'sequence') this.owner = 'manual';
+    this.showEndedRun = true;
+    this.flushAutoEvents();
+  }
+
+  /** STOP, "output off" and POST /api/run/stop: the run ends as stopped. */
+  private stopRun(): void {
+    const run = this.auto;
+    if (!run?.active) return;
+    if (run.outcome === 'running') run.abort('stop', 'Stopped by STOP or "output off"; the output is off.', this.autoConfirmMs);
+    run.sp = { ...run.sp, on: false };
+    this.out.on = false;
+    this.flushAutoEvents();
+  }
+
+  /** The auto-off watcher, in real time, on the supply as it is. */
+  private autoOffTick(dt: number): void {
+    const ao = this.autoOff;
+    if (ao.state === 'off_sent') {
+      this.out.on = false;
+      this.autoOffWaitMs -= dt * 1000;
+      if (this.autoOffWaitMs <= 0) {
+        ao.confirmed();
+        this.flushAutoEvents();
+      }
+      return;
+    }
+    const wall = this.clockSet ? this.now() + this.clockOffset : null;
+    const fire = ao.tick(dt, this.autoMeas(), this.owner === 'manual', wall, this.utc(), this.tMs());
+    if (fire) {
+      // the scheduler's STOP write, without the latch
+      this.out.on = false;
+      this.autoOffWaitMs = this.autoConfirmMs;
+      this.simulateSupply(0);
+    }
+    this.flushAutoEvents();
+  }
+
+  /** Why no run can start now (409), or null. */
+  private runBusy(): string | null {
+    const a = this.auto;
+    if (a?.outcome === 'ending') return 'The last run is still ending (waiting for the supply to confirm its output is off).';
+    if (a?.outcome === 'finishing') return 'The last run is still ending (waiting for its last setpoints to be read back).';
+    if (a?.active) return 'A program or constant power is running. Stop it first.';
+    if (this.local) return 'Local mode is on: the front panel is in use. Switch to Remote first.';
+    if (this.linkOverride !== 'ok') return 'The supply is not answering right now; try again when the link is back.';
+    if (this.stopLatched) return 'STOP is latched. Release it first.';
+    if (this.charger?.active || this.owner === 'charger') return 'A charge owns the output. Stop the charge first.';
+    if (this.owner === 'remote') return 'benchlink controls the output. Release it there first.';
+    if (this.out.on) return 'The output is on. Switch it off first: a program or constant power starts from the output off.';
+    return null;
+  }
+
+  private findProgram(id: string): { id: string; program: Program; builtin: boolean; created_utc: string | null } | null {
+    const b = this.builtinPrograms.find((x) => x.id === id);
+    if (b) return { ...b, builtin: true, created_utc: null };
+    const s = this.programsFsOk ? this.savedPrograms.find((x) => x.id === id) : undefined;
+    return s ? { ...s, builtin: false } : null;
+  }
+
+  /** The check of a run request; `error` for a request that cannot be read or names nothing. */
+  private autoCheck(b: Record<string, unknown>): { error: MockResponse } | { check: RunCheck; start: () => MockRun | null } {
+    const keys = ['program', 'program_id', 'builder', 'power'].filter((k) => b[k] !== undefined && b[k] !== null);
+    // "revision" goes only with "program_id"
+    const extra = Object.keys(b).filter((k) => !(keys[0] === 'program_id' && k === 'revision'));
+    if (keys.length !== 1 || extra.length !== 1) return { error: err(422, 'Give exactly one of "program", "program_id", "builder" and "power".') };
+    if (keys[0] === 'builder') {
+      const e = builderRequestError(b.builder);
+      if (e) return { error: err(422, e) };
+    }
+    if (keys[0] === 'power') {
+      const e = powerRequestError(b.power);
+      if (e) return { error: err(422, e) };
+    }
+    if (keys[0] === 'program_id' && (typeof b.program_id !== 'string' || !this.findProgram(b.program_id))) return { error: err(422, `There is no program "${String(b.program_id)}".`) };
+    const busy = this.runBusy();
+    if (busy) return { error: { status: 409, body: { error: busy, check: this.busyCheck(b, keys[0], busy) } } };
+    const caps = this.caps();
+    const probe = this.probeTemp() !== null;
+    if (keys[0] === 'power') {
+      const r = readPower(b.power, caps);
+      if ('error' in r) return { check: refusedCheck([r.error]), start: () => null };
+      const check = powerCheck(r.cfg, probe);
+      return { check, start: () => new MockPowerRun(r.cfg, this.utc()) };
+    }
+    let raw: unknown;
+    let id: string | null = null;
+    if (keys[0] === 'program_id') {
+      if (typeof b.program_id !== 'string') return { error: err(422, '"program_id" must be text.') };
+      const f = this.findProgram(b.program_id);
+      if (!f) return { error: err(422, `There is no program "${b.program_id}".`) };
+      raw = f.program;
+      id = f.id;
+    } else if (keys[0] === 'builder') {
+      const r = buildProgram((b.builder ?? {}) as Record<string, unknown>);
+      if ('error' in r) return { check: refusedCheck([r.error]), start: () => null };
+      raw = r.program;
+    } else raw = b.program;
+    const parsed = parseProgram(raw);
+    if (!parsed.program) return { check: refusedCheck(parsed.problems), start: () => null };
+    const check = programCheck(parsed, caps, probe);
+    return {
+      check,
+      start: () => {
+        const run = new MockProgramRun(parsed.program as Program, parsed.flat, this.utc());
+        run.programId = id;
+        return run;
+      },
+    };
+  }
+
+  /** The check a 409 carries: why nothing can start now, and the program's own problems when the
+      request names a program (so that an editor can show them while the output is on). */
+  private busyCheck(b: Record<string, unknown>, kind: string, busy: string): RunCheck {
+    const none: RunCheck = { ok: false, message: busy, problems: [], program: null, max_duration_s: null, rows_max: 0, envelope: null };
+    if (kind === 'power') {
+      const r = readPower(b.power, this.caps());
+      return 'error' in r ? { ...none, problems: [r.error] } : { ...none, max_duration_s: r.cfg.duration_s || null, envelope: { v_max: r.cfg.v_max, i_max: r.cfg.i_max, p_max: Math.round(r.cfg.v_max * r.cfg.i_max * 100) / 100 } };
+    }
+    let raw: unknown = b.program;
+    if (kind === 'program_id') raw = this.findProgram(b.program_id as string)?.program;
+    if (kind === 'builder') {
+      const r = buildProgram((b.builder ?? {}) as Record<string, unknown>);
+      if ('error' in r) return { ...none, problems: [r.error] };
+      raw = r.program;
+    }
+    const parsed = parseProgram(raw);
+    if (!parsed.program) return { ...none, problems: parsed.problems };
+    const c = programCheck(parsed, this.caps(), true);
+    return { ...c, ok: false, message: busy, problems: c.ok ? [] : c.problems };
+  }
+
+  private resultsBody(): { columns: string[]; rows: (number | boolean)[][]; run: { id: number; name: string; started_utc: string | null } } | null {
+    const a = this.auto;
+    if (!a) return null;
+    const rd = (v: number, d: number) => Number(v.toFixed(d));
+    return {
+      columns: RESULT_COLUMNS,
+      // the step counts from 1, as in the messages
+      rows: a.rows.map((r) => [rd(r.t_s, 3), r.step + 1, rd(r.v_set, 3), rd(r.i_set, 4), rd(r.v, 4), rd(r.i, 4), rd(r.p, 4), r.n, r.cc, r.at_stop]),
+      run: { id: a.id, name: a.name, started_utc: a.startedUtc },
+    };
+  }
+
+  private routeAutomation(method: string, path: string, b: Record<string, unknown>): MockResponse | null {
+    const key = `${method} ${path}`;
+    switch (key) {
+      case 'GET /api/programs': {
+        const list = [
+          ...this.builtinPrograms.map((x) => programInfo(x.id, x.program, true, null)),
+          ...(this.programsFsOk ? this.savedPrograms.map((x) => programInfo(x.id, x.program, false, x.created_utc)) : []),
+        ];
+        return ok({ programs: list });
+      }
+      case 'POST /api/programs': {
+        if (!this.programsFsOk) return err(503, STORAGE_DOWN);
+        if (JSON.stringify(b).length > BODY_MAX) return err(413, BODY_TOO_LARGE);
+        const parsed = parseProgram(b);
+        if (!parsed.program) return { status: 422, body: { error: refusedCheck(parsed.problems).message, problems: parsed.problems } };
+        if (storedTooLarge(parsed.program)) return err(413, storedTooLarge(parsed.program) as string);
+        if (this.savedPrograms.length >= 32) return err(409, 'There are already 32 saved programs. Delete one first.');
+        const id = `p${this.nextProgramId++}`;
+        this.savedPrograms.push({ id, program: parsed.program, created_utc: this.utc() });
+        return ok({ info: programInfo(id, parsed.program, false, this.utc()) });
+      }
+      case 'GET /api/run':
+        return ok({ run: this.auto ? this.auto.toRun() : null });
+      case 'POST /api/run/check':
+      case 'POST /api/run/start': {
+        if (JSON.stringify(b).length > BODY_MAX) return err(413, BODY_TOO_LARGE);
+        // test hook: the program is changed just before this start (behind the page's back)
+        if (key === 'POST /api/run/start' && this.editOnStart) {
+          const e = this.editOnStart;
+          this.editOnStart = null;
+          const ix = this.savedPrograms.findIndex((x) => x.id === e.id);
+          const parsed = parseProgram(e.program);
+          if (ix >= 0 && parsed.program) this.savedPrograms[ix] = { ...this.savedPrograms[ix], program: parsed.program };
+        }
+        const c = this.autoCheck(b);
+        if ('error' in c) return c.error;
+        c.check.revision = typeof b.program_id === 'string' ? revisionOf(this.findProgram(b.program_id)!.program) : null;
+        if (key === 'POST /api/run/check') return ok({ check: c.check });
+        if (typeof b.revision === 'string' && b.revision !== c.check.revision) return { status: 409, body: { error: 'The program was changed since the check: check it again.', check: c.check } };
+        if (!c.check.ok) return { status: 422, body: { error: c.check.message, check: c.check } };
+        const run = c.start();
+        if (run) {
+          // a u32, different for every start: a counter from a random start, as the firmware
+          run.id = this.nextRunId;
+          this.nextRunId = (this.nextRunId + 1) >>> 0;
+        }
+        if (!run) return { status: 422, body: { error: c.check.message, check: c.check } };
+        this.auto = run;
+        this.autoAcc = 0;
+        this.autoEndWaitMs = 0;
+        this.showEndedRun = false;
+        this.owner = 'sequence';
+        this.flushAutoEvents();
+        this.simulate(0);
+        return ok({ run: run.toRun() });
+      }
+      case 'POST /api/run/stop': {
+        if (this.auto?.active) {
+          this.stopRun();
+          this.simulate(0);
+        }
+        return ok({ run: this.auto ? this.auto.toRun() : null });
+      }
+      case 'GET /api/run/program': {
+        // the program the run executes, as it runs (not the library's copy)
+        const a = this.auto;
+        if (!a) return err(404, 'No program has run since the controller started.');
+        if (a.kind !== 'program') return err(404, 'Constant power runs no program.');
+        return ok({ run_id: a.id, program: a.program });
+      }
+      case 'GET /api/run/results': {
+        const r = this.resultsBody();
+        return r ? ok(r) : err(404, 'No program has run since the controller started.');
+      }
+      case 'GET /api/run/results.csv': {
+        const r = this.resultsBody();
+        if (!r || !this.auto) return err(404, 'No program has run since the controller started.');
+        const lines = [CSV_HEADER, ...r.rows.map((x) => x.map((v) => String(v)).join(','))];
+        const name = resultsFileName(this.auto.name, this.auto.startedUtc, this.tMs());
+        return { status: 200, text: lines.join('\r\n') + '\r\n', headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}"` } };
+      }
+      case 'GET /api/auto_off':
+        return ok({ auto_off: this.autoOff.toAutoOff(this.tMs()) });
+      case 'PUT /api/auto_off': {
+        if (this.autoOff.state === 'off_sent') return err(409, 'The output is still being switched off by the last auto-off; try again once it reads off.');
+        const wall = this.clockSet ? this.now() + this.clockOffset : null;
+        const r = MockAutoOff.read(b, this.caps(), wall);
+        if ('error' in r) return err(422, r.error);
+        this.autoOff.arm(r.cfg, { v: this.out.v_set, i: this.out.i_set });
+        this.simulate(0);
+        return ok({ auto_off: this.autoOff.toAutoOff(this.tMs()) });
+      }
+      case 'DELETE /api/auto_off':
+        this.autoOff.disarm();
+        return ok({ auto_off: this.autoOff.toAutoOff(this.tMs()) });
+      default:
+        break;
+    }
+    const m = /^\/api\/programs\/([^/]+)$/.exec(path);
+    if (!m) return null;
+    const id = decodeURIComponent(m[1]);
+    const f = this.findProgram(id);
+    if (method === 'GET') return f ? ok({ program: f.program, info: programInfo(f.id, f.program, f.builtin, f.created_utc) }) : err(404, `There is no program "${id}".`);
+    if (method !== 'PUT' && method !== 'DELETE') return null;
+    if (!this.programsFsOk) return err(503, STORAGE_DOWN);
+    if (!f) return err(404, `There is no program "${id}".`);
+    if (f.builtin) return err(409, 'A built-in example cannot be changed or deleted; copy it to edit it.');
+    if (this.auto?.active && this.auto.programId === id) return err(409, 'This program is running; stop it first.');
+    const ix = this.savedPrograms.findIndex((x) => x.id === id);
+    if (method === 'DELETE') {
+      this.savedPrograms.splice(ix, 1);
+      return ok();
+    }
+    if (JSON.stringify(b).length > BODY_MAX) return err(413, BODY_TOO_LARGE);
+    const parsed = parseProgram(b);
+    if (!parsed.program) return { status: 422, body: { error: refusedCheck(parsed.problems).message, problems: parsed.problems } };
+    if (storedTooLarge(parsed.program)) return err(413, storedTooLarge(parsed.program) as string);
+    this.savedPrograms[ix] = { ...this.savedPrograms[ix], program: parsed.program };
+    return ok({ info: programInfo(id, parsed.program, false, this.savedPrograms[ix].created_utc) });
   }
 
   // ------------------------------------------------------------------ guard
@@ -594,7 +1087,7 @@ export class MockDevice {
     if (this.stopLatched) return 'STOP is latched. Release it first.';
     if (this.local) return 'Local mode is on: the front panel has the supply. Switch back to remote first.';
     if (this.owner === 'charger') return 'The charger controls the output. Stop the charge first.';
-    if (this.owner === 'sequence') return 'A sequence controls the output. Stop it first.';
+    if (this.owner === 'sequence') return 'A program or constant power controls the output. Stop it first.';
     if (this.owner === 'remote') return 'benchlink controls the output. Release it there first.';
     return null;
   }
@@ -608,6 +1101,12 @@ export class MockDevice {
       this.charger?.abort('stop', 'The output was switched off from the web interface; the charge is stopped.');
       this.endCharge();
       this.out.on = false;
+      this.simulate(0);
+      return ok({ state: this.state() });
+    }
+    if (offOnly && !this.local && this.owner === 'sequence') {
+      // "output off" always passes; it ends the run as stopped
+      this.stopRun();
       this.simulate(0);
       return ok({ state: this.state() });
     }
@@ -648,6 +1147,13 @@ export class MockDevice {
     if (this.charger?.active) {
       this.charger.abort('stop', 'Stopped by STOP; the output is off.');
       this.endCharge();
+    }
+    if (this.auto?.active) {
+      this.stopRun();
+      // STOP takes the output at once: the end is complete when the off is read back
+      this.auto.confirm(this.utc());
+      this.flushAutoEvents();
+      this.showEndedRun = true;
     }
     this.owner = 'manual';
     this.stopLatched = true;
@@ -845,6 +1351,19 @@ export class MockDevice {
         if (b.sim_resistor === true && !this.charger?.active) this.simBattery = null;
         if (typeof b.battery_mode === 'boolean') this.batteryMode = b.battery_mode;
         if (typeof b.library_ok === 'boolean') this.libraryOk = b.library_ok;
+        // automation
+        if (typeof b.auto_speed === 'number' && b.auto_speed > 0) this.autoSpeed = b.auto_speed;
+        if (typeof b.auto_confirm_ms === 'number' && b.auto_confirm_ms >= 0) this.autoConfirmMs = b.auto_confirm_ms;
+        if (typeof b.auto_hold_end === 'boolean') this.autoHoldEnd = b.auto_hold_end;
+        if (b.sim_load === 'resistor' || b.sim_load === 'led') this.simLoad = b.sim_load;
+        if (typeof b.load_ohms === 'number' && b.load_ohms > 0) this.loadOhms = b.load_ohms;
+        if (b.probe_c === null || typeof b.probe_c === 'number') this.probeC = b.probe_c;
+        if (typeof b.programs_fs_ok === 'boolean') this.programsFsOk = b.programs_fs_ok;
+        if (b.clear_programs === true) this.savedPrograms = [];
+        if (b.clear_run === true && !this.auto?.active) this.auto = null;
+        if (b.autooff_disarm === true) this.autoOff.disarm();
+        if (b.reboot === true) this.rebootAt = this.now();
+        if (b.edit_on_start && typeof b.edit_on_start === 'object') this.editOnStart = b.edit_on_start as { id: string; program: unknown };
         return ok();
       }
       case 'POST /api/admin/lock': {
@@ -986,6 +1505,8 @@ export class MockDevice {
     }
     const charging = this.routeCharging(method, path, b);
     if (charging) return charging;
+    const automation = this.routeAutomation(method, path, b);
+    if (automation) return automation;
     if ((m = /^\/api\/supply\/presets\/(\d+)$/.exec(path)) && method === 'PUT') {
       const n = Number(m[1]);
       if (n < 1 || n > 9) return err(404, 'Presets are M1 to M9.');

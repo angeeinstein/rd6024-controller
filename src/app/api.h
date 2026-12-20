@@ -26,6 +26,11 @@ extern const httpd_uri_t API_PSU_ROUTES[API_PSU_ROUTE_COUNT];
 #define API_CHARGE_ROUTE_COUNT 10
 extern const httpd_uri_t API_CHARGE_ROUTES[API_CHARGE_ROUTE_COUNT];
 
+// Automation: the programs library, a run (program or constant power) and its results, auto-off
+// (api_run.cpp).
+#define API_RUN_ROUTE_COUNT 15
+extern const httpd_uri_t API_RUN_ROUTES[API_RUN_ROUTE_COUNT];
+
 #ifdef __cplusplus
 }
 #endif

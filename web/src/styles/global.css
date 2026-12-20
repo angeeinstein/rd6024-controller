@@ -2077,6 +2077,33 @@ input[aria-invalid='true'] {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* auto-off not current (offline, the supply link down): greyed as stale values are */
+.ao-stale .pill,
+.ao-stale .sess-text,
+.ao-stale .aoline-text,
+.ao-stale .row .v {
+  opacity: 0.5;
+  filter: grayscale(1);
+}
+/* auto-off on the Control screen: its state in one line */
+.aoline {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.aoline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.aoline-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+}
 /* the owner of the output: a chip in the status bar, a line under it on a phone */
 .banner.ownerbar {
   display: none;

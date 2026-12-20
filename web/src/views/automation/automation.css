@@ -1,0 +1,333 @@
+/* The Automation screen. Loaded with the screen (its own chunk), on top of global.css. */
+.automation {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.automation .sect {
+  margin: 6px 2px -4px;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.qgrid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  align-items: start;
+}
+.fgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px 12px;
+  margin: 8px 0;
+}
+.afield {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.afield .unit-input input {
+  width: 100%;
+  min-width: 70px;
+}
+.afield .unit-input {
+  width: 100%;
+}
+.dur-input {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+.dur-input .unit-input input {
+  width: 84px;
+}
+.dur-input select {
+  width: auto;
+  min-width: 64px;
+}
+.afield .dur-input .unit-input input {
+  width: 100%;
+}
+.checkstart .btnrow {
+  margin-top: 8px;
+}
+details.adv,
+details.again {
+  margin: 6px 0;
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+}
+details.adv > summary,
+details.again > summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-size: 13px;
+  color: var(--accent-hi);
+}
+.cond-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 10px;
+  align-items: flex-start;
+}
+.cond-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg2);
+}
+.cond-row.bad,
+.edrow.bad,
+.steplist li.bad {
+  border-color: var(--bad-bd);
+  background: color-mix(in srgb, var(--bad-bg) 60%, transparent);
+}
+.cond-fields {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+.cond-fields select {
+  width: auto;
+}
+.cond-fields .unit-input input {
+  width: 84px;
+}
+.steplist {
+  position: relative;
+  list-style: none;
+  margin: 4px 0 10px;
+  padding: 0;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.steplist li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.steplist li:last-child {
+  border-bottom: 0;
+}
+.steplist li.now {
+  background: var(--live-bg);
+}
+.snum {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  min-width: 26px;
+  text-align: right;
+  flex: none;
+}
+.skind {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--panel3);
+  color: var(--fg);
+  min-width: 70px;
+  text-align: center;
+}
+.skind.k-repeat {
+  background: var(--accent2);
+}
+.skind.k-measure {
+  background: color-mix(in srgb, var(--c-p) 30%, var(--panel3));
+}
+.skind.k-wait_until {
+  background: color-mix(in srgb, var(--warn) 30%, var(--panel3));
+}
+.stext {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.edsteps {
+  list-style: none;
+  margin: 6px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.edrow {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg2);
+  padding: 2px 4px 2px 2px;
+}
+.edrow.open {
+  border-color: var(--accent);
+}
+.edrow > .err-text {
+  padding: 0 8px 4px 40px;
+}
+.edhead {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.edsel {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--fg);
+  padding: 7px 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.edhead .iconbtn {
+  width: 34px;
+  height: 34px;
+}
+.edbody {
+  padding: 2px 8px 6px;
+  border-top: 1px solid var(--line);
+}
+.edadd {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 6px 0 12px;
+}
+.edadd select {
+  width: auto;
+  max-width: 100%;
+  flex: 1 1 220px;
+}
+.jsonbox {
+  min-height: 360px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-top: 8px;
+}
+.socbar.pbar i {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--c-p) 40%, transparent), var(--c-p));
+}
+.socbar.tbar i {
+  background: linear-gradient(90deg, var(--accent2), var(--accent));
+}
+.sess-card.grey .socbar,
+.sess-card.grey .run-step {
+  opacity: 0.5;
+  filter: grayscale(1);
+}
+.session > .card.results {
+  grid-column: 1 / -1;
+}
+.run-step {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: -2px 0 8px;
+}
+.run-steps {
+  margin: 4px 0 8px;
+}
+.run-steps > summary {
+  cursor: pointer;
+  font-size: 13px;
+  padding: 4px 0;
+  color: var(--accent-hi);
+}
+.run-steps .steplist {
+  max-height: 220px;
+}
+.results > .seg {
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+  white-space: normal;
+}
+.rtable {
+  max-height: 340px;
+  overflow: auto;
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.rtable thead th {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+}
+.rtable tr.atstop td {
+  color: var(--warn-fg);
+  font-weight: 650;
+}
+.xy-plot {
+  position: relative;
+  height: 280px;
+}
+.xy-plot canvas {
+  position: absolute;
+  inset: 0;
+  touch-action: pan-y;
+}
+.xy-read {
+  min-height: 18px;
+  margin-top: 4px;
+}
+.ao-cond {
+  border-bottom: 1px solid var(--line);
+}
+.ao-cond > .row {
+  border-bottom: 0;
+}
+.ao-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 0 0 10px;
+}
+.ao-fields input[type='datetime-local'] {
+  width: auto;
+}
+.prog-detail .pnotes {
+  margin-top: 0;
+}
+@media (max-width: 760px) {
+  .qgrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .xy-plot {
+    height: 230px;
+  }
+  .skind {
+    min-width: 0;
+  }
+}
+@media (max-width: 420px) {
+  .fgrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .edhead .iconbtn {
+    width: 30px;
+    height: 30px;
+  }
+}

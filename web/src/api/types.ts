@@ -68,6 +68,10 @@ export interface Status {
   heap: { internal_free: number; psram_free: number };
   /** the running charge session, or null (absent from firmware without the charger) */
   charge?: Charge | null;
+  /** the running program or constant power, or null (absent from firmware without automation) */
+  run?: Run | null;
+  /** the auto-off watcher of manual mode (absent from firmware without automation) */
+  auto_off?: AutoOff | null;
 }
 
 // ------------------------------------------------------------------ live state (WebSocket)
@@ -106,6 +110,10 @@ export interface SupplyState {
   battery: { mode: boolean; v: number | null } | null;
   /** the running charge session, or null (absent from firmware without the charger) */
   charge?: Charge | null;
+  /** the running program or constant power, or null (absent from firmware without automation) */
+  run?: Run | null;
+  /** the auto-off watcher of manual mode (absent from firmware without automation) */
+  auto_off?: AutoOff | null;
 }
 
 export type ChannelName =
@@ -591,4 +599,247 @@ export interface Charge {
   term_raised: boolean;
   charged: boolean;
   backstop: Backstop | null;
+}
+
+// ------------------------------------------------------------------ automation
+/* docs/spec/api.md "Automation: programs, constant power, auto-off"; the program format, the
+   step kinds, the ends and their sentences are in docs/spec/automation.md. */
+
+export type Quantity = 'v' | 'i' | 'p' | 'temp' | 'temp_int' | 'ah' | 'wh' | 'mode';
+
+/** {"what": "i", "below": 0.05, "for_s": 30} or {"what": "mode", "is": "cc"}. null and a
+    missing field mean the same. */
+export interface Condition {
+  what: Quantity;
+  above?: number | null;
+  below?: number | null;
+  is?: 'cc' | 'cv' | null;
+  for_s?: number | null;
+}
+
+export interface SetStep {
+  set: { v?: number | null; i?: number | null; on?: boolean | null };
+}
+export interface RampStep {
+  ramp: { v?: number | null; i?: number | null; rate?: number | null; time_s?: number | null };
+}
+export interface HoldStep {
+  hold: { time_s: number };
+}
+export interface WaitStep {
+  wait_until: Condition & { timeout_s: number; on_timeout?: 'abort' | 'next' | null };
+}
+export interface RepeatStep {
+  repeat: { times: number; steps: Step[] };
+}
+export interface MeasureStep {
+  measure: { settle_s?: number | null; samples?: number | null };
+}
+export type Step = SetStep | RampStep | HoldStep | WaitStep | RepeatStep | MeasureStep;
+export type StepKind = 'set' | 'ramp' | 'hold' | 'wait_until' | 'repeat' | 'measure';
+
+/** A program (format 1). Answers carry it with every default filled in. */
+export interface Program {
+  format: 1;
+  name: string;
+  notes?: string | null;
+  max_duration_s: number;
+  end?: 'off' | 'hold' | null;
+  abort_if?: Condition[] | null;
+  stop_if?: Condition[] | null;
+  steps: Step[];
+}
+
+export interface ProgramInfo {
+  /** "p3" (saved) or "builtin:soft-start-12v" */
+  id: string;
+  name: string;
+  notes: string | null;
+  builtin: boolean;
+  /** every step, the ones inside repeats included */
+  steps: number;
+  max_duration_s: number;
+  end: 'off' | 'hold';
+  /** measure steps (a program with them makes a result table) */
+  measures: number;
+  created_utc: Utc;
+  /** the stored file's CRC-32, 8 hex digits: a start with an old one is refused (409) */
+  revision: string;
+}
+
+export interface SoftStartBuilder {
+  kind: 'soft_start';
+  v: number;
+  i: number;
+  ramp_s: number;
+}
+export interface TimedOutputBuilder {
+  kind: 'timed_output';
+  v: number;
+  i: number;
+  on_s: number;
+}
+export interface SweepBuilder {
+  kind: 'sweep';
+  of: 'v' | 'i';
+  from: number;
+  to: number;
+  step: number;
+  /** the other setpoint, fixed: the compliance */
+  limit: number;
+  settle_s: number;
+  samples: number;
+  stop_at_compliance: boolean;
+  compliance_for_s: number;
+  stop_i_above: number | null;
+  stop_v_above: number | null;
+  stop_p_above: number | null;
+  name: string;
+}
+export type Builder = SoftStartBuilder | TimedOutputBuilder | SweepBuilder;
+
+export interface PowerRequest {
+  target_w: number;
+  /** "v": adjust V with I set fixed at i_max; "i": adjust I with V set fixed at v_max */
+  adjust: 'v' | 'i';
+  v_max: number;
+  i_max: number;
+  /** the first value of the adjusted quantity (null: 0.5 V or 0.1 A) */
+  start: number | null;
+  /** 0: until stopped */
+  duration_s: number;
+  /** relative, 0.001 to 0.2 */
+  tolerance: number;
+  abort_if: Condition[];
+  name: string;
+}
+
+/** Exactly one of these. `revision` (of the passed check) makes the start refuse a program that
+    was changed since (409, with the check of the current version). */
+export type RunRequest = { program: Program } | { program_id: string; revision?: string } | { builder: Builder } | { power: PowerRequest };
+
+export interface RunCheck {
+  ok: boolean;
+  /** sums up, or says why nothing can start */
+  message: string;
+  /** every validation problem as a sentence ("Step 3 (ramp): ..." or "steps[1].ramp: ...") */
+  problems: string[];
+  /** the program that would run (a builder's too), or null for constant power */
+  program: Program | null;
+  max_duration_s: number | null;
+  /** result rows the program makes if it runs to its end */
+  rows_max: number;
+  /** the highest V, I and V × I the run may set */
+  envelope: { v_max: number; i_max: number; p_max: number } | null;
+  /** the checked program's revision, for a program_id request; null otherwise */
+  revision?: string | null;
+}
+
+export type RunOutcome = 'running' | 'finishing' | 'ending' | 'done' | 'aborted';
+export type AutoEnd =
+  | 'finished'
+  | 'stop_condition'
+  | 'stop'
+  | 'abort_condition'
+  | 'wait_timeout'
+  | 'max_duration'
+  | 'link_lost'
+  | 'probe_lost'
+  | 'front_panel'
+  | 'output_off'
+  | 'protection'
+  | 'external'
+  | 'reboot'
+  | 'no_load';
+
+export interface Run {
+  /** different for every start (u32); absent from firmware before it */
+  id?: number;
+  kind: 'program' | 'power';
+  name: string;
+  /** null for a builder, an inline program, and constant power */
+  program_id: string | null;
+  outcome: RunOutcome;
+  end: AutoEnd | null;
+  /** the engine's sentence: where it is, or how it ended */
+  text: string;
+  started_utc: Utc;
+  elapsed_ms: number | null;
+  max_duration_s: number | null;
+  /** index: the flat step (0-based, reading order); repeat: the enclosing repeats, outermost first */
+  step: { index: number; count: number; kind: StepKind; repeat: { pass: number; times: number }[] } | null;
+  power: { target_w: number; p_w: number | null; adjust: 'v' | 'i' } | null;
+  v_set: number | null;
+  i_set: number | null;
+  on: boolean | null;
+  /** null in an ended run */
+  v: number | null;
+  i: number | null;
+  p: number | null;
+  ah: number | null;
+  wh: number | null;
+  missed_ms: number | null;
+  rows: number;
+  /** the run ends with the output off ("end": "off", or constant power) */
+  end_off: boolean;
+}
+
+/** The events of automation (docs/spec/api.md "Events"); DevEvent.name carries them. */
+export type AutomationEventName =
+  | 'program_started'
+  | 'program_step'
+  | 'program_info'
+  | 'program_warning'
+  | 'program_done'
+  | 'program_aborted'
+  | 'program_off_unconfirmed'
+  | 'program_resume_refused'
+  | 'power_started'
+  | 'power_step'
+  | 'power_info'
+  | 'power_warning'
+  | 'power_done'
+  | 'power_aborted'
+  | 'power_off_unconfirmed'
+  | 'power_resume_refused'
+  | 'autooff_fired'
+  | 'autooff_warning'
+  | 'autooff_unconfirmed'
+  | 'autooff_rearmed'
+  | 'autooff_not_rearmed';
+
+/** Events shown in the running run itself, not as a toast: measured points and repeat passes. */
+export const QUIET_EVENTS: readonly string[] = ['program_step', 'power_step'] satisfies AutomationEventName[];
+
+export interface RunResults {
+  columns: string[];
+  rows: (number | boolean | null)[][];
+  /** id: the run the table belongs to (as Run.id; absent from older firmware) */
+  run: { id?: number; name: string; started_utc: Utc };
+}
+
+/** At least one; null or missing = not used. */
+export interface AutoOffConfig {
+  i_below_a?: number | null;
+  i_below_for_s?: number | null;
+  ah_above?: number | null;
+  wh_above?: number | null;
+  v_above?: number | null;
+  temp_above_c?: number | null;
+  at_utc?: string | null;
+  on_for_s?: number | null;
+}
+
+export type AutoOffState = 'disarmed' | 'armed' | 'watching' | 'paused' | 'off_sent';
+
+export interface AutoOff {
+  state: AutoOffState;
+  config: AutoOffConfig | null;
+  text: string;
+  on_since_utc: Utc;
+  ah: number | null;
+  wh: number | null;
+  missed_ms: number | null;
+  /** re-armed after a controller reboot (D15), until it fires or is changed */
+  rearmed: boolean;
 }

@@ -59,7 +59,7 @@ static int preset_from_path(httpd_req_t *req, bool *recall) {
 static esp_err_t handler_output(httpd_req_t *req) {
     char *b = body(req);
     if (b == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     char *resp = mem_alloc_ext(RESP_LEN);
     if (resp == NULL) {
@@ -88,7 +88,7 @@ static esp_err_t handler_stop_release(httpd_req_t *req) {
 static esp_err_t handler_local(httpd_req_t *req) {
     cJSON *o = http_read_json(req, HTTP_BODY_MAX);
     if (o == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     const cJSON *on = cJSON_GetObjectItemCaseSensitive(o, "on");
     if (!cJSON_IsBool(on)) {
@@ -104,7 +104,7 @@ static esp_err_t handler_local(httpd_req_t *req) {
 static esp_err_t handler_protection_set(httpd_req_t *req) {
     char *b = body(req);
     if (b == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     char err[ERR_LEN] = "";
     int status = psu_service_protection_set(PSU_SRC_WEB, b, err, sizeof(err));
@@ -128,7 +128,7 @@ static esp_err_t handler_supply_get(httpd_req_t *req) {
 static esp_err_t handler_supply_settings(httpd_req_t *req) {
     char *b = body(req);
     if (b == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     char err[ERR_LEN] = "";
     int status = psu_service_supply_settings(PSU_SRC_WEB, b, err, sizeof(err));
@@ -144,7 +144,7 @@ static esp_err_t handler_preset_put(httpd_req_t *req) {
     }
     char *b = body(req);
     if (b == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     char err[ERR_LEN] = "";
     int status = psu_service_preset_put(PSU_SRC_WEB, n, b, err, sizeof(err));
@@ -181,7 +181,7 @@ static esp_err_t handler_limits_put(httpd_req_t *req) {
     }
     char *b = body(req);
     if (b == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     char err[ERR_LEN] = "";
     int status = psu_service_limits_put(PSU_SRC_WEB, b, err, sizeof(err));
@@ -227,7 +227,7 @@ static esp_err_t handler_sim(httpd_req_t *req) {
     }
     char *b = body(req);
     if (b == NULL) {
-        return ESP_OK;
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
     char err[ERR_LEN] = "";
     int status = psu_service_sim(PSU_SRC_WEB, b, err, sizeof(err));
