@@ -272,10 +272,16 @@ TEST(flush_rule_4kb_or_30s) {
   CHECK(w.should_flush(257000));
   // Writing whole blocks: with a file of 512 + 40 B, 4096 - 552 B reach the boundary.
   CHECK_EQ(w.block_aligned(552), 4096u - 552u);
-  CHECK_EQ(w.block_aligned(4096), 4096u);
+  // LittleFS's block 1 holds 4,092 bytes (one pointer): from 4,096 the cut is at 8,188, not 8,192.
+  CHECK_EQ(w.block_aligned(4096), 4092u);
+  CHECK_EQ(w.block_aligned(8000), 188u);  // 8,188 is reached; 12,276 is not
   w.consume(100);
   CHECK_EQ(w.block_aligned(0), 3996u);  // below a block: all of it
   CHECK_EQ(w.pending(), 3996u);
+  // The rest's age for the 30 s rule: the bytes came from t = 2 s to 257 s; 100 of 4,096 written
+  // moves its start by 255 s x 100 / 4,096 = 6.2 s, to 8.2 s.
+  CHECK(!w.should_flush(38224));
+  CHECK(w.should_flush(38225));
 }
 
 TEST(begin_refuses_bad_configs) {
@@ -363,4 +369,84 @@ TEST(begin_next_part_waits_for_the_close_and_the_write) {
   CHECK(w.begin_next_part(5000));
   CHECK(w.add(5100, r.v, r.fresh) == AddResult::ok);
   CHECK_EQ(w.length_ms(), 1000);
+}
+
+// ---- the live gap counters equal what scan_part finds in the bytes ----------------------------------
+
+#include "rec_reader.h"
+
+namespace {
+
+// Writes everything the writer emits into a part file (header + records).
+struct Sink {
+  std::vector<uint8_t> file;
+  void take(RecWriter& w) {
+    file.insert(file.end(), w.data(), w.data() + w.pending());
+    w.consume(w.pending());
+  }
+};
+
+PartStats scan(Kind kind, const uint8_t* ch, size_t n, uint32_t step, std::vector<uint8_t> body) {
+  PartHeader h;
+  h.kind = kind;
+  h.step_ms = kind == Kind::steps ? step : 0;
+  std::vector<uint8_t> file(512);
+  const bool ok = set_channels(h, ch, n) && encode_header(h, file.data());
+  CHECK(ok);
+  file.insert(file.end(), body.begin(), body.end());
+  MemorySource src(file.data(), file.size());
+  RecReader r;
+  CHECK(r.open(src));
+  return scan_part(r);
+}
+
+}  // namespace
+
+TEST(the_live_gap_counters_match_scan_part) {
+  const uint8_t ch[] = {kOutV, kOutI};
+  uint8_t buf[kMinWriterBuffer + 512];
+  // Kind 2 at 1 s: reads in 0..4 s, a silence to 12 s, a step with readings that had no fresh
+  // value (a gap too), then reads again; a gap at the start (from 0 to 2 s) as well.
+  RecWriter w(buf, sizeof buf);
+  REQUIRE(w.begin(steps(ch, 2)));
+  Sink s;
+  for (int64_t t = 2000; t < 5000; t += 200) {
+    const Reading r = reading(t, 12, 1);
+    while (w.add(t, r.v, r.fresh) == AddResult::busy) s.take(w);
+  }
+  Reading none = reading(12100, 12, 1);
+  for (bool& f : none.fresh) f = false;
+  while (w.add(none.t, none.v, none.fresh) == AddResult::busy) s.take(w);
+  for (int64_t t = 13000; t < 16000; t += 200) {
+    const Reading r = reading(t, 12, 1);
+    while (w.add(t, r.v, r.fresh) == AddResult::busy) s.take(w);
+  }
+  for (;;) {
+    const FlushChunk f = w.flush(true, 16000);
+    s.take(w);
+    if (f.done) break;
+  }
+  const PartStats st = scan(Kind::steps, ch, 2, 1000, s.file);
+  CHECK_EQ(w.gap_runs(), st.gaps);
+  CHECK_EQ(w.gap_ms(), st.gap_ms);
+  CHECK_EQ(st.gaps, 2u);        // 0-2 s, and 5-13 s (the step without a fresh value joins it)
+  CHECK_EQ(st.gap_ms, 10000);   // 2 + 8 steps
+  // Kind 1: a first reading 1.5 s after the start, then 200 ms apart, a hole of 3 s, then on.
+  RecWriter k(buf, sizeof buf);
+  RecWriter::Config c = steps(ch, 2);
+  c.kind = Kind::readings;
+  c.step_ms = 0;
+  REQUIRE(k.begin(c));
+  Sink s1;
+  std::vector<int64_t> times = {1500, 1700, 1900, 4900, 5100};
+  for (int64_t t : times) {
+    const Reading r = reading(t, 5, 0.5f);
+    while (k.add(t, r.v, r.fresh) == AddResult::busy) s1.take(k);
+  }
+  s1.take(k);
+  const PartStats st1 = scan(Kind::readings, ch, 2, 0, s1.file);
+  CHECK_EQ(k.gap_runs(), st1.gaps);
+  CHECK_EQ(k.gap_ms(), st1.gap_ms);
+  CHECK_EQ(st1.gaps, 2u);
+  CHECK_EQ(st1.gap_ms, (1500 - 200) + (3000 - 200));
 }

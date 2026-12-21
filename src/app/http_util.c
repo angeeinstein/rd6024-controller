@@ -27,6 +27,7 @@ const char *http_status_line(int status) {
         case 429: return "429 Too Many Requests";
         case 502: return "502 Bad Gateway";
         case 503: return "503 Service Unavailable";
+        case 507: return "507 Insufficient Storage";
         default: return "500 Internal Server Error";
     }
 }
@@ -233,4 +234,14 @@ void http_async_token_release(http_async_token_t *t) {
     if (t != NULL) {
         token_drop(t);
     }
+}
+
+void http_async_finish(httpd_req_t *req, http_async_token_t *t) {
+    if (http_async_token_cancelled(t)) {
+        free(req->aux); // what httpd_req_async_handler_begin allocated, without the session's flag
+        free(req);
+    } else {
+        httpd_req_async_handler_complete(req);
+    }
+    http_async_token_release(t);
 }

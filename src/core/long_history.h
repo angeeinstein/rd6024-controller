@@ -1,8 +1,9 @@
-// The long history (docs/spec/recording.md "Long history", recording-format.md): two rings in
-// one fixed file, 1-min buckets for 2 days and 10-min buckets for 30 days. No I/O: LongHistory
-// folds readings into buckets and queues the encoded records with their file offsets; the
-// firmware writes them. LongCursor reads a range back through a ByteSource and merges it to
-// max_points.
+// The long history (docs/spec/recording.md "Long history", recording-format.md): two rings, 1-min
+// buckets for 2 days and 10-min buckets for 30 days, each spread over files of 78 slots (one
+// LittleFS block each, rec_format.h). No I/O: LongHistory folds readings into buckets and queues
+// the encoded records with their place (tier, file, offset); the firmware writes them, one write
+// and one fsync per file touched (plan_flush, fill, consume_file). LongCursor reads a range back
+// through a LongSource and merges it to max_points.
 //
 // Folding: each status read (a reading with at least one fresh value, as in rec_writer.h) adds
 // to the current 1-min bucket: out1.v and out1.i min/max/mean, out1.p mean/max, out1.on mean
@@ -24,6 +25,15 @@
 // Writing: the fine tier every 10 minutes (ten records at once), the coarse tier every 10
 // minutes (one record): due() turns true when a 10-min bucket closes. A crash loses at most the
 // last 10 minutes. close_all() queues the open buckets as they are (a clean reboot).
+//
+// A flush, so each file is written once (LittleFS rewrites the block of a file that is changed in
+// place; one write and one fsync per file is one block erase per file):
+//
+//   LongFileWrite w[kLongQueue];
+//   const size_t n = lh.plan_flush(w, kLongQueue);
+//   for each w[k]: if (w[k].read_first) read the file's bytes [begin, end) into span;
+//                  lh.fill(w[k], span); write span at begin; fsync;
+//                  only when that worked: lh.consume_file(w[k].tier, w[k].file);
 //
 // Not thread-safe: the firmware's recorder task owns it.
 #pragma once
@@ -59,8 +69,19 @@ class LongAccum {
 };
 
 struct LongWrite {
-  uint32_t offset = 0;  // in /data/hist/long.bin
+  LongPos pos;  // its file and the offset in it
   std::array<uint8_t, kLongRecordSize> bytes{};
+};
+
+// One file's share of a flush (LongHistory::plan_flush): the bytes [begin, end) of the file are
+// written in one go. read_first: a slot inside the span has no pending record, so the span is
+// read from the file first and the pending records are laid over it (fill).
+struct LongFileWrite {
+  LongTier tier = LongTier::fine;
+  uint16_t file = 0;
+  uint16_t begin = 0;
+  uint16_t end = 0;
+  bool read_first = false;
 };
 
 class LongHistory {
@@ -82,8 +103,8 @@ class LongHistory {
   //
   //   uint32_t m;
   //   if (lh.current_minute(now_boot_ms, m)) {
-  //     read 52 B at long_offset(LongTier::fine, m) into b;   lh.seed_slot(LongTier::fine, b);
-  //     read 52 B at long_offset(LongTier::coarse, m) into b; lh.seed_slot(LongTier::coarse, b);
+  //     read 52 B at long_pos(LongTier::fine, m) into b;   lh.seed_slot(LongTier::fine, b);
+  //     read 52 B at long_pos(LongTier::coarse, m) into b; lh.seed_slot(LongTier::coarse, b);
   //   }
   //
   // before the current minute ends. Passing whatever the slot holds is safe: a record with a bad
@@ -104,10 +125,18 @@ class LongHistory {
   // The queue of records to write, oldest first.
   size_t pending() const { return q_len_; }
   const LongWrite& pending_at(size_t i) const { return q_[(q_head_ + i) % kLongQueue]; }
-  // How many pending records from i on are adjacent in the file (one write).
-  size_t run_length(size_t i) const;
   void consume(size_t n);  // the first n were written
   bool due() const { return due_ || q_len_ >= 10; }
+
+  // The files the pending records go to, each once, in the order they first come in the queue;
+  // at most `max` (the others wait for the next flush). Returns how many were put in out.
+  size_t plan_flush(LongFileWrite* out, size_t max) const;
+  // Lays the pending records of w's file over span (the file's bytes [w.begin, w.end)), in queue
+  // order: a later record for the same slot wins.
+  void fill(const LongFileWrite& w, uint8_t* span) const;
+  // The file was written and synced: its pending records leave the queue; the others keep their
+  // order.
+  void consume_file(LongTier tier, uint16_t file);
 
   // The newest data for a bucket that is not in the file yet: the queue or the open bucket.
   bool find(LongTier tier, uint32_t unix_minute, LongRecord& out) const;
@@ -174,11 +203,24 @@ struct LongPlan {
 // now. More buckets than max_points are merged, per_point = ceil(buckets / max_points).
 LongPlan plan_long(int64_t from_unix_ms, int64_t to_unix_ms, int64_t now_unix_ms, size_t max_points);
 
+// Where LongCursor reads the files: LittleFS in the firmware, memory in the tests.
+class LongSource {
+ public:
+  // Up to len bytes of the tier's file `file` from offset. Returns the bytes read; 0 when the
+  // file cannot be read.
+  virtual size_t read(LongTier tier, uint32_t file, uint32_t offset, uint8_t* buf, size_t len) = 0;
+
+ protected:
+  ~LongSource() = default;
+};
+
 // Reads the points of a plan: from `ram` (LongHistory::find) when it has the bucket, else from
-// the file. A slot counts only when its unix_minute is the bucket's and its CRC is good.
+// the files. A slot counts only when its unix_minute is the bucket's and its CRC is good. Reads
+// from the first slot it needs to the end of that file at once, so a range in time order opens
+// each file once (about 4 KB on the stack of whoever owns the cursor: keep it off small stacks).
 class LongCursor {
  public:
-  bool begin(ByteSource& file, const LongHistory* ram, const LongPlan& plan);
+  bool begin(LongSource& files, const LongHistory* ram, const LongPlan& plan);
   // The next point; out.unix_minute is its start, out.count 0 = no data (null).
   bool next(LongRecord& out);
   uint32_t bad_records() const { return bad_; }
@@ -186,15 +228,17 @@ class LongCursor {
  private:
   bool bucket(uint32_t minute, LongRecord& out);
 
-  static constexpr size_t kChunkRecords = 8;
-  ByteSource* file_ = nullptr;
+  LongSource* files_ = nullptr;
   const LongHistory* ram_ = nullptr;
   LongPlan plan_;
   uint32_t done_ = 0;
   uint32_t bad_ = 0;
-  uint8_t chunk_[kChunkRecords * kLongRecordSize] = {};
-  uint32_t chunk_offset_ = 0;
-  size_t chunk_bytes_ = 0;
+  uint8_t chunk_[kLongFileBytes] = {};
+  bool chunk_set_ = false;
+  uint16_t chunk_file_ = 0;
+  uint32_t chunk_offset_ = 0;  // the file's bytes [chunk_offset_, chunk_end_) were asked for
+  uint32_t chunk_end_ = 0;
+  size_t chunk_bytes_ = 0;     // and these many came (a file that cannot be read: 0, no data)
 };
 
 }  // namespace rec

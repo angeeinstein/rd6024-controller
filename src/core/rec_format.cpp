@@ -1,5 +1,8 @@
 #include "rec_format.h"
 
+#include <cstdio>
+#include <cstring>
+
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -380,6 +383,7 @@ void encode_long_header(uint8_t* out) {
   put_u32(out + 20, kLongFineMinutes);
   put_u32(out + 24, kLongCoarseCount);
   put_u32(out + 28, kLongCoarseMinutes);
+  put_u32(out + 32, kLongFileRecords);
   put_u32(out + 508, file_crc32(out, 508));
 }
 
@@ -409,8 +413,9 @@ bool decode_long_header(const uint8_t* in, size_t len, char* err, size_t err_siz
   }
   if (get_u16(in + 10) != kLongHeaderSize || get_u16(in + 12) != kLongRecordSize ||
       get_u32(in + 16) != kLongFineCount || get_u32(in + 20) != kLongFineMinutes ||
-      get_u32(in + 24) != kLongCoarseCount || get_u32(in + 28) != kLongCoarseMinutes) {
-    say(err, err_size, "The long history has other sizes than this firmware (records, tiers).");
+      get_u32(in + 24) != kLongCoarseCount || get_u32(in + 28) != kLongCoarseMinutes ||
+      get_u32(in + 32) != kLongFileRecords) {
+    say(err, err_size, "The long history has other sizes than this firmware (records, tiers, files).");
     return false;
   }
   if (err != nullptr && err_size > 0) err[0] = '\0';
@@ -442,10 +447,81 @@ uint32_t long_slot(LongTier t, uint32_t unix_minute) {
   return (unix_minute / long_bucket_minutes(t)) % long_count(t);
 }
 
-uint32_t long_offset(LongTier t, uint32_t unix_minute) {
-  const uint32_t base = static_cast<uint32_t>(kLongHeaderSize) +
-                        (t == LongTier::fine ? 0u : kLongFineCount * static_cast<uint32_t>(kLongRecordSize));
-  return base + long_slot(t, unix_minute) * static_cast<uint32_t>(kLongRecordSize);
+LongPos long_pos_of_slot(LongTier t, uint32_t slot) {
+  LongPos p;
+  p.tier = t;
+  p.file = static_cast<uint16_t>(slot / kLongFileRecords);
+  p.offset = static_cast<uint16_t>((slot % kLongFileRecords) * kLongRecordSize);
+  return p;
+}
+
+LongPos long_pos(LongTier t, uint32_t unix_minute) { return long_pos_of_slot(t, long_slot(t, unix_minute)); }
+
+uint32_t long_files(LongTier t) { return t == LongTier::fine ? kLongFineFiles : kLongCoarseFiles; }
+
+uint32_t long_file_records(LongTier t, uint32_t file) {
+  const uint32_t first = file * kLongFileRecords;
+  const uint32_t count = long_count(t);
+  if (file >= long_files(t) || first >= count) return 0;
+  const uint32_t left = count - first;
+  return left < kLongFileRecords ? left : kLongFileRecords;
+}
+
+size_t long_file_name(LongTier t, uint32_t file, char* out, size_t size) {
+  if (out == nullptr || size == 0) return 0;
+  const int n = std::snprintf(out, size, "%s_%02u.bin", t == LongTier::fine ? "fine" : "coarse",
+                              static_cast<unsigned>(file));
+  if (n < 0 || static_cast<size_t>(n) >= size) {
+    out[0] = '\0';
+    return 0;
+  }
+  return static_cast<size_t>(n);
+}
+
+}  // namespace rec
+}  // namespace rdc
+
+namespace rdc {
+namespace rec {
+
+bool select_channels(const char* list, const uint8_t* rec_channels, size_t rec_count, uint8_t* positions,
+                     size_t* count, char* err, size_t err_size) {
+  *count = 0;
+  if (rec_count > kMaxChannels) rec_count = kMaxChannels;
+  if (list == nullptr || list[0] == '\0') {
+    for (size_t c = 0; c < rec_count; ++c) positions[(*count)++] = static_cast<uint8_t>(c);
+    return true;
+  }
+  const char* p = list;
+  for (;;) {
+    const char* end = std::strchr(p, ',');
+    const size_t n = end != nullptr ? static_cast<size_t>(end - p) : std::strlen(p);
+    char name[kChannelNameSize + 2] = {};
+    const bool fits = n > 0 && n < sizeof name;
+    if (fits) std::memcpy(name, p, n);
+    const int idx = fits ? channel_index(name) : -1;
+    size_t pos = 0;
+    while (idx >= 0 && pos < rec_count && rec_channels[pos] != idx) ++pos;
+    if (idx < 0 || pos == rec_count) {
+      if (err != nullptr && err_size > 0) {
+        std::snprintf(err, err_size, "The recording has no channel \"%.*s\".", static_cast<int>(n < 20 ? n : 20), p);
+      }
+      *count = 0;
+      return false;
+    }
+    for (size_t k = 0; k < *count; ++k) {
+      if (positions[k] == pos) {
+        if (err != nullptr && err_size > 0) std::snprintf(err, err_size, "The channel %s is named twice.", name);
+        *count = 0;
+        return false;
+      }
+    }
+    // Each position at most once, and positions are < rec_count: never more than rec_count.
+    positions[(*count)++] = static_cast<uint8_t>(pos);
+    if (end == nullptr) break;
+    p = end + 1;
+  }
+  return true;
 }
 
 }  // namespace rec

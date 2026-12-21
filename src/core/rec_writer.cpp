@@ -4,6 +4,8 @@
 #include <cstring>
 #include <limits>
 
+#include "lfs_layout.h"
+
 namespace rdc {
 namespace rec {
 
@@ -39,6 +41,9 @@ bool RecWriter::begin(const Config& cfg) {
   first_pending_ms_ = cfg.start_boot_ms;
   records_ = 0;
   gap_records_ = 0;
+  gap_runs_ = 0;
+  gap_ms_ = 0;
+  last_gap_ = false;
   dropped_old_ = 0;
   not_a_read_ = 0;
   started_ = true;
@@ -81,6 +86,16 @@ void RecWriter::emit_gap() {
   ++next_;
   ++records_;
   ++gap_records_;
+  note_step(true);
+}
+
+void RecWriter::note_step(bool gap) {
+  // As scan_part: a gap is a run of gap records; its time is the records' steps.
+  if (gap) {
+    if (!last_gap_) ++gap_runs_;
+    gap_ms_ += cfg_.step_ms;
+  }
+  last_gap_ = gap;
 }
 
 void RecWriter::emit_current() {
@@ -96,6 +111,7 @@ void RecWriter::emit_current() {
   mark_pending();
   len_ += encode_step(r, n_, buf_ + len_);
   if (r.count == 0) ++gap_records_;
+  note_step(r.count == 0);
   ++records_;
   next_ = cur_ + 1;
   cur_open_ = false;
@@ -141,6 +157,13 @@ AddResult RecWriter::add(int64_t t_ms, const float* values, const bool* fresh) {
     mark_pending();
     len_ += encode_reading(static_cast<uint32_t>(rel), v, n_, buf_ + len_);
     ++records_;
+    // As scan_part: a hole of more than kReadingsGapMs from the last reading (or the part's start)
+    // is a gap of the hole less one nominal read.
+    const int64_t hole = rel - (last_t_rel_ < 0 ? 0 : last_t_rel_);
+    if (hole > kReadingsGapMs) {
+      ++gap_runs_;
+      gap_ms_ += hole - kNominalReadMs;
+    }
     last_t_rel_ = rel;
     return AddResult::ok;
   }
@@ -201,6 +224,14 @@ FlushChunk RecWriter::flush(bool end_part, int64_t end_ms) {
 void RecWriter::consume(size_t n) {
   if (n > len_) n = len_;
   if (n == 0) return;
+  // A write cut at a block boundary leaves the newest bytes pending. Their age for the 30 s rule:
+  // the share of the time since the first pending byte that the written part took (the bytes
+  // came at about one rate). Keeping the old start would make the rest look 30 s old early, and
+  // the 30 s write would then end in the middle of a block.
+  if (n < len_ && last_t_ms_ > first_pending_ms_) {
+    first_pending_ms_ += static_cast<int64_t>(static_cast<double>(last_t_ms_ - first_pending_ms_) *
+                                              static_cast<double>(n) / static_cast<double>(len_));
+  }
   std::memmove(buf_, buf_ + n, len_ - n);
   len_ -= n;
   pump();
@@ -227,9 +258,17 @@ bool RecWriter::should_flush(int64_t now_ms) const {
 }
 
 size_t RecWriter::block_aligned(uint64_t file_size) const {
-  const uint64_t to_boundary = kFlushBytes - file_size % kFlushBytes;  // 1..4096
-  if (len_ < to_boundary) return len_;
-  return static_cast<size_t>(to_boundary + ((len_ - to_boundary) / kFlushBytes) * kFlushBytes);
+  // LittleFS's blocks hold 4,096 bytes less their skip-list pointers (lfs_layout.h): cut at the
+  // last real block boundary the pending bytes reach.
+  const uint64_t end = file_size + len_;
+  uint64_t cut = lfs::next_block_start(file_size + 1, static_cast<uint32_t>(kFlushBytes));
+  if (cut > end) return len_;
+  for (;;) {
+    const uint64_t next = lfs::next_block_start(cut + 1, static_cast<uint32_t>(kFlushBytes));
+    if (next > end) break;
+    cut = next;
+  }
+  return static_cast<size_t>(cut - file_size);
 }
 
 int64_t RecWriter::length_ms() const {

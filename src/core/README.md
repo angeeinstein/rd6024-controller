@@ -64,7 +64,9 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `rec_format` | The recording file format: part header, records, markers, the long history's header and records, CRC-16/CRC-32 |
 | `rec_writer` | Folds readings into the records of a recording part (every reading, or min/max/mean per time step, gaps); no I/O |
 | `rec_reader` | Reads a part through a `ByteSource`: seek by time, bad records, buckets for `max_points`, statistics, the cover curve |
-| `long_history` | The two-tier long history: 1-min and 10-min buckets, the write queue, the pre-clock hold, reading a range back |
+| `long_history` | The two-tier long history: 1-min and 10-min buckets, the write queue and its flush per file, the pre-clock hold, reading a range back |
+| `lfs_layout` | Where LittleFS's blocks begin inside a file (its CTZ skip-list), so writes end on a block |
+| `rec_session` | One recording's life on a `RecFiles` layer: start, writes, space, limits, the tail after a session, restart parts, markers, failures |
 | `rec_csv` | The CSV export: header, rows, markers, file name, the streaming of a part (the same bytes as `tools/rec2csv.py`) |
 
 ### `modbus_rtu.h` (`rdc::modbus`)
@@ -408,12 +410,15 @@ Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold 
   a text-mode copy, an unknown version, a bad CRC); `encode_reading/decode_reading` (kind 1),
   `encode_step/decode_step` (kind 2, `StepRecord`), `encode_marker/decode_marker`;
   `encode_long_header/decode_long_header`, `encode_long_record/decode_long_record`,
-  `long_slot()`, `long_offset()`. Non-finite values are written as the NaN 0x7FC00000.
+  `long_slot()`, `long_pos()`/`long_pos_of_slot()` (file and offset: slot s is in file s / 78 at
+  (s % 78) × 52), `long_files()`, `long_file_records()`, `long_file_bytes()`, `long_file_name()`.
+  Non-finite values are written as the NaN 0x7FC00000.
 - `rec_writer.h`: `RecWriter(buffer, capacity)` (at least `kMinWriterBuffer`), `begin(Config)`,
   `add(t_ms, values[9], fresh[9])` → `AddResult` (`ok`, `dropped_old`, `not_a_read`, `busy`,
   `part_full`, `closed`), `flush(end_part, end_ms)` → `FlushChunk {data, size, done}`,
   `consume(n)`, `should_flush(now_ms)` (`kFlushBytes` 4096 or `kFlushIntervalMs` 30 s),
-  `block_aligned(file_size)`, counters. Long gaps come in batches of what the buffer holds.
+  `block_aligned(file_size)` (cut where LittleFS's next block begins, `lfs_layout.h`), counters.
+  Long gaps come in batches of what the buffer holds.
   At the 49.7-day limit of "every reading" (`part_full`): `begin_next_part(start_boot_ms)` and
   `next_part_header(h, start_boot_ms)`.
 - `rec_reader.h`: `ByteSource` (`read_at`, `size`), `MemorySource`; `RecReader` (`open`,
@@ -424,9 +429,18 @@ Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold 
   `part_t0_ms()`.
 - `long_history.h`: `LongHistory` (`add`, `set_clock(offset_ms)`, `seed`/`seed_slot` and
   `current_minute` for the reboot (see the header), `close_all`, the queue
-  `pending/pending_at/run_length/consume/due`, `find`, `held`, `dropped`); `LongAccum`;
-  `plan_long(from, to, now, max_points)` → `LongPlan`; `LongCursor` (`begin(file, ram, plan)`,
+  `pending/pending_at/consume/due`, the flush per file `plan_flush` → `LongFileWrite`, `fill`,
+  `consume_file`, `find`, `held`, `dropped`); `LongAccum`; `plan_long(from, to, now, max_points)`
+  → `LongPlan`; `LongSource` (the files); `LongCursor` (`begin(files, ram, plan)`,
   `next(LongRecord&)`).
+- `lfs_layout.h` (`rdc::lfs`): `ctz_index()` (littlefs's `lfs_ctz_index` with the block size as a
+  parameter), `block_start(i, block_size)`, `next_block_start(size, block_size)`.
+- `rec_session.h`: `RecInfo` (info.json in memory), `RecFiles` (the file layer), `ClosedParts`,
+  `RecSession` (`start`, `resume`, `add`, `poll`, `event_marker`, `note`, `session_ended`, `stop`,
+  `flush_now`, live `bytes/duration_ms/gaps/gap_ms/left_s`); `rec_bytes_per_s()`,
+  `rec_end_key()`/`parse_rec_end()`, `rec_source_key()`/`parse_rec_source()`. `RecWriter` counts its
+  gaps as `scan_part()` does (`gap_runs()`, `gap_ms()`), so the running recording's statistics need
+  no read-back.
 - `rec_csv.h`: `CsvOptions` (with `bom`, default on), `parse_csv_*()`, `csv_options_ok()`, `csv_number()`,
   `csv_iso_time()`, `csv_header()`, `csv_row()`, `csv_file_name()`; `build_mark_index()`;
   `CsvPartRows` (`begin(options, reader, t0_ms, from_ms, to_ms, marks, refs, n)`,

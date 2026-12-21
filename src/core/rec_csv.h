@@ -102,11 +102,14 @@ size_t build_mark_index(ByteSource& marks, uint16_t part, MarkRef* out, size_t m
 // Streams the rows of one part. t0_ms places the part on the recording's time line
 // (part_t0_ms); from_ms/to_ms are a range in that time ([from, to); use 0 and
 // BucketCursor::kAll for everything). marks/refs may be null/0 (no marker texts).
+// info_start_unix_ms: the part's wall-clock start from info.json (parts[].start_unix_ms). It is
+// used when the part header's start_unix_ms is 0 (the part began before the clock was set and the
+// recorder filled the time in later, recording-format.md); 0 when not known.
 //   CsvPartRows rows; rows.begin(...);  while (size_t n = rows.fill(buf, sizeof buf)) send(buf, n);
 class CsvPartRows {
  public:
   bool begin(const CsvOptions& o, RecReader& part, int64_t t0_ms, int64_t from_ms, int64_t to_ms,
-             ByteSource* marks, const MarkRef* refs, size_t ref_count);
+             ByteSource* marks, const MarkRef* refs, size_t ref_count, int64_t info_start_unix_ms = 0);
   // Appends whole pieces (a row's cells, one marker, a line end) while kCsvMaxPiece bytes are
   // free. Returns the bytes written; 0 when the part is done (or size < kCsvMaxPiece).
   size_t fill(char* out, size_t size);
@@ -120,6 +123,7 @@ class CsvPartRows {
   CsvOptions o_;
   RecReader* r_ = nullptr;
   int64_t t0_ = 0, from_ = 0, to_ = 0;
+  int64_t unix0_ = 0;  // the part's wall-clock start (header, else info.json); 0 = not known
   ByteSource* marks_ = nullptr;
   const MarkRef* refs_ = nullptr;
   size_t ref_count_ = 0;

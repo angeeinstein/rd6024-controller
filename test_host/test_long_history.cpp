@@ -1,5 +1,6 @@
 // The long history (long_history.h): folding into 1-min buckets, the 10-min tier, the write
 // queue and slot wrap, the pre-clock hold and its 60-min drop, tier selection and reading back.
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -49,19 +50,62 @@ LongRecord pending_record(const LongHistory& h, size_t i) {
   return r;
 }
 
-// Writes the queue into a long.bin image.
-void write_out(LongHistory& h, std::vector<uint8_t>& file) {
-  for (size_t i = 0; i < h.pending(); ++i) {
-    const LongWrite& w = h.pending_at(i);
-    std::copy(w.bytes.begin(), w.bytes.end(), file.begin() + w.offset);
-  }
-  h.consume(h.pending());
-}
+// The long history's files in memory, made as the firmware makes them (zeros), and written the
+// way the firmware writes them: plan_flush, read the span when needed, fill, then consume_file.
+struct MemLong final : LongSource {
+  std::vector<uint8_t> header = std::vector<uint8_t>(kLongHeaderSize, 0);
+  std::vector<std::vector<uint8_t>> fine, coarse;
+  int writes = 0;  // one per file per flush
+  int reads = 0;   // read_first spans
+  int cursor_reads = 0;
+  bool fail_coarse = false;
 
-std::vector<uint8_t> blank_file() {
-  std::vector<uint8_t> f(kLongFileSize, 0);
-  encode_long_header(f.data());
-  return f;
+  MemLong() {
+    encode_long_header(header.data());
+    for (uint32_t k = 0; k < kLongFineFiles; ++k) fine.emplace_back(long_file_bytes(LongTier::fine, k), 0);
+    for (uint32_t k = 0; k < kLongCoarseFiles; ++k) coarse.emplace_back(long_file_bytes(LongTier::coarse, k), 0);
+  }
+  std::vector<uint8_t>& file(LongTier t, uint32_t k) { return t == LongTier::fine ? fine[k] : coarse[k]; }
+  uint8_t* slot(LongTier t, uint32_t minute) {
+    const LongPos p = long_pos(t, minute);
+    return file(t, p.file).data() + p.offset;
+  }
+  size_t read(LongTier tier, uint32_t k, uint32_t offset, uint8_t* buf, size_t len) override {
+    ++cursor_reads;
+    const std::vector<uint8_t>& f = file(tier, k);
+    if (offset >= f.size()) return 0;
+    const size_t n = std::min(len, f.size() - offset);
+    std::copy(f.begin() + offset, f.begin() + offset + static_cast<std::ptrdiff_t>(n), buf);
+    return n;
+  }
+  // One flush; false when a file "failed" (fail_coarse) and kept its records.
+  bool flush(LongHistory& h) {
+    LongFileWrite w[kLongQueue];
+    const size_t n = h.plan_flush(w, kLongQueue);
+    bool ok = true;
+    for (size_t k = 0; k < n; ++k) {
+      if (fail_coarse && w[k].tier == LongTier::coarse) {
+        ok = false;
+        continue;
+      }
+      std::vector<uint8_t>& f = file(w[k].tier, w[k].file);
+      std::vector<uint8_t> span(w[k].end - w[k].begin, 0xEE);
+      if (w[k].read_first) {
+        ++reads;
+        std::copy(f.begin() + w[k].begin, f.begin() + w[k].end, span.begin());
+      }
+      h.fill(w[k], span.data());
+      std::copy(span.begin(), span.end(), f.begin() + w[k].begin);
+      ++writes;
+      h.consume_file(w[k].tier, w[k].file);
+    }
+    return ok;
+  }
+};
+
+void write_out(LongHistory& h, MemLong& files) {
+  REQUIRE(files.flush(h));
+  CHECK_EQ(h.pending(), 0u);
 }
 
 }  // namespace
@@ -77,7 +121,9 @@ TEST(a_minute_folds_into_one_record) {
   CHECK_EQ(h.pending(), 0u);  // the minute is still open
   h.add(60000, full(1, 1, true).v, full(1, 1, true).fresh);  // the next minute closes it
   REQUIRE(h.pending() == 1u);
-  CHECK_EQ(h.pending_at(0).offset, long_offset(LongTier::fine, kM0));
+  CHECK(h.pending_at(0).pos.tier == LongTier::fine);
+  CHECK_EQ(h.pending_at(0).pos.file, long_pos(LongTier::fine, kM0).file);
+  CHECK_EQ(h.pending_at(0).pos.offset, long_pos(LongTier::fine, kM0).offset);
   const LongRecord r = pending_record(h, 0);
   CHECK_EQ(r.unix_minute, kM0);
   CHECK_EQ(r.count, 300);
@@ -103,9 +149,26 @@ TEST(ten_minutes_make_ten_fine_and_one_coarse_record) {
   h.add(10 * 60000, r.v, r.fresh);
   CHECK(h.due());
   REQUIRE(h.pending() == 11u);
-  CHECK_EQ(h.run_length(0), 10u);  // the ten fine records are one write
+  // kM0 is fine slot 840 (file 10, slots 780..857): the ten fine records are one write to one
+  // file, the coarse record (slot 1812: file 23) one write to another, and nothing needs reading
+  // first.
+  CHECK_EQ(long_slot(LongTier::fine, kM0), 840u);
+  LongFileWrite w[4];
+  REQUIRE(h.plan_flush(w, 4) == 2u);
+  CHECK(w[0].tier == LongTier::fine);
+  CHECK_EQ(w[0].file, 10u);
+  CHECK_EQ(w[0].begin, 60u * 52u);
+  CHECK_EQ(w[0].end, 70u * 52u);
+  CHECK(!w[0].read_first);
+  CHECK(w[1].tier == LongTier::coarse);
+  CHECK_EQ(w[1].file, 23u);
+  CHECK_EQ(w[1].begin, 18u * 52u);
+  CHECK_EQ(w[1].end, 19u * 52u);
+  CHECK(!w[1].read_first);
   const LongWrite& c = h.pending_at(10);
-  CHECK_EQ(c.offset, long_offset(LongTier::coarse, kM0));
+  CHECK(c.pos.tier == LongTier::coarse);
+  CHECK_EQ(c.pos.file, long_pos(LongTier::coarse, kM0).file);
+  CHECK_EQ(c.pos.offset, long_pos(LongTier::coarse, kM0).offset);
   LongRecord cr;
   REQUIRE(decode_long_record(c.bytes.data(), cr));
   CHECK_EQ(cr.unix_minute, kM0);
@@ -122,16 +185,25 @@ TEST(fine_slots_wrap_at_two_days) {
   h.set_clock(static_cast<int64_t>(m) * 60000);
   feed(h, 0, 6 * 60000 + 200);
   REQUIRE(h.pending() >= 6u);
-  // m .. m+2 are the last three slots, m+3 .. is slot 0 again.
-  CHECK_EQ(h.pending_at(0).offset, long_offset(LongTier::fine, m));
+  // m .. m+2 are the last three slots (the last fine file, 72 slots), m+3 .. is slot 0 again.
   CHECK_EQ(long_slot(LongTier::fine, m + 2), 2879u);
   CHECK_EQ(long_slot(LongTier::fine, m + 3), 0u);
-  CHECK_EQ(h.run_length(0), 3u);  // the write splits at the wrap
+  CHECK_EQ(h.pending_at(0).pos.file, 36u);
+  CHECK_EQ(h.pending_at(0).pos.offset, 69u * 52u);
   // m + 2 ends a 10-min bucket (m % 10 == 7): its coarse record comes next in the queue.
-  CHECK(h.pending_at(3).offset >= long_offset(LongTier::coarse, 0));
-  CHECK_EQ(h.pending_at(4).offset, long_offset(LongTier::fine, m + 3));
-  CHECK_EQ(h.pending_at(4).offset, 512u);
-  CHECK_EQ(h.run_length(4), 3u);
+  CHECK(h.pending_at(3).pos.tier == LongTier::coarse);
+  CHECK(h.pending_at(4).pos.tier == LongTier::fine);
+  CHECK_EQ(h.pending_at(4).pos.file, 0u);
+  CHECK_EQ(h.pending_at(4).pos.offset, 0u);
+  // The write splits at the wrap: two fine files and one coarse file.
+  LongFileWrite w[8];
+  REQUIRE(h.plan_flush(w, 8) == 3u);
+  CHECK_EQ(w[0].file, 36u);
+  CHECK_EQ(w[0].begin, 69u * 52u);
+  CHECK_EQ(w[0].end, 72u * 52u);  // the end of the last file
+  CHECK(w[1].tier == LongTier::coarse);
+  CHECK_EQ(w[2].file, 0u);
+  CHECK_EQ(w[2].begin, 0u);
 }
 
 TEST(a_minute_without_status_reads_is_written_as_no_data) {
@@ -166,7 +238,7 @@ TEST(pre_clock_buckets_are_held_and_converted) {
   size_t fine = 0, coarse = 0;
   uint32_t first_fine = 0;
   for (size_t i = 0; i < h.pending(); ++i) {
-    const bool is_coarse = h.pending_at(i).offset >= long_offset(LongTier::coarse, 0);
+    const bool is_coarse = h.pending_at(i).pos.tier == LongTier::coarse;
     const LongRecord p = pending_record(h, i);
     if (is_coarse) {
       ++coarse;
@@ -220,7 +292,10 @@ namespace {
 LongRecord find_pending(const LongHistory& h, LongTier tier, uint32_t minute) {
   LongRecord r;
   for (size_t i = 0; i < h.pending(); ++i) {
-    if (h.pending_at(i).offset != long_offset(tier, minute)) continue;
+    const LongPos p = long_pos(tier, minute);
+    if (h.pending_at(i).pos.tier != tier || h.pending_at(i).pos.file != p.file ||
+        h.pending_at(i).pos.offset != p.offset)
+      continue;
     LongRecord x;
     if (decode_long_record(h.pending_at(i).bytes.data(), x) && x.unix_minute == minute) r = x;
   }
@@ -232,7 +307,7 @@ LongRecord find_pending(const LongHistory& h, LongTier tier, uint32_t minute) {
 // The firmware's reboot path (long_history.h, seed()): a clean reboot writes the open buckets
 // with close_all(); the new boot reads the current fine and coarse slots back and seeds them.
 TEST(seed_after_a_clean_reboot_keeps_every_minute_once) {
-  std::vector<uint8_t> file = blank_file();
+  MemLong file;
   LongHistory before;
   before.set_clock(kOffset);
   feed(before, 0, 3 * 60000 + 30000);  // minutes 0..2, and 150 reads of minute 3
@@ -246,8 +321,8 @@ TEST(seed_after_a_clean_reboot_keeps_every_minute_once) {
   uint32_t m = 0;
   REQUIRE(after.current_minute(0, m));
   CHECK_EQ(m, kM0 + 3);
-  CHECK(after.seed_slot(LongTier::fine, file.data() + long_offset(LongTier::fine, m)));
-  CHECK(after.seed_slot(LongTier::coarse, file.data() + long_offset(LongTier::coarse, m)));
+  CHECK(after.seed_slot(LongTier::fine, file.slot(LongTier::fine, m)));
+  CHECK(after.seed_slot(LongTier::coarse, file.slot(LongTier::coarse, m)));
   feed(after, 0, 20000);  // the rest of minute 3: 100 reads
   LongRecord r;
   REQUIRE(after.find(LongTier::fine, kM0 + 3, r));
@@ -264,7 +339,7 @@ TEST(seed_after_a_clean_reboot_keeps_every_minute_once) {
   uint32_t sum = 0;
   for (uint32_t k = 0; k < 10; ++k) {
     LongRecord f;
-    REQUIRE(decode_long_record(file.data() + long_offset(LongTier::fine, kM0 + k), f));
+    REQUIRE(decode_long_record(file.slot(LongTier::fine, kM0 + k), f));
     CHECK_EQ(f.unix_minute, kM0 + k);
     sum += f.count;
   }
@@ -274,18 +349,18 @@ TEST(seed_after_a_clean_reboot_keeps_every_minute_once) {
 TEST(seed_after_a_crash_finds_nothing_to_keep) {
   // A crash: close_all did not run, and the 10-min write was not due. The slots hold nothing for
   // the open buckets: one is blank, the other holds the same minute two days ago.
-  std::vector<uint8_t> file = blank_file();
+  MemLong file;
   LongRecord old;
   old.unix_minute = kM0 + 3 - 2880;
   old.count = 5;
   for (auto& f : old.f) f = 99.0f;
-  encode_long_record(old, file.data() + long_offset(LongTier::fine, kM0 + 3));
+  encode_long_record(old, file.slot(LongTier::fine, kM0 + 3));
   LongHistory after;
   after.set_clock(kOffset + 3 * 60000 + 40000);
   uint32_t m = 0;
   REQUIRE(after.current_minute(0, m));
-  after.seed_slot(LongTier::fine, file.data() + long_offset(LongTier::fine, m));  // another minute
-  CHECK(!after.seed_slot(LongTier::coarse, file.data() + long_offset(LongTier::coarse, m)));  // blank
+  after.seed_slot(LongTier::fine, file.slot(LongTier::fine, m));  // another minute
+  CHECK(!after.seed_slot(LongTier::coarse, file.slot(LongTier::coarse, m)));  // blank
   uint8_t damaged[kLongRecordSize];
   encode_long_record(old, damaged);
   damaged[20] ^= 1;
@@ -372,9 +447,9 @@ TEST(tier_selection) {
 }
 
 TEST(reading_back_a_range) {
-  std::vector<uint8_t> file = blank_file();
+  MemLong file;
   char err[160];
-  REQUIRE(decode_long_header(file.data(), file.size(), err, sizeof err));
+  REQUIRE(decode_long_header(file.header.data(), file.header.size(), err, sizeof err));
   LongHistory h;
   h.set_clock(kOffset);
   feed(h, 0, 20 * 60000 + 200);  // minutes 0..19 closed
@@ -384,18 +459,17 @@ TEST(reading_back_a_range) {
   old.unix_minute = kM0 + 25 - 2880;
   old.count = 5;
   for (auto& f : old.f) f = 99.0f;
-  encode_long_record(old, file.data() + long_offset(LongTier::fine, kM0 + 25));
+  encode_long_record(old, file.slot(LongTier::fine, kM0 + 25));
   // A damaged slot.
-  file[long_offset(LongTier::fine, kM0 + 4) + 10] ^= 0xFF;
+  file.slot(LongTier::fine, kM0 + 4)[10] ^= 0xFF;
   feed(h, 20 * 60000 + 200, 21 * 60000 + 30000);  // minute 20 in the queue, 21 open
 
   const int64_t now = kOffset + 21 * 60000 + 30000;
   LongPlan p = plan_long(kOffset, kOffset + 30 * 60000, now, 2000);
   CHECK(p.tier == LongTier::fine);
   CHECK_EQ(p.buckets, 22u);  // up to the current minute
-  MemorySource src(file.data(), file.size());
   LongCursor c;
-  REQUIRE(c.begin(src, &h, p));
+  REQUIRE(c.begin(file, &h, p));
   LongRecord r;
   int k = 0;
   int nulls = 0;
@@ -408,11 +482,13 @@ TEST(reading_back_a_range) {
   CHECK_EQ(k, 22);
   CHECK_EQ(nulls, 1);  // the damaged minute 4
   CHECK_EQ(c.bad_records(), 1u);
+  // Slots 840..859 are in files 10 (..857) and 11: each read once.
+  CHECK_EQ(file.cursor_reads, 2);
 
   // Merged to 5 points: min of minima, max of maxima, weighted means.
   p = plan_long(kOffset, kOffset + 20 * 60000, now, 5);
   CHECK_EQ(p.per_point, 4u);
-  REQUIRE(c.begin(src, nullptr, p));
+  REQUIRE(c.begin(file, nullptr, p));
   REQUIRE(c.next(r));
   CHECK_EQ(r.count, 1200);
   CHECK_NEAR(r.f[kLVMean], 12.0, 1e-6);
@@ -421,11 +497,67 @@ TEST(reading_back_a_range) {
 
   // The slot of minute 25 holds an older minute: no data.
   p = plan_long(kOffset + 25 * 60000, kOffset + 26 * 60000, now + 10 * 60000, 2000);
-  REQUIRE(c.begin(src, nullptr, p));
+  REQUIRE(c.begin(file, nullptr, p));
   REQUIRE(c.next(r));
   CHECK_EQ(r.count, 0);
   CHECK(std::isnan(r.f[kLVMean]));
   CHECK_EQ(c.bad_records(), 0u);  // blank slots and old minutes are not damage
+}
+
+
+// The flush: a minute without any reading leaves a hole in the span, which is read from the file
+// first so the slot keeps what it held; a file that fails keeps its records, the others leave.
+TEST(flush_reads_holes_and_keeps_failed_files) {
+  MemLong files;
+  LongRecord old;
+  old.unix_minute = kM0 + 2 - 2880;  // two days ago, in the slot of minute 2
+  old.count = 7;
+  for (auto& f : old.f) f = 5.0f;
+  encode_long_record(old, files.slot(LongTier::fine, kM0 + 2));
+  LongHistory h;
+  h.set_clock(kOffset);
+  feed(h, 0, 2 * 60000);              // minutes 0, 1
+  feed(h, 3 * 60000, 10 * 60000 + 200);  // no reading in minute 2; minutes 3..9 and the 10-min bucket
+  REQUIRE(h.due());
+  CHECK_EQ(h.pending(), 10u);  // 9 fine, 1 coarse
+  LongFileWrite w[4];
+  REQUIRE(h.plan_flush(w, 4) == 2u);
+  CHECK(w[0].read_first);  // the hole at minute 2
+  CHECK_EQ(w[0].end - w[0].begin, 10u * 52u);
+  files.fail_coarse = true;
+  CHECK(!files.flush(h));
+  CHECK_EQ(files.reads, 1);
+  CHECK_EQ(files.writes, 1);
+  REQUIRE(h.pending() == 1u);  // the coarse record waits for the next flush
+  CHECK(h.pending_at(0).pos.tier == LongTier::coarse);
+  CHECK(h.due());
+  LongRecord r;
+  REQUIRE(decode_long_record(files.slot(LongTier::fine, kM0 + 2), r));
+  CHECK_EQ(r.unix_minute, kM0 + 2 - 2880);  // not overwritten: no data for minute 2
+  REQUIRE(decode_long_record(files.slot(LongTier::fine, kM0 + 3), r));
+  CHECK_EQ(r.count, 300);
+  files.fail_coarse = false;
+  CHECK(files.flush(h));
+  CHECK_EQ(h.pending(), 0u);
+  CHECK(!h.due());
+  REQUIRE(decode_long_record(files.slot(LongTier::coarse, kM0), r));
+  CHECK_EQ(r.count, 9 * 300);
+}
+
+// Two records for one slot in one flush (a clock stepped back): the later one wins.
+TEST(flush_later_record_for_a_slot_wins) {
+  LongHistory h;
+  h.set_clock(kOffset);
+  feed(h, 0, 60000 + 200);  // minute 0 closed, minute 1 open
+  h.set_clock(kOffset - 5 * 60000);  // a correction 5 minutes back: minute 1 becomes minute -4 ...
+  In r = full(20.0f, 2.0f, true);
+  for (int64_t t = 60200; t < 6 * 60000 + 200; t += 200) h.add(t, r.v, r.fresh);  // ... and minute 0 again
+  MemLong files;
+  REQUIRE(files.flush(h));
+  LongRecord x;
+  REQUIRE(decode_long_record(files.slot(LongTier::fine, kM0), x));
+  CHECK_EQ(x.unix_minute, kM0);
+  CHECK_EQ(x.f[kLVMax], 20.0f);  // the later record
 }
 
 TEST(accum_merges_like_history_buckets) {

@@ -3,12 +3,15 @@
    only after a check that passed for exactly these fields (POST /api/run/start). */
 import { useEffect, useState } from 'react';
 import { api, ApiError, errorMessage } from '../../api/client';
-import type { Run, RunCheck, RunRequest } from '../../api/types';
-import { fmtU } from '../../lib/format';
+import type { RecordOptions, Run, RunCheck, RunRequest } from '../../api/types';
+import { fmtU, isNum } from '../../lib/format';
 import { Icon } from '../../lib/icons';
 import { fmtSec, hasNaN } from '../../lib/program';
 import { applyState, selectRun, useApp } from '../../store/app';
 import { loadLast, startChecked } from '../../store/automation';
+import { DEFAULT_CHANNELS, fmtLength, RUN_STEP_S } from '../../lib/recording';
+import { RecordOptionsField } from '../../ui/RecordOptions';
+import { toast } from '../../ui/overlay-store';
 
 /** After a start the run is shown at the top of the screen; on a phone it may be out of view. */
 export function showRun(): void {
@@ -36,6 +39,11 @@ export function CheckView({ c, showProblems = true }: { c: RunCheck; showProblem
       <p className="lead">
         <b>{c.ok ? 'Ready.' : 'Refused.'}</b> {c.message}
       </p>
+      {c.record_note ? (
+        <p className="note warn small" data-testid="run-check-record-note">
+          {c.record_note}
+        </p>
+      ) : null}
       {showProblems && c.problems.length > 1 ? (
         <ul className="checknotes" data-testid="run-check-problems">
           {c.problems.map((p) => (
@@ -67,6 +75,14 @@ export function CheckView({ c, showProblems = true }: { c: RunCheck; showProblem
             <div className="row">
               <span className="k">Points measured</span>
               <span className="v">up to {c.rows_max}</span>
+            </div>
+          ) : null}
+          {isNum(c.record_estimate_s) ? (
+            <div className="row" title="How long a recording at the chosen rate fits into the space for recordings.">
+              <span className="k">Recording</span>
+              <span className={`v${c.record_estimate_s < 600 ? ' warn-text' : ''}`} data-testid="run-check-record">
+                {c.record_estimate_s < 600 ? `room for only ${fmtLength(c.record_estimate_s)}: it starts without one` : `room for ${fmtLength(c.record_estimate_s, true)}`}
+              </span>
             </div>
           ) : null}
         </div>
@@ -108,6 +124,7 @@ export function CheckStart({
   onStarted,
   startLabel = 'Start',
   showProblems = true,
+  recordable = false,
   version = '',
   refresh,
 }: {
@@ -118,6 +135,8 @@ export function CheckStart({
   onStarted?: () => void;
   startLabel?: string;
   showProblems?: boolean;
+  /** offers "Record this run" (off by default) */
+  recordable?: boolean;
   version?: string;
   refresh?: () => Promise<string | null>;
 }) {
@@ -130,8 +149,10 @@ export function CheckStart({
   useEffect(() => {
     if (check && check.ctx !== ctx && check.ctx !== OLD) setCheck({ ...check, ctx: OLD });
   }, [ctx, check]);
-  const nan = req !== null && hasNaN(req);
-  const request = nan ? null : req;
+  const [record, setRecord] = useState<RecordOptions | false>(false);
+  const withRecord = req && recordable ? { ...req, record } : req;
+  const nan = withRecord !== null && hasNaN(withRecord);
+  const request = nan ? null : withRecord;
   const keyOf = (v: string) => (request ? `${JSON.stringify(request)}#${v}` : '');
   const key = keyOf(version);
   const sameFields = check !== null && check.key === key;
@@ -175,6 +196,7 @@ export function CheckStart({
         setCheck(null);
         onStarted?.();
         started(r.run);
+        if (r.record_note) toast(r.record_note, 'warn');
       } else if ('check' in r) take(r.check, key);
       else setError(r.error);
     } finally {
@@ -185,6 +207,7 @@ export function CheckStart({
   return (
     <div className="checkstart" data-testid={testId}>
       {nan ? <p className="note warn small">{NOT_A_NUMBER}</p> : problem ? <p className="note warn small">{problem}</p> : null}
+      {recordable ? <RecordOptionsField value={record} onChange={setRecord} defaults={{ channels: DEFAULT_CHANNELS, step_s: RUN_STEP_S }} label="Record this run" what="the run" serverEstimate={fresh ? (check?.c.record_estimate_s ?? null) : null} testId={`${testId}-record`} /> : null}
       <div className="btnrow">
         <button className="btn" disabled={!request || busy !== null} onClick={() => void doCheck()} data-testid={`${testId}-check`}>
           {busy === 'check' ? 'Checking…' : fresh ? 'Check again' : 'Check'}

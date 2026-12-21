@@ -401,13 +401,15 @@ size_t build_mark_index(ByteSource& marks, uint16_t part, MarkRef* out, size_t m
 // ---- rows of a part ----------------------------------------------------------------------------
 
 bool CsvPartRows::begin(const CsvOptions& o, RecReader& part, int64_t t0_ms, int64_t from_ms, int64_t to_ms,
-                        ByteSource* marks, const MarkRef* refs, size_t ref_count) {
+                        ByteSource* marks, const MarkRef* refs, size_t ref_count, int64_t info_start_unix_ms) {
   state_ = State::done;
   r_ = nullptr;
   if (!part.is_open()) return false;
   o_ = o;
   r_ = &part;
   t0_ = t0_ms;
+  unix0_ = part.header().start_unix_ms != 0 ? part.header().start_unix_ms
+                                            : (info_start_unix_ms > 0 ? info_start_unix_ms : 0);
   from_ = from_ms;
   to_ = to_ms;
   marks_ = marks;
@@ -473,8 +475,8 @@ size_t CsvPartRows::piece(char* out, size_t size) {
   if (state_ == State::row) {
     CsvRowTime t;
     const PartHeader& h = r_->header();
-    t.has_unix = h.start_unix_ms != 0;
-    t.unix_ms = h.start_unix_ms + row_.t_ms;
+    t.has_unix = unix0_ != 0;
+    t.unix_ms = unix0_ + row_.t_ms;
     t.since_start_ms = t0_ + row_.t_ms;
     row_cells(w, o_, h, t, row_.v.data());
     const bool marks = o_.markers && mk_ < row_mk_end_;

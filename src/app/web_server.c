@@ -37,7 +37,8 @@ static const char *TAG = "web";
 // Spare slots (cheap: a pointer each), so a route added in a hurry does not silently 404.
 #define ROUTE_HEADROOM 8
 #define MAX_URI_HANDLERS \
-    (API_SYSTEM_ROUTE_COUNT + API_PSU_ROUTE_COUNT + API_CHARGE_ROUTE_COUNT + API_RUN_ROUTE_COUNT + WEB_OWN_ROUTES + \
+    (API_SYSTEM_ROUTE_COUNT + API_PSU_ROUTE_COUNT + API_CHARGE_ROUTE_COUNT + API_RUN_ROUTE_COUNT + API_REC_ROUTE_COUNT + \
+     WEB_OWN_ROUTES + \
      ROUTE_HEADROOM)
 
 // Backpressure on async WebSocket sends. The sends run on the httpd task, so a dead or slow
@@ -565,6 +566,9 @@ bool web_server_start(void) {
     }
     for (size_t i = 0; i < API_RUN_ROUTE_COUNT; i++) {
         ok += register_route(&API_RUN_ROUTES[i]);
+    }
+    for (size_t i = 0; i < API_REC_ROUTE_COUNT; i++) {
+        ok += register_route(&API_REC_ROUTES[i]);
     }
     static const httpd_uri_t own[WEB_OWN_ROUTES] = {
         {.uri = "/ws", .method = HTTP_GET, .handler = handler_ws, .is_websocket = true},

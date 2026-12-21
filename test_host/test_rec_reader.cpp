@@ -377,15 +377,58 @@ TEST(buckets_kind1_points_and_time_spans) {
   CHECK_NEAR(b.v[0].mean, 8.75, 1e-6);
   CHECK(!c.next(b));
 
-  // A range, and a bad record keeps its place as a point without data.
+  // A range, and a bad record is left out: no point with a made-up time.
   corrupt_record(file, 16, 2);
   MemorySource src2(file.data(), file.size());
   REQUIRE(r.open(src2));
   REQUIRE(c.begin(r, 200, 1100, 2000));
-  CHECK_EQ(c.plan().count, 5u);  // records 1..5 (t 220 .. 1020)
-  int bad = 0;
-  while (c.next(b)) bad += static_cast<int>(b.bad);
-  CHECK_EQ(bad, 1);
+  CHECK_EQ(c.plan().count, 5u);  // records 1..5 (t 220 .. 1020), at most
+  int points = 0;
+  int64_t prev_t = -1;
+  while (c.next(b)) {
+    ++points;
+    CHECK_EQ(b.bad, 0u);
+    CHECK_EQ(b.records, 1u);
+    CHECK(b.t_ms > prev_t);  // every point has its own, later time
+    prev_t = b.t_ms;
+  }
+  CHECK_EQ(points, 4);
+  CHECK_EQ(c.bad_records(), 1u);
+  CHECK(!c.next(b));
+  // Bucketed, the bad record still counts in its bucket.
+  REQUIRE(c.begin(r, 0, BucketCursor::kAll, 4));
+  CHECK(c.plan().bucketed);
+  uint32_t bad = 0;
+  size_t n = 0;
+  while (c.next(b)) {
+    bad += b.bad;
+    ++n;
+  }
+  CHECK_EQ(bad, 1u);
+  CHECK_EQ(n, 4u);  // every bucket a point; one without data is null
+}
+
+// A bad first or last record, and a part of only bad records.
+TEST(buckets_kind1_bad_records_at_the_ends) {
+  std::vector<uint8_t> file = samples::sample_r1();
+  corrupt_record(file, 16, 0);
+  corrupt_record(file, 16, 9);
+  MemorySource src(file.data(), file.size());
+  RecReader r;
+  REQUIRE(r.open(src));
+  BucketCursor c;
+  Bucket b;
+  REQUIRE(c.begin(r, 0, BucketCursor::kAll, 2000));
+  int points = 0;
+  while (c.next(b)) ++points;
+  CHECK_EQ(points, 8);
+  CHECK_EQ(c.bad_records(), 2u);
+  for (int k = 1; k < 9; ++k) corrupt_record(file, 16, static_cast<size_t>(k));
+  MemorySource src2(file.data(), file.size());
+  REQUIRE(r.open(src2));
+  REQUIRE(c.begin(r, 0, BucketCursor::kAll, 2000));
+  CHECK(!c.next(b));
+  CHECK_EQ(c.bad_records(), 10u);
 }
 
 TEST(cover_curve) {

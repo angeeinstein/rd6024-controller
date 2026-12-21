@@ -195,7 +195,7 @@ export function ProgramDetail({ id }: { id: string }) {
         <p className="muted">Loading…</p>
       )}
       <span className="label">Run it</span>
-      <CheckStart request={{ program_id: id }} testId="prog-run" version={version} refresh={() => refreshProgram(id)} />
+      <CheckStart recordable request={{ program_id: id }} testId="prog-run" version={version} refresh={() => refreshProgram(id)} />
     </Card>
   );
 }

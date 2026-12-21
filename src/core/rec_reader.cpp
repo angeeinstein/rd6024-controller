@@ -277,7 +277,6 @@ bool BucketCursor::begin(RecReader& r, int64_t from_ms, int64_t to_ms, size_t ma
   plan_.end = end;
   plan_.t0_ms = from_ms;
   pos_ = first;
-  last_t_ = from_ms;
   const uint64_t n = end - first;
   if (n <= max_points) {
     plan_.count = static_cast<size_t>(n);
@@ -320,18 +319,19 @@ bool BucketCursor::next(Bucket& out) {
     return true;
   }
   if (!plan_.bucketed) {
-    // One point per record; a bad record keeps its place as a point without data.
-    const uint64_t i = pos_++;
-    if (r_->read(i, rec)) {
-      out.t_ms = rec.t_ms;
-      last_t_ = rec.t_ms;
-      out.records = 1;
-      merge(out, acc, rec, n);
-    } else {
-      out.t_ms = last_t_;
-      out.bad = 1;
+    // One point per good record. A bad record has no time of its own, so it is left out (and
+    // counted): the hole shows like a link loss, where clients break the line (api.md).
+    for (;;) {
+      if (pos_ >= plan_.end) {
+        done_ = plan_.count;
+        return false;
+      }
+      if (r_->read(pos_++, rec)) break;
       ++bad_;
     }
+    out.t_ms = rec.t_ms;
+    out.records = 1;
+    merge(out, acc, rec, n);
     finish(out, acc, n);
     ++done_;
     return true;

@@ -6,10 +6,23 @@ turns that section into its notes.
 ## [Unreleased]
 
 ### Added
-- Recording core (`src/core/rec_*`, `long_history`; firmware integration still to come): the
+- Recording in the firmware: named recordings on the controller's flash, started by hand
+  (`/api/recordings/start`) or with a charge (on by default: voltage, current, power and the probe
+  every 10 s) or a run (`record`, off by default). A recording goes on after a restart of the
+  controller as a new part, stops cleanly when the flash is full, and keeps every event as a
+  marker; notes can be added. The Files data, the CSV export (comma, semicolon or tab; UTC, local
+  or seconds; mean or min/mean/max; markers; byte order mark) and the raw part files are
+  streamed. `state.recording` shows the running one.
+- The long history, always on: 2 days of 1-minute and 30 days of 10-minute buckets of the output
+  (`/api/history/long`). It is kept in 94 small files of one flash block each, made at the first
+  boot when the flash has room for them, so each 10-minute update rewrites only the blocks it
+  touches.
+- Recording core (`src/core/rec_*`, `long_history`): the
   file format of named recordings and the long history, the writer that folds readings into
   time steps with gaps, a reader with buckets and statistics, and the CSV export. A new tool,
-  `tools/rec2csv.py`, turns the raw part files into the same CSV on a PC.
+  `tools/rec2csv.py`, turns the raw part files into the same CSV on a PC; it reads the
+  recording's `info.json` next to them for the start time of a part that began before the
+  controller's clock was set.
 - Project plan (`docs/PLAN.md`) and a summary of the RD6024 manual (`docs/hardware/rd6024.md`).
 - Phase 0 tools:
   - `tools/rd_probe.py` identifies any RD60xx; reads and decodes its registers; measures speed;

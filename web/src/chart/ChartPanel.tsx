@@ -1,15 +1,80 @@
 /* The live chart card: which quantities are shown, the time span, back to live, export as CSV
-   or PNG, and full screen. */
+   or PNG, and full screen. With `longRanges` (the Control screen) also "2 days" and "30 days"
+   from the long history (GET /api/history/long): the mean line with the min/max band, missing
+   minutes as gaps. */
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { api, errorMessage } from '../api/client';
 import { fmtLocal } from '../lib/format';
 import { Icon } from '../lib/icons';
+import { longToPoints } from '../lib/longhistory';
 import { useApp } from '../store/app';
-import { toWall } from '../store/clock';
-import { seriesStore } from '../store/series';
+import { devNow, toWall } from '../store/clock';
+import { seriesStore, StaticStore } from '../store/series';
 import { useTheme } from '../store/theme';
 import { toast } from '../ui/overlay-store';
-import { TimeChart, type Marker, type SeriesView } from './TimeChart';
+import { liveSource, TimeChart, type ChartSource, type Marker, type SeriesView } from './TimeChart';
+
+/** The channels the long history keeps (recording.md "Long history"). */
+export const LONG_CHANNELS = ['out1.v', 'out1.i', 'out1.p', 'out1.on', 'temp.int', 'temp.ext'];
+
+export type ChartRange = 'live' | '2d' | '30d';
+const RANGE_DAYS: Record<Exclude<ChartRange, 'live'>, number> = { '2d': 2, '30d': 30 };
+
+/** The long history as a chart source: Unix ms, loaded for the visible range. */
+export class LongSource implements ChartSource {
+  readonly store = new StaticStore();
+  readonly live = false;
+  readonly band = true;
+  readonly maxSpan: number;
+  /** at least 2 buckets: 2 min (fine tier), 20 min (coarse) */
+  readonly minSpan: number;
+  private seq = 0;
+  constructor(
+    readonly days: number,
+    private onStatus: (s: { error: string | null; tier: 'fine' | 'coarse' | null; dt_s: number | null }) => void = () => undefined,
+  ) {
+    this.maxSpan = days * 86400_000;
+    this.minSpan = (days <= 2 ? 2 * 60 : 2 * 600) * 1000;
+  }
+  get version(): number {
+    return this.store.version;
+  }
+  get(k: string) {
+    return this.store.get(k);
+  }
+  now(): number {
+    // the controller's clock (its wall time now)
+    return toWall(devNow());
+  }
+  min(): number {
+    return this.now() - this.maxSpan;
+  }
+  wall(t: number): number {
+    return t;
+  }
+  gapMs(): null {
+    return null;
+  }
+  /** The buckets for [t0, t1] (Unix ms), about `px` of them. */
+  async load(t0: number, t1: number, px: number): Promise<void> {
+    const id = ++this.seq;
+    // a minute inside the range, so that the clocks' small difference never asks the 2-day range
+    // from the coarse tier
+    const a = Math.max(this.min() + 60_000, t0);
+    const b = Math.min(this.now(), t1);
+    // a view panned past the edges asks only what is there, never a range that ends before it starts
+    if (!(b > a)) return;
+    try {
+      const h = await api.historyLong(new Date(a).toISOString(), new Date(b).toISOString(), Math.min(2000, Math.max(100, px)));
+      if (id !== this.seq) return;
+      const pts = longToPoints(h);
+      for (const c of LONG_CHANNELS) this.store.set(c, pts[c] ?? { t: [], lo: [], hi: [], mid: [] });
+      this.onStatus({ error: null, tier: h.tier, dt_s: h.dt_s });
+    } catch (e) {
+      if (id === this.seq) this.onStatus({ error: errorMessage(e), tier: null, dt_s: null });
+    }
+  }
+}
 
 export const CHART_SERIES: (SeriesView & { on: boolean })[] = [
   { key: 'out1.v', label: 'Voltage', unit: 'V', digits: 2, color: '--c-v', on: true },
@@ -51,7 +116,7 @@ function loadOlder(t0: number, pixels: number, keys: string[]): void {
     });
 }
 
-export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
+export function ChartPanel({ title = 'Live chart', longRanges = false }: { title?: string; longRanges?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const chart = useRef<TimeChart | null>(null);
   const [on, setOn] = useState(() => CHART_SERIES.filter((s) => s.on).map((s) => s.key));
@@ -59,33 +124,46 @@ export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
   const [live, setLive] = useState(true);
   const [full, setFull] = useState(false);
   const [menu, setMenu] = useState(false);
+  const [range, setRange] = useState<ChartRange>('live');
+  const [longStatus, setLongStatus] = useState<{ error: string | null; tier: 'fine' | 'coarse' | null; dt_s: number | null }>({ error: null, tier: null, dt_s: null });
+  const longError = longStatus.error;
   const theme = useTheme((s) => s.resolved);
+  const shown = (keys: string[]) => CHART_SERIES.filter((s) => keys.includes(s.key) && (range === 'live' || LONG_CHANNELS.includes(s.key)));
 
   useEffect(() => {
     const cv = ref.current!;
+    const src: ChartSource = range === 'live' ? liveSource : new LongSource(RANGE_DAYS[range], setLongStatus);
+    const long = src instanceof LongSource ? src : null;
+    setLongStatus({ error: null, tier: null, dt_s: null });
+    // back to Live: it follows the newest data again
+    if (!long) setLive(true);
     const c = new TimeChart(cv, {
-      series: CHART_SERIES.filter((s) => on.includes(s.key)),
-      span,
+      series: shown(on),
+      span: range === 'live' ? span : undefined,
+      source: src,
       onView: (x) => {
         setLive(x.live);
-        setSpan(x.span);
+        if (range === 'live') setSpan(x.span);
       },
       markers: (t0, t1): Marker[] =>
-        useApp
-          .getState()
-          // warnings and alarms only: info events (output on, CC) would crowd the chart
-          .events.filter((e) => e.level !== 'info' && e.t_ms >= t0 && e.t_ms <= t1)
-          .map((e) => ({ t: e.t_ms, text: e.text, color: LEVEL_COLOR[e.level] ?? '--accent' })),
-      needData: (t0, _t1, px) => loadOlder(t0, px, CHART_SERIES.map((s) => s.key)),
+        range !== 'live'
+          ? []
+          : useApp
+              .getState()
+              // warnings and alarms only: info events (output on, CC) would crowd the chart
+              .events.filter((e) => e.level !== 'info' && e.t_ms >= t0 && e.t_ms <= t1)
+              .map((e) => ({ t: e.t_ms, text: e.text, color: LEVEL_COLOR[e.level] ?? '--accent' })),
+      needData: (t0, t1, px) => (long ? void long.load(t0, t1, px) : loadOlder(t0, px, CHART_SERIES.map((s) => s.key))),
     });
     chart.current = c;
+    if (long) void long.load(c.start(), c.end(), Math.max(300, cv.clientWidth));
     return () => c.destroy();
-    // the chart is made once; series and span changes go through its methods
-  }, []);
+    // the chart is made per range; series and span changes go through its methods
+  }, [range]);
 
   useEffect(() => {
-    chart.current?.setSeries(CHART_SERIES.filter((s) => on.includes(s.key)));
-  }, [on]);
+    chart.current?.setSeries(shown(on));
+  }, [on, range]);
 
   useEffect(() => {
     // colours come from CSS variables: read them again after the theme changed
@@ -119,10 +197,10 @@ export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
     if (!c) return;
     const t0 = c.start();
     const t1 = c.end();
-    const shown = CHART_SERIES.filter((s) => on.includes(s.key));
+    const shownS = shown(on);
     const times = new Set<number>();
-    for (const s of shown) {
-      const d = seriesStore.get(s.key);
+    for (const s of shownS) {
+      const d = c.src.get(s.key);
       for (let i = d.lower(t0); i < d.n && d.t[i] <= t1; i++) times.add(d.t[i]);
     }
     const ts = [...times].sort((a, b) => a - b);
@@ -130,17 +208,20 @@ export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
       toast('There is no data in the visible time range to export.', 'warn');
       return;
     }
-    const head = ['time_utc', 't_ms', ...shown.map((s) => `${s.key} [${s.unit}]`)];
+    // the live chart's times are the device's ms since boot (t_ms); the long history's are wall
+    // times already (UTC only)
+    const live = c.src.live;
+    const head = ['time_utc', ...(live ? ['t_ms'] : []), ...shownS.map((s) => `${s.key} [${s.unit}]`)];
     const lines = [head.join(',')];
     for (const t of ts) {
-      const row = [new Date(toWall(t)).toISOString(), String(Math.round(t))];
-      for (const s of shown) {
-        const v = seriesStore.get(s.key).valueAt(t, 1);
+      const row = [new Date(c.src.wall(t) ?? toWall(t)).toISOString(), ...(live ? [String(Math.round(t))] : [])];
+      for (const s of shownS) {
+        const v = c.src.get(s.key).valueAt(t, 1);
         row.push(Number.isFinite(v) ? v.toFixed(s.digits + 1) : '');
       }
       lines.push(row.join(','));
     }
-    download(new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv' }), `rd6024_${fileStamp(toWall(t0))}.csv`);
+    download(new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv' }), `rd6024_${fileStamp(c.src.wall(t0) ?? toWall(t0))}.csv`);
   };
 
   const exportPng = () => {
@@ -148,7 +229,7 @@ export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
     const c = chart.current;
     if (!c) return;
     c.toBlob().then(
-      (b) => (b ? download(b, `rd6024_${fileStamp(toWall(c.start()))}.png`) : toast('The picture could not be made.', 'err')),
+      (b) => (b ? download(b, `rd6024_${fileStamp(c.src.wall(c.start()) ?? toWall(c.start()))}.png`) : toast('The picture could not be made.', 'err')),
       (e: unknown) => toast(errorMessage(e), 'err'),
     );
   };
@@ -156,9 +237,13 @@ export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
   return (
     <section className={`card chartcard${full ? ' fullscreen' : ''}`} data-testid="chart">
       <h2>
-        {title}
+        {range === 'live' ? title : 'Long history'}
         <span className="sp" />
-        {!live ? (
+        {range !== 'live' ? (
+          <button className="btn sm" onClick={() => chart.current?.goLive()} data-testid="chart-all" title="Show the whole range again">
+            Show all
+          </button>
+        ) : !live ? (
           <button className="btn sm pri" onClick={() => chart.current?.goLive()} data-testid="chart-live">
             <Icon name="live" /> Back to live
           </button>
@@ -190,27 +275,51 @@ export function ChartPanel({ title = 'Live chart' }: { title?: string }) {
           ) : null}
         </span>
       </h2>
+      {longRanges ? (
+        <div className="seg chart-range" role="group" aria-label="Range" data-testid="chart-range">
+          {(
+            [
+              ['live', 'Live'],
+              ['2d', '2 days'],
+              ['30d', '30 days'],
+            ] as [ChartRange, string][]
+          ).map(([r, l]) => (
+            <button key={r} className={range === r ? 'on' : ''} aria-pressed={range === r} onClick={() => setRange(r)} data-testid={`chart-range-${r}`}>
+              {l}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {range !== 'live' ? (
+        <p className={`small ${longError ? 'note warn' : 'muted'}`} data-testid="chart-long-note">
+          {longError
+            ? `The long history cannot be shown: ${longError}`
+            : `From the long history${longStatus.tier ? ` (its ${longStatus.tier === 'fine' ? '1-minute' : '10-minute'} tier)` : ''}: ${longStatus.dt_s ? `one point every ${longStatus.dt_s < 120 ? `${longStatus.dt_s} s` : `${Math.round(longStatus.dt_s / 60)} min`}` : '…'}, the mean as the line and the lowest to highest as the band. Times without data are gaps.`}
+        </p>
+      ) : null}
       <div className="chart-tools">
         <div className="chips" role="group" aria-label="Quantities shown">
-          {CHART_SERIES.map((s) => (
+          {CHART_SERIES.filter((s) => range === 'live' || LONG_CHANNELS.includes(s.key)).map((s) => (
             <button key={s.key} className={`chip${on.includes(s.key) ? ' on' : ''}`} style={{ '--q': `var(${s.color})` } as CSSProperties} aria-pressed={on.includes(s.key)} onClick={() => toggle(s.key)}>
               <i className={s.dashed ? 'dashed' : ''} />
               {s.label}
             </button>
           ))}
         </div>
-        <div className="seg" role="group" aria-label="Time span">
-          {SPANS.map(([l, ms]) => (
-            <button key={ms} className={Math.abs(span - ms) < 1000 ? 'on' : ''} onClick={() => chart.current?.setSpan(ms)}>
-              {l}
-            </button>
-          ))}
-        </div>
+        {range === 'live' ? (
+          <div className="seg" role="group" aria-label="Time span">
+            {SPANS.map(([l, ms]) => (
+              <button key={ms} className={Math.abs(span - ms) < 1000 ? 'on' : ''} onClick={() => chart.current?.setSpan(ms)}>
+                {l}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
       <div className="plot">
         <canvas ref={ref} aria-label="Chart of the output over time. Drag sideways to move in time, pinch or scroll to zoom, double-tap to go back to live." role="img" />
       </div>
-      <div className="chart-hint muted small">Drag to look back · pinch or scroll to zoom · double-tap for live</div>
+      <div className="chart-hint muted small">{range === 'live' ? 'Drag to look back · pinch or scroll to zoom · double-tap for live' : 'Drag to move · pinch or scroll to zoom · double-tap to show all'}</div>
     </section>
   );
 }

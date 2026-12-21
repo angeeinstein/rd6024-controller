@@ -18,9 +18,13 @@ function watchErrors(page: Page, allowStatus: number[] = []): string[] {
   const errors: string[] = [];
   page.on('console', (m: ConsoleMessage) => {
     if (m.type() !== 'error') return;
-    const st = /status of (\d{3})/.exec(m.text());
-    if (st && allowStatus.includes(Number(st[1]))) return;
+    // a failed request is reported by the response listener below, with its method and URL
+    if (/status of \d{3}/.test(m.text())) return;
     errors.push(`console: ${m.text()}`);
+  });
+  page.on('response', (r) => {
+    if (r.status() >= 400 && !allowStatus.includes(r.status()))
+      errors.push(`HTTP ${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}`);
   });
   page.on('pageerror', (e) => errors.push(`exception: ${e.message}`));
   return errors;

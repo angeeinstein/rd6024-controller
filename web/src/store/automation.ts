@@ -122,7 +122,7 @@ export function retryDelayMs(attempt: number): number {
 export const REFRESH_FAILED = 'Could not read the program again: check it again.';
 export const PROGRAM_CHANGED = 'The program changed since the check (edited or saved meanwhile): check it again.';
 
-export type StartOutcome = { run: Run } | { error: string } | { check: RunCheck };
+export type StartOutcome = { run: Run; recording?: string | null; record_note?: string | null } | { error: string } | { check: RunCheck };
 
 /**
  * Starts a run after a check that passed. For a saved program: the program is read again first,
@@ -138,11 +138,11 @@ export async function startChecked(request: RunRequest, passed: RunCheck, versio
       if (v === null) return { error: REFRESH_FAILED };
       if (v !== version) return { error: PROGRAM_CHANGED };
     }
-    if (passed.revision) body = { program_id: request.program_id, revision: passed.revision };
+    if (passed.revision) body = { ...request, revision: passed.revision };
   }
   try {
     const r = await api.runStart(body);
-    return { run: r.run };
+    return { run: r.run, recording: r.recording ?? null, record_note: r.record_note ?? null };
   } catch (e) {
     const c = e instanceof ApiError && e.data && typeof e.data === 'object' ? (e.data as { check?: RunCheck }).check : undefined;
     if (!c) return { error: errorMessage(e) };

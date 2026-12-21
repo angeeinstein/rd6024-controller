@@ -513,7 +513,7 @@ is in `docs/spec/recording-format.md`.
 | `POST /api/recordings/<id>/markers` | `{"text", "t_s"?}` | 200; without `t_s` only while it is recording (409 otherwise); 409 at 1,000 markers; 422 for an empty text or one above 214 bytes |
 | `GET /api/recordings/<id>/csv?delimiter&decimal&time&tz_offset_min&values&markers&bom&from_s&to_s` | | `text/csv`, streamed, with `Content-Disposition: attachment; filename="<name>_<YYYY-MM-DD_HHMMSS>.csv"`; 422 for a choice not in the list, or `decimal=comma` with `delimiter=comma` |
 | `GET /api/recordings/<id>/parts/<k>.rec` | | the raw part file (`application/octet-stream`); 404 |
-| `GET /api/history/long?from_utc&to_utc&max_points=2000` | | the long history (below); 409 "The clock is not set." when it is not |
+| `GET /api/history/long?from_utc&to_utc&max_points=2000` | | the long history (below); 409 "The clock is not set." when it is not; 503 with a sentence while its files are not made (too little free space at the start) |
 
 `<recording request>`:
 ```json
@@ -521,7 +521,9 @@ is in `docs/spec/recording-format.md`.
  "max_duration_s": null}
 ```
 - `step_s` is `0` for "every reading", or one of 1, 2, 5, 10, 30, 60.
-- `name`: `null` or missing gives the default (`recording.md`).
+- `name`: `null` or missing gives the default (`recording.md`). The default name is
+  "Recording YYYY-MM-DD HH:MM" in UTC ("Recording <n>" without a clock); a charge's or run's
+  recording is "<battery or program name>, YYYY-MM-DD HH:MM", shortened to 48 characters.
 
 `<recording>`:
 ```json
@@ -533,7 +535,7 @@ is in `docs/spec/recording-format.md`.
  "text": "Recording: 3 h 12 min, 585 KB.", "max_duration_s": null,
  "left_s": 23400 | null, "cover": [12.0, 12.1, ...]}
 ```
-- `channels` are `<channel>` objects as in the WS `hello`.
+- `channels` are `<channel>` objects as in the WS `snapshot` (`{name, unit, label}`).
 - `duration_s` is the sum of the parts' lengths. Restart gaps do not count.
 - `left_s` is only set while recording: the time left at this rate in the space for recordings
   (`null` once the recording is done).
@@ -541,9 +543,12 @@ is in `docs/spec/recording-format.md`.
   gaps.
 
 `<space>`:
-`{"total": 1900544, "used": 712000, "reserve": 262144, "free_for_recordings": 926400, "long_history": 374912}`.
+`{"total": 1900544, "used": 712000, "reserve": 262144, "free_for_recordings": 926400, "long_history": 385024}`.
 The UI estimates a recording's length from it: records per second × record size
-(`recording-format.md`).
+(`recording-format.md`). `total`, `used` and `free_for_recordings` are null until the controller
+has measured the flash, a few seconds after the boot. `long_history` is the flash the long
+history's files take: 94 blocks of 4 KB (385,024 B) once they are made, less or 0 while they are not
+(`recording.md` "Long history").
 
 **Chart data:** `GET /api/recordings/<id>/data`.
 - `from_s` and `to_s` count from the recording's start, as `t_s` does. The default is all.
@@ -554,14 +559,24 @@ The UI estimates a recording's length from it: records per second × record size
             "bucketed": false, "ch": {"out1.v": {"min": [...], "max": [...], "mean": [...]}}}],
  "markers": [...]}
 ```
-- **Each part** has its own `t0_s`. With the clock set it is placed by its real start, with the
-  restart gap in between; without a clock it follows the previous part with no gap, and
-  `start_utc` is `null`.
+- **Each part is placed on the recording's time line:** with the clock set by its real start,
+  with the restart gap in between; without a clock it follows the previous part with no gap, and
+  `start_utc` is `null`. Only the parts that overlap the asked range are sent.
+- **`t0_s`** is the time of the part's first point in this answer, on that time line: the part's
+  start when the range includes it. Point (or bucket) i is at `t0_s + i × dt_s`.
 - **Buckets:** with more points than `max_points`, buckets of several records are sent
   (`bucketed: true`, `dt_s` the bucket length). Clients draw each bucket at its middle.
 - **"Every reading" recordings** send `"t": [...]` (seconds from `t0_s`) and `"v": [...]` per
-  channel while not bucketed, and `min`/`max`/`mean` once they are.
-- Gaps and bad records are `null`.
+  channel while not bucketed. Once bucketed they send buckets of equal time like the others
+  (`t0_s + i × dt_s`, `min`/`max`/`mean`), and a bucket without readings is `null`.
+- Gaps and bad records are `null`. In an unbucketed "every reading" part, records that cannot be
+  read are left out; clients break the line wherever two points are more than 1 s apart.
+- `dt_s` is `null` for an "every reading" part that is not bucketed (its points carry `t`).
+  `max_points` is at most 5,000.
+- Markers: `level` is `"info"`, `"warning"` or `"alarm"`; the recorder's own markers are named
+  `recording_resumed` (after a restart) and `recording_part` (a new part after 49.7 days).
+- Every recording endpoint answers 503 with a sentence while the file system is not available.
+  Unknown keys in a `<recording request>` or a `record` object answer 422.
 
 **Long history:** `GET /api/history/long`.
 - The default is the last 2 days.
@@ -586,7 +601,10 @@ minimum of the minima, the maximum of the maxima, and the mean weighted by the s
 - `<run request>` takes `"record"` next to its one key: `false` (the default) or the same object.
 - The start answer carries `"recording": "r13" | null` and, when no recording could start, a
   `"record_note"` sentence.
-- The check carries `"record_estimate_s"`: the length the space allows at this rate.
+- The check carries `"record_estimate_s"`: the length the space allows at this rate, and
+  `"record_note"`: a sentence when that is less than 10 minutes ("There is room for only 8 min
+  of recording; the charge starts without one.") or when a recording is already running, else
+  `null`.
 
 **Events:**
 

@@ -260,4 +260,33 @@ class SeriesStore {
 }
 
 export const seriesStore = new SeriesStore();
+
+/** Series that are replaced as a whole (a recording's or the long history's points for the visible
+    range), for a chart that does not show the live data. */
+export class StaticStore {
+  private map = new Map<string, Series>();
+  version = 0;
+
+  get(key: string): Series {
+    let s = this.map.get(key);
+    if (!s) {
+      s = new Series();
+      this.map.set(key, s);
+    }
+    return s;
+  }
+
+  /** Replaces a series by these points (sorted by time; NaN breaks the line). */
+  set(key: string, p: { t: number[]; lo: number[]; hi: number[]; mid: number[] }): void {
+    const s = this.get(key);
+    s.clear();
+    s.merge(p.t, p.lo, p.hi, p.mid, 0);
+    this.version++;
+  }
+
+  clear(): void {
+    for (const s of this.map.values()) s.clear();
+    this.version++;
+  }
+}
 export type { SeriesStore };

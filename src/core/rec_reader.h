@@ -132,7 +132,7 @@ struct BucketPlan {
   uint64_t first = 0;     // first record index
   uint64_t end = 0;       // one past the last
   size_t per_bucket = 1;  // kind 2: records per bucket
-  size_t count = 0;       // number of buckets (points)
+  size_t count = 0;       // number of buckets (points); kind 1 not bucketed: at most (bad records are left out)
   bool bucketed = false;  // false: every record is a point of its own
 };
 
@@ -144,7 +144,10 @@ struct Bucket {
   std::array<StepValue, kMaxChannels> v{};
 };
 
-// Iterates the points of [from_ms, to_ms) for at most max_points points.
+// Iterates the points of [from_ms, to_ms) for at most max_points points. Kind 1 not bucketed:
+// one point per good record; a bad record is left out (counted in bad_records()), since it has no
+// time of its own. Bucketed (both kinds) and kind 2: a bad record counts in its bucket (Bucket::bad)
+// and a bucket without data is a point with count 0 (null).
 //   BucketCursor c; c.begin(reader, from, to, 2000);  c.plan() ...;  while (c.next(b)) ...
 // Use to_ms = kAll for "to the end".
 class BucketCursor {
@@ -161,7 +164,6 @@ class BucketCursor {
   size_t done_ = 0;     // buckets returned
   uint64_t pos_ = 0;    // next record index
   uint64_t bad_ = 0;
-  int64_t last_t_ = 0;  // kind 1, not bucketed: the time given to a bad record
   // Kind 1 bucketed: a record read ahead that belongs to a later bucket.
   bool have_ahead_ = false;
   Record ahead_;

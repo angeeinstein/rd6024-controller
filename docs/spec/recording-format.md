@@ -31,11 +31,20 @@ change). The reader of record is [`tools/rec2csv.py`](../../tools/rec2csv.py).
  "state": "recording|done", "end": null | "stopped" | "session_ended" | "full" | "max_duration" | "error" | "parts",
  "end_text": null, "ended_unix_ms": null,
  "parts": [{"k": 1, "start_unix_ms": 1766239380000, "start_boot_ms": 52000}],
- "dropped_readings": 0}
+ "dropped_readings": 0, "markers_dropped": 0}
 ```
 
 - `step_ms` is 0 for "every reading".
+- `dropped_readings`: readings lost because the recorder's ring was full, or late ones.
+  `markers_dropped`: events after 1,000 markers, counted but not stored. Both are written with the
+  rest of the file (at the start, a new part and the end), so a running recording's counts on the
+  flash lag behind; the API shows the live ones.
+- A reader takes a missing field as its default (0, `null`).
 - `*_unix_ms` is 0 when the controller's clock was not set.
+- `parts[].start_unix_ms`: a part that began before the clock was set (the clock comes a few
+  seconds after a restart) gets its start here once the clock is known; its part header keeps 0.
+  **When the part header's `start_unix_ms` is 0, this value wins**: readers place the part and
+  give its rows a UTC time from it. When the header has a time, the header's is used.
 - The file is replaced as a whole (a temporary file, then a rename), never edited in place.
 
 ## `p<k>.rec`: header
@@ -52,7 +61,7 @@ change). The reader of record is [`tools/rec2csv.py`](../../tools/rec2csv.py).
 | 15 | u8 | channel count n, 1–14 |
 | 16 | u32 | time step in ms (kind 2); 0 for kind 1 |
 | 20 | u32 | part number k, from 1 |
-| 24 | i64 | `start_unix_ms`: wall-clock time of the part's time 0; 0 = clock not set |
+| 24 | i64 | `start_unix_ms`: wall-clock time of the part's time 0; 0 = clock not set (then `info.json`'s `parts[].start_unix_ms` gives it, when known) |
 | 32 | i64 | `start_boot_ms`: the controller's ms since boot at the part's time 0 |
 | 40 | 8 bytes | recording id, for example `r12` |
 | 48 | 64 bytes | name (cut at a character boundary; `info.json` has the whole name) |
@@ -119,12 +128,27 @@ Records of 256 bytes, append-only. A whole event fits: the controller's event na
 | 40 | 214 bytes | text; a note is at most 214 bytes (the API refuses longer ones) |
 | 254 | u16 | CRC-16, as above, over bytes 0–253 |
 
-## The long history, `/data/hist/long.bin`
+## The long history, `/data/hist/`
 
-A fixed-size file of 374,912 bytes, made once and filled with zeros. A slot never written fails
-its CRC and reads as no data, not as damage.
+The long history is 94 files of fixed size, made once at the first start and filled with zeros. A
+slot never written fails its CRC and reads as no data, not as damage.
 
-**Header:** 512 bytes.
+| File | Size | What |
+|---|---|---|
+| `header.bin` | 512 B | the header (below) |
+| `fine_00.bin` … `fine_36.bin` | 4,056 B each; `fine_36.bin` 3,744 B | the fine tier: 2,880 slots of 1 min |
+| `coarse_00.bin` … `coarse_55.bin` | 4,056 B each; `coarse_55.bin` 1,560 B | the coarse tier: 4,320 slots of 10 min |
+
+Together they hold 374,912 bytes. On the flash each takes at most one 4 KB block: 94 blocks,
+385,024 B (the space the controller counts for it).
+
+**Why one file per 78 slots:** LittleFS writes a changed file to new blocks: a write in the middle of
+a file copies everything after it. A file of 78 records × 52 B = 4,056 B fits in one 4 KB block, so
+the 10-minute update of a slot rewrites one block and nothing else. One fixed file of 375 KB would
+have its rest copied at every update: thousands of block erases a day, and about 375 KB of free
+space for each copy.
+
+**Header** (`header.bin`): 512 bytes.
 
 | Offset | Type | Field |
 |---|---|---|
@@ -137,12 +161,15 @@ its CRC and reads as no data, not as damage.
 | 20 | u32 | fine tier: bucket in minutes, 1 |
 | 24 | u32 | coarse tier: record count, 4,320 |
 | 28 | u32 | coarse tier: bucket in minutes, 10 |
-| 32 | 476 bytes | reserved, 0 |
+| 32 | u32 | slots per file, 78 |
+| 36 | 472 bytes | reserved, 0 |
 | 508 | u32 | CRC-32 of bytes 0–507 |
 
-**Records:** the fine tier's records follow the header, then the coarse tier's. A bucket that
-starts at Unix minute m is in slot `(m / bucket) % count` of its tier. A reader takes the slot only
-when its `unix_minute` equals m and its CRC is good. Anything else is no data for that time.
+**Records:** a bucket that starts at Unix minute m is in slot `s = (m / bucket) % count` of its
+tier. Slot s is in the tier's file number `s / 78` (two digits, from `00`), at byte
+`(s % 78) × 52`; the last file of a tier holds the rest (fine 72 slots, coarse 30). A reader takes
+the slot only when its `unix_minute` equals m and its CRC is good. Anything else is no data for that
+time.
 
 | Offset | Type | Field |
 |---|---|---|

@@ -6,7 +6,7 @@ import { api, errorMessage } from '../api/client';
 import type { DevEvent, Owner, PsuLink } from '../api/types';
 import { fmtUtcClock, rssiBars } from '../lib/format';
 import { Icon } from '../lib/icons';
-import { selectCharge, selectRun, useApp } from '../store/app';
+import { isStale, selectCharge, selectRecording, selectRun, useApp } from '../store/app';
 import { sendStop } from '../store/live';
 import { navigate, useRoute } from '../store/route';
 import { setTheme, useTheme } from '../store/theme';
@@ -111,6 +111,7 @@ export function StatusBar() {
       ) : owner !== 'manual' ? (
         <span className="pill acc owner">{OWNER_TEXT[owner]}</span>
       ) : null}
+      <RecChip />
       <QuickMenu />
       <StopButton />
     </div>
@@ -163,6 +164,45 @@ function RunPill() {
     <button className="pill acc chg owner" onClick={() => navigate({ tab: 'automation' })} title={o?.title} data-testid="run-chip">
       <Icon name="automation" size={15} />
       <span>{o?.line ?? OWNER_TEXT.sequence}</span>
+    </button>
+  );
+}
+
+/** "1:02:03" or "12:34" for the time a recording has run. */
+export function fmtClock(s: number): string {
+  const t = Math.max(0, Math.floor(s));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const ss = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+
+/** A recording runs: its time; a tap opens the Files screen. On a phone a line under the status
+    bar instead (RecBanner), so STOP keeps its room. */
+function RecChip() {
+  const r = useApp(selectRecording);
+  const stale = useApp(isStale);
+  if (!r) return null;
+  return (
+    <button className={`pill rec chg owner${stale ? ' stale' : ''}`} onClick={() => navigate({ tab: 'files' })} title={`Recording “${r.name}”: ${fmtClock(r.elapsed_s)} so far. Tap for the Files screen.`} data-testid="rec-chip">
+      <i className="recdot" aria-hidden="true" />
+      <span>REC {fmtClock(r.elapsed_s)}</span>
+    </button>
+  );
+}
+
+/** On a phone: the running recording as a line under the status bar (not on the Files screen). */
+function RecBanner() {
+  const r = useApp(selectRecording);
+  const stale = useApp(isStale);
+  const tab = useRoute((s) => s.tab);
+  if (!r || tab === 'files') return null;
+  return (
+    <button className={`banner live ownerbar recbar${stale ? ' stale' : ''}`} onClick={() => navigate({ tab: 'files' })} data-testid="rec-banner">
+      <i className="recdot" aria-hidden="true" />
+      <b>Recording · {fmtClock(r.elapsed_s)}</b>
+      <span className="muted lr-main">{r.name}</span>
+      <span className="chev">›</span>
     </button>
   );
 }
@@ -324,6 +364,7 @@ export function Banners() {
   return (
     <div className="banners">
       <OwnerBanner />
+      <RecBanner />
       {status && !online ? (
         <div className="banner bad" role="alert" data-testid="banner-offline">
           <b>No connection to the controller.</b> The values shown are the last ones received. Check the Wi-Fi; the page reconnects by itself.

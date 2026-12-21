@@ -12,9 +12,9 @@ import { toast } from './ui/overlay-store';
 import { ControlView } from './views/Control';
 
 const SettingsView = lazy(() => import('./views/settings/Settings'));
-const PlaceholderView = lazy(() => import('./views/Placeholder'));
 const BatteryView = lazy(() => import('./views/battery/Battery'));
 const AutomationView = lazy(() => import('./views/automation/Automation'));
+const FilesView = lazy(() => import('./views/files/Files'));
 
 const TAB_INFO: Record<Tab, { label: string; icon: IconName }> = {
   control: { label: 'Control', icon: 'control' },
@@ -45,7 +45,8 @@ function Screen() {
   if (tab === 'settings') return <SettingsView />;
   if (tab === 'battery') return <BatteryView />;
   if (tab === 'automation') return <AutomationView />;
-  return <PlaceholderView tab={tab} />;
+  if (tab === 'files') return <FilesView />;
+  return null;
 }
 
 export function App() {

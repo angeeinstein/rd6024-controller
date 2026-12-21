@@ -85,27 +85,54 @@ const char *fs_unavailable_text(void) {
            "changed. Charging still works.";
 }
 
+// On failure errno holds the reason of the first step that failed (ENOSPC, EIO, ...), for
+// callers that report it.
 bool fs_write_atomic(const char *path, const void *data, size_t len) {
     if (!s_ready) {
+        errno = ENODEV;
         return false;
     }
     char tmp[96];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
+        errno = ENAMETOOLONG;
         return false;
     }
     FILE *f = fopen(tmp, "wb");
     if (f == NULL) {
-        ESP_LOGW(TAG, "cannot write %s (errno %d)", tmp, errno);
+        const int e = errno;
+        ESP_LOGW(TAG, "cannot write %s (errno %d)", tmp, e);
+        errno = e;
         return false;
     }
+    int e = 0;
     bool ok = fwrite(data, 1, len, f) == len;
-    ok = fflush(f) == 0 && ok;
-    ok = fsync(fileno(f)) == 0 && ok;
-    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        e = errno;
+    }
+    if (fflush(f) != 0 && ok) {
+        ok = false;
+        e = errno;
+    }
+    if (fsync(fileno(f)) != 0 && ok) {
+        ok = false;
+        e = errno;
+    }
+    if (fclose(f) != 0 && ok) {
+        ok = false;
+        e = errno;
+    }
     // LittleFS's rename replaces the target atomically.
-    if (!ok || rename(tmp, path) != 0) {
-        ESP_LOGW(TAG, "writing %s failed (errno %d)", path, errno);
+    if (ok && rename(tmp, path) != 0) {
+        ok = false;
+        e = errno;
+    }
+    if (!ok) {
+        if (e == 0) {
+            e = EIO;
+        }
+        ESP_LOGW(TAG, "writing %s failed (errno %d)", path, e);
         unlink(tmp);
+        errno = e;
         return false;
     }
     return true;

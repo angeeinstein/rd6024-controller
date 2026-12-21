@@ -350,7 +350,7 @@ TEST(file_crc32_is_the_ieee_crc) {
 }
 
 TEST(long_history_layout) {
-  CHECK_EQ(kLongFileSize, 374912u);
+  CHECK_EQ(kLongDataBytes, 374912u);
   uint8_t h[kLongHeaderSize];
   encode_long_header(h);
   CHECK(std::memcmp(h, "RDCLHI\r\n", 8) == 0);
@@ -362,8 +362,9 @@ TEST(long_history_layout) {
   CHECK_EQ(u32_at(h + 20), 1u);
   CHECK_EQ(u32_at(h + 24), 4320u);
   CHECK_EQ(u32_at(h + 28), 10u);
-  CHECK(all_zero(h + 32, 476));
-  CHECK_EQ(u32_at(h + 508), 0x373B82DAu);
+  CHECK_EQ(u32_at(h + 32), 78u);  // slots per tier file
+  CHECK(all_zero(h + 36, 472));
+  CHECK_EQ(u32_at(h + 508), 0xBF154BDFu);
   char err[160];
   CHECK(decode_long_header(h, sizeof h, err, sizeof err));
   h[8] = 3;
@@ -399,8 +400,57 @@ TEST(long_history_slots_wrap) {
   CHECK_EQ(long_slot(LongTier::fine, 29437323), 29437323u % 2880);
   CHECK_EQ(long_slot(LongTier::coarse, 29437320), (29437320u / 10) % 4320);
   CHECK_EQ(long_slot(LongTier::coarse, 43200), 0u);  // 30 days of 10 min
-  CHECK_EQ(long_offset(LongTier::fine, 0), 512u);
-  CHECK_EQ(long_offset(LongTier::fine, 2879), 512u + 2879u * 52u);
-  CHECK_EQ(long_offset(LongTier::coarse, 0), 512u + 2880u * 52u);
-  CHECK_EQ(long_offset(LongTier::coarse, 43190) + 52u, static_cast<uint32_t>(kLongFileSize));  // the last slot
+}
+
+// Slot s is in file s / 78 at byte (s % 78) x 52; the last file of a tier holds the remainder.
+TEST(long_history_files_and_offsets) {
+  CHECK_EQ(long_files(LongTier::fine), 37u);
+  CHECK_EQ(long_files(LongTier::coarse), 56u);
+  CHECK_EQ(kLongFiles, 94u);
+  auto at = [](LongTier t, uint32_t slot, uint32_t file, uint32_t offset) {
+    const LongPos p = long_pos_of_slot(t, slot);
+    CHECK(p.tier == t);
+    CHECK_EQ(p.file, file);
+    CHECK_EQ(p.offset, offset);
+  };
+  // fine: 36 files of 78 slots, then 72 (2,880 = 36 x 78 + 72)
+  at(LongTier::fine, 0, 0, 0);
+  at(LongTier::fine, 77, 0, 77 * 52);  // 4,004: the last slot of a full file
+  at(LongTier::fine, 78, 1, 0);
+  at(LongTier::fine, 2807, 35, 4004);
+  at(LongTier::fine, 2808, 36, 0);     // the remainder file
+  at(LongTier::fine, 2879, 36, 71 * 52);
+  // coarse: 55 files of 78 slots, then 30 (4,320 = 55 x 78 + 30)
+  at(LongTier::coarse, 0, 0, 0);
+  at(LongTier::coarse, 4289, 54, 4004);
+  at(LongTier::coarse, 4290, 55, 0);
+  at(LongTier::coarse, 4319, 55, 29 * 52);
+  // By minute: two days (fine) and 30 days (coarse) later the same place.
+  CHECK_EQ(long_pos(LongTier::fine, 2879).file, 36u);
+  CHECK_EQ(long_pos(LongTier::fine, 2880).file, 0u);
+  CHECK_EQ(long_pos(LongTier::coarse, 43199).file, 55u);
+  CHECK_EQ(long_pos(LongTier::coarse, 43199).offset, 29u * 52u);
+  CHECK_EQ(long_pos(LongTier::coarse, 43200).offset, 0u);
+  // File sizes.
+  CHECK_EQ(long_file_records(LongTier::fine, 0), 78u);
+  CHECK_EQ(long_file_records(LongTier::fine, 35), 78u);
+  CHECK_EQ(long_file_records(LongTier::fine, 36), 72u);
+  CHECK_EQ(long_file_records(LongTier::fine, 37), 0u);
+  CHECK_EQ(long_file_records(LongTier::coarse, 54), 78u);
+  CHECK_EQ(long_file_records(LongTier::coarse, 55), 30u);
+  CHECK_EQ(long_file_records(LongTier::coarse, 56), 0u);
+  CHECK_EQ(long_file_bytes(LongTier::fine, 0), 4056u);
+  CHECK_EQ(long_file_bytes(LongTier::fine, 36), 3744u);
+  CHECK_EQ(long_file_bytes(LongTier::coarse, 55), 1560u);
+  size_t total = kLongHeaderSize;
+  for (uint32_t k = 0; k < 37; ++k) total += long_file_bytes(LongTier::fine, k);
+  for (uint32_t k = 0; k < 56; ++k) total += long_file_bytes(LongTier::coarse, k);
+  CHECK_EQ(total, kLongDataBytes);
+  // Names.
+  char name[16];
+  CHECK_EQ(long_file_name(LongTier::fine, 7, name, sizeof name), 11u);
+  CHECK_EQ(name, "fine_07.bin");
+  CHECK_EQ(long_file_name(LongTier::coarse, 55, name, sizeof name), 13u);
+  CHECK_EQ(name, "coarse_55.bin");
+  CHECK_EQ(long_file_name(LongTier::coarse, 55, name, 13), 0u);  // no room for the NUL
 }

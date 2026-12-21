@@ -10,6 +10,8 @@ export default defineConfig(({ mode }) => {
   const device = process.env.DEVICE_URL ?? 'http://rd6024.local';
   return {
     plugins: [react(), ...(mock ? [mockDevicePlugin()] : [])],
+    // the unit tests read the recording format's golden files (tools/tests/data) as data URLs
+    assetsInclude: mode === 'test' ? ['**/*.rec', '**/*.bin', '**/tools/tests/data/*.csv'] : undefined,
     server: {
       host: true,
       proxy: mock

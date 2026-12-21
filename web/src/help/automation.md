@@ -23,6 +23,10 @@ Every run is checked by the controller first. **Check** switches nothing on; it 
 
 **Start** is possible only after a check that passed for exactly these fields, this version of the program, and the supply as it was: change a field, save the program again, or let the output, its owner, STOP, Local or the link change, and the check is old (a yellow note says so); check again. A field whose text is not a number (marked red) blocks Check, Start and Save. When nothing can start now, the check still shows the program's own problems. Nothing starts while the output is on (a run starts from the output off), while a charge runs, while STOP is latched, in Local mode, or while the supply does not answer: the check then says so in one sentence.
 
+## Record this run
+
+Every quick start and program has **Record this run** above Check (off by default: a sweep already has its result table, a soft start is short). On, it records the voltage, current, power and output on every 1 s into the Files screen, with the run's steps as markers, until 60 s after the run ends; *Channels and time step* changes them. The check shows how long the free space lasts at that rate (“Recording: room for 6 h 20 min”). With room for less than 10 minutes, or while another recording runs, the run starts without its own and says so in a message.
+
 ## Quick starts
 
 | Card | Fields | What it does |

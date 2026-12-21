@@ -37,9 +37,10 @@ std::string fname(const char* name, int64_t unix_ms, size_t size = 96) {
 }
 
 // The whole CSV of one or more parts, through CsvPartRows with a buffer of `buf_size`.
+// info_starts: info.json's parts[].start_unix_ms, per part (missing: 0).
 std::string export_csv(const CsvOptions& o, std::vector<const std::vector<uint8_t>*> parts,
                        const std::vector<uint8_t>* marks, size_t buf_size = 4096, int64_t from = 0,
-                       int64_t to = BucketCursor::kAll) {
+                       int64_t to = BucketCursor::kAll, std::vector<int64_t> info_starts = {}) {
   std::string out;
   std::vector<char> buf(buf_size);
   int64_t t0 = 0, prev_len = 0, first_unix = 0;
@@ -47,19 +48,21 @@ std::string export_csv(const CsvOptions& o, std::vector<const std::vector<uint8_
     MemorySource src(parts[k]->data(), parts[k]->size());
     RecReader r;
     if (!r.open(src)) return "(open failed)";
+    const int64_t info_start = k < info_starts.size() ? info_starts[k] : 0;
+    const int64_t unix0 = r.header().start_unix_ms != 0 ? r.header().start_unix_ms : info_start;
     if (k == 0) {
-      first_unix = r.header().start_unix_ms;
+      first_unix = unix0;
       const size_t n = csv_header(o, r.header(), buf.data(), buf.size());
       out.append(buf.data(), n);
     }
-    t0 = part_t0_ms(k == 0, first_unix, r.header().start_unix_ms, t0, prev_len);
+    t0 = part_t0_ms(k == 0, first_unix, unix0, t0, prev_len);
     prev_len = r.length_ms();
     MarkRef refs[64];
     size_t nrefs = 0;
     MemorySource ms(marks ? marks->data() : nullptr, marks ? marks->size() : 0);
     if (marks) nrefs = build_mark_index(ms, static_cast<uint16_t>(r.header().part), refs, 64, nullptr, nullptr);
     CsvPartRows rows;
-    rows.begin(o, r, t0, from, to, marks ? &ms : nullptr, refs, nrefs);
+    rows.begin(o, r, t0, from, to, marks ? &ms : nullptr, refs, nrefs, info_start);
     while (size_t n = rows.fill(buf.data(), buf.size())) out.append(buf.data(), n);
     if (!rows.done()) return "(not done)";
   }
@@ -375,4 +378,36 @@ TEST(parts_follow_on_the_time_line) {
   // Without a clock, part 2 follows part 1's length (3.42 s).
   CHECK(a.find("3.420,9.500,1\r\n3.440,5.000,0\r\n") != std::string::npos);
   CHECK_EQ(count_char(a, '\n'), 21u);
+}
+
+// A part that began before the clock was set: its header says 0, info.json has the start the
+// recorder filled in later. The UTC times come from info.json (recording-format.md); the header's
+// own time wins when it has one. tools/tests/test_rec2csv.py makes the same file from p1.rec and
+// an info.json.
+TEST(info_json_gives_the_clock_a_header_lacks) {
+  const std::vector<uint8_t> r1 = samples::sample_r1();  // no clock in its header
+  CsvOptions o;
+  o.markers = false;
+  o.bom = false;
+  const std::string a = export_csv(o, {&r1}, nullptr, 4096, 0, BucketCursor::kAll, {1766239380000});
+  CHECK_EQ(a.c_str(),
+           "time_utc,out1.v_V,out1.on\r\n"
+           "2025-12-20T14:03:00.020Z,5.000,0\r\n"
+           "2025-12-20T14:03:00.220Z,5.500,0\r\n"
+           "2025-12-20T14:03:00.420Z,6.000,0\r\n"
+           "2025-12-20T14:03:00.620Z,,1\r\n"
+           "2025-12-20T14:03:00.820Z,7.000,1\r\n"
+           "2025-12-20T14:03:01.020Z,7.500,1\r\n"
+           "2025-12-20T14:03:02.820Z,8.000,1\r\n"
+           "2025-12-20T14:03:03.020Z,8.500,1\r\n"
+           "2025-12-20T14:03:03.220Z,9.000,1\r\n"
+           "2025-12-20T14:03:03.420Z,9.500,1\r\n");
+  CHECK(samples::golden("sample_r1_info_expected.csv", a));
+  // Without it: empty time cells.
+  const std::string b = export_csv(o, {&r1}, nullptr);
+  CHECK(b.find("\r\n,5.000,0\r\n") != std::string::npos);
+  // A header with its own clock keeps it.
+  const std::vector<uint8_t> rec = samples::sample_rec();
+  const std::string c = export_csv(o, {&rec}, nullptr, 4096, 0, BucketCursor::kAll, {1000});
+  CHECK(c.find("2025-12-20T14:03:00.000Z,12.020") != std::string::npos);
 }

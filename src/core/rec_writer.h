@@ -41,6 +41,7 @@
 #include <cstdint>
 
 #include "rec_format.h"
+#include "rec_reader.h"  // kReadingsGapMs, kNominalReadMs
 
 namespace rdc {
 namespace rec {
@@ -49,8 +50,9 @@ namespace rec {
 constexpr int64_t kMaxReadingsPartMs = 4294967295LL;  // 49.7 days
 
 // "4 KB or 30 s" (recording.md "Writing"): LittleFS copies the last, partly written block of a
-// file at every fsync. Writing whole 4 KB blocks, or at most every 30 s, keeps the block erases
-// below 3,000 a day; a power cut loses at most the last 30 s.
+// file at the next append. Writing whole blocks (cut where LittleFS's next block begins,
+// block_aligned), or at most every 30 s, keeps the block erases below 3,000 a day; a power cut
+// loses at most the last 30 s.
 constexpr size_t kFlushBytes = 4096;        // one LittleFS block
 constexpr int64_t kFlushIntervalMs = 30000; // the most a power cut may lose
 // The buffer must hold a full block of pending bytes and the next record.
@@ -116,8 +118,9 @@ class RecWriter {
   // for kFlushIntervalMs (counted from the reading that made them).
   bool should_flush(int64_t now_ms) const;
 
-  // How much of the pending data to write so the file ends on a kFlushBytes boundary (whole
-  // blocks), given the file's size now; all of it when that boundary is not reached.
+  // How much of the pending data to write so the file ends where a LittleFS block of kFlushBytes
+  // begins (lfs_layout.h: the CTZ layout, not multiples of 4 KB), given the file's size now; all
+  // of it when no boundary is reached.
   size_t block_aligned(uint64_t file_size) const;
 
   const uint8_t* data() const { return buf_; }
@@ -129,6 +132,11 @@ class RecWriter {
 
   uint64_t records() const { return records_; }  // emitted so far (written + pending)
   uint64_t gap_records() const { return gap_records_; }
+  // The gaps as scan_part() counts them in the bytes emitted so far: runs of gap records (kind 2)
+  // or holes of more than kReadingsGapMs (kind 1), and their time. For the running recording's
+  // statistics without reading its file back.
+  uint64_t gap_runs() const { return gap_runs_; }
+  int64_t gap_ms() const { return gap_ms_; }
   uint64_t owed_gaps() const;
   uint32_t dropped_old() const { return dropped_old_; }
   uint32_t not_a_read() const { return not_a_read_; }
@@ -142,6 +150,7 @@ class RecWriter {
   void emit_gap();
   void emit_current();
   void reset_step();
+  void note_step(bool gap);
   void fold(const float* values, const bool* fresh);
 
   uint8_t* buf_;
@@ -172,6 +181,9 @@ class RecWriter {
   int64_t first_pending_ms_ = 0;
   uint64_t records_ = 0;
   uint64_t gap_records_ = 0;
+  uint64_t gap_runs_ = 0;
+  int64_t gap_ms_ = 0;
+  bool last_gap_ = false;
   uint32_t dropped_old_ = 0;
   uint32_t not_a_read_ = 0;
 };

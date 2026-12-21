@@ -23,6 +23,7 @@
 #include "mem.h"
 #include "psu_charge.h"
 #include "psu_service.h"
+#include "recorder.h"
 #include "timeutil.h"
 
 namespace {
@@ -411,6 +412,7 @@ struct ChargeJob {
     ChargeRequest *r = nullptr; // PSRAM
     bool start = false;
     http_async_token_t *token = nullptr; // cancelled when the client's connection closed
+    RecordRequest record;                // options.record (default on, recording.md)
 };
 
 constexpr size_t kJobQueue = 2;
@@ -423,8 +425,7 @@ void finish_job(ChargeJob *j, int status, cJSON *out, const char *err) {
     } else {
         send_status(j->req, status, out, err);
     }
-    http_async_token_release(j->token);
-    httpd_req_async_handler_complete(j->req);
+    http_async_finish(j->req, j->token); // never touches a reused socket slot
     if (j->r != nullptr) {
         j->r->~ChargeRequest();
         free(j->r);
@@ -441,7 +442,11 @@ void charge_worker(void *arg) {
         }
         char err[kErrLen] = "";
         cJSON *out = nullptr;
+        // Read before the start: a later bump is this charge's end (its recording's tail).
+        const uint32_t seq = recorder_session_seq(1);
+        const uint32_t events_from = recorder_events_mark();
         const int st = psu_charge_check(*j->r, j->start, &out, err, sizeof(err));
+        recorder_annotate(out, j->start, st, j->record, rdc::rec::Source::charge, j->r->battery_name, seq, events_from);
         finish_job(j, st, out, err);
     }
 }
@@ -477,7 +482,13 @@ esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
         return http_send_error(req, 500, "Out of memory.");
     }
     char err[kErrLen] = "";
-    const int st = parse_charge_request(body, r.get(), err, sizeof(err));
+    int st = parse_charge_request(body, r.get(), err, sizeof(err));
+    RecordRequest record;
+    if (st == 200) {
+        const cJSON *opt = cJSON_GetObjectItemCaseSensitive(body, "options");
+        st = recorder_parse_request(cJSON_GetObjectItemCaseSensitive(opt, "record"), recorder_charge_default(), &record,
+                                    err, sizeof(err));
+    }
     cJSON_Delete(body);
     if (st != 200) {
         return http_send_error(req, st, err);
@@ -489,6 +500,7 @@ esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
     }
     new (j) ChargeJob();
     j->start = start;
+    j->record = record;
     j->token = http_async_token_new(req);
     if (httpd_req_async_handler_begin(req, &j->req) != ESP_OK) {
         http_async_token_release(j->token);

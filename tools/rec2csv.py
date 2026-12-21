@@ -8,7 +8,7 @@ the same choices, byte for byte. The C++ side is src/core/rec_format.cpp and rec
 change both together. tools/tests/test_rec2csv.py checks both against the golden files in
 tools/tests/data/.
 
-    python tools/rec2csv.py r12/p1.rec r12/p2.rec -o bench.csv       (finds r12/marks.bin)
+    python tools/rec2csv.py r12/p1.rec r12/p2.rec -o bench.csv       (finds r12/marks.bin, r12/info.json)
     python tools/rec2csv.py p1.rec --delimiter semicolon --decimal comma --time local --tz-offset-min 60
     python tools/rec2csv.py p1.rec --time seconds --values all -o -          (to stdout)
 
@@ -19,6 +19,10 @@ Choices (the export dialog's, docs/spec/recording.md "Export"):
     --tz-offset-min N                 for --time local: minutes east of UTC, -720..840
     --values mean|all                 all: min, mean and max columns (time steps of 1 s and more)
     --marks FILE                      the markers; default: marks.bin next to the first part
+    --info FILE                       the recording's info.json; default: the one next to the
+                                      first part. A part whose header has no clock (it began
+                                      before the controller's clock was set) takes its start
+                                      time from info.json's parts[].start_unix_ms
     --no-marks                        no marker column (it is on by default, as in the API; it
                                       stays empty without a marks.bin)
     --bom / --no-bom                  the UTF-8 byte order mark first (default on: Excel needs it
@@ -37,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import math
 import struct
 import sys
@@ -475,6 +480,27 @@ def export(parts: Sequence[Part], marks: Sequence[Marker], o: CsvOptions, from_m
     return bytes(out)
 
 
+def apply_info_clock(parts: Sequence[Part], info: object) -> int:
+    """The clock from info.json (recording-format.md): a part whose header's start_unix_ms is 0
+    takes parts[].start_unix_ms of the same k when that is set. The header's own value wins.
+    Lenient like the controller: entries that do not fit are ignored. Returns how many parts got
+    a time."""
+    starts = {}
+    entries = info.get("parts") if isinstance(info, dict) else None
+    for e in entries if isinstance(entries, list) else []:
+        if not isinstance(e, dict):
+            continue
+        k, t = e.get("k"), e.get("start_unix_ms")
+        if isinstance(k, int) and isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+            starts[k] = int(t)
+    n = 0
+    for p in parts:
+        if p.header.start_unix_ms == 0 and p.header.part in starts:
+            p.header.start_unix_ms = starts[p.header.part]
+            n += 1
+    return n
+
+
 def csv_file_name(name: bytes, start_unix_ms: int, fallback: str = "recording") -> str:
     """As rec_csv.cpp csv_file_name: <name>_<YYYY-MM-DD_HHMMSS>.csv, or <name>.csv without a
     clock. Only ASCII letters, digits, - and . are kept; any other character becomes _, runs of
@@ -525,6 +551,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--values", choices=("mean", "all"), default="mean")
     ap.add_argument("--marks", help="marks.bin; default: the one next to the first part, if there is one")
     ap.add_argument("--no-marks", action="store_true", help="no marker column")
+    ap.add_argument("--info", help="info.json; default: the one next to the first part, if there is one")
     ap.add_argument("--bom", dest="bom", action="store_true", default=True,
                     help="the UTF-8 byte order mark first (default)")
     ap.add_argument("--no-bom", dest="bom", action="store_false", help="no byte order mark")
@@ -541,6 +568,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except OSError as e:
         print(f"rec2csv: {e}", file=sys.stderr)
         return 1
+    info_path = args.info
+    if info_path is None:
+        beside = Path(args.parts[0]).resolve().parent / "info.json"
+        info_path = str(beside) if beside.is_file() else None
+    if info_path:
+        try:
+            info = json.loads(Path(info_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"rec2csv: {info_path} cannot be read ({e}); the part headers' times are used.", file=sys.stderr)
+        else:
+            n = apply_info_clock(parts, info)
+            if n:
+                print(f"{info_path}: the start time of {n} part(s) without a clock.", file=sys.stderr)
     first = parts[0].header
     for p in parts[1:]:
         h = p.header

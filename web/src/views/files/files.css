@@ -1,0 +1,157 @@
+/* The Files screen and the export dialog. Loaded with the screen (its own chunk). */
+.files-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.rec-running > h2 {
+  gap: 8px;
+}
+.rec-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.rec-figures > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg2);
+}
+.rec-figures b {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.spacebar {
+  margin: 0 0 10px;
+}
+.sbar-track {
+  display: flex;
+  height: 14px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg2);
+  border: 1px solid var(--line);
+}
+.sbar-track i,
+.sbar-legend i {
+  display: inline-block;
+  height: 100%;
+}
+.sbar-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 6px;
+  color: var(--muted);
+}
+.sbar-legend i {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  vertical-align: -1px;
+  margin-right: 4px;
+}
+.s-recs {
+  background: var(--accent);
+}
+.s-free {
+  background: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+.s-reserve {
+  background: repeating-linear-gradient(45deg, var(--line2) 0 3px, transparent 3px 6px);
+}
+.s-long {
+  background: var(--c-p);
+  opacity: 0.7;
+}
+.s-other {
+  background: var(--faint);
+}
+.recrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.recrow:last-child {
+  border-bottom: 0;
+}
+.recrow.sel {
+  background: color-mix(in srgb, var(--accent2) 45%, transparent);
+  border-radius: 8px;
+}
+.recmain {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 260px;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  padding: 4px;
+}
+.cover {
+  flex: none;
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.recbadges {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.recactions {
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  margin-left: auto;
+}
+.rec-view .chart-tools .btnrow.tight {
+  margin: 0;
+  gap: 4px;
+}
+.rec-marks ul {
+  margin: 4px 0 0;
+  padding-left: 0;
+  list-style: none;
+  max-height: 220px;
+  overflow: auto;
+  font-size: 13px;
+}
+.rec-marks li {
+  padding: 3px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rec-marks summary,
+.rawparts summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-size: 13px;
+  color: var(--accent-hi);
+}
+.rec-chans .chip small {
+  margin-left: 2px;
+}
+.export-grid .seg {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+@media (max-width: 760px) {
+  .recactions {
+    margin-left: 0;
+  }
+  .rec-figures b {
+    font-size: 17px;
+  }
+}

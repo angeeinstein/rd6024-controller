@@ -52,6 +52,10 @@ another runs adds markers to the running one instead and says so (below).
 The 60 s after a session's end show the voltage settling with the output off. That matters for a
 battery's rest voltage.
 
+**STOP does not end a recording.** STOP is about the output; the recording keeps what happened
+around it, with STOP as a marker. A recording that belongs to a charge or a run ends 60 s after
+STOP ended that session, as after any end.
+
 **Gaps:** a time step with no status read (link lost, the supply not answering) is stored as a
 gap: its sample count is 0 and its values are missing. Gaps are counted. The Files screen shows
 "clean" or "3 gaps, 41 s in all". A channel without a value in a read (for example `temp.ext`
@@ -80,7 +84,8 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   slow over Wi-Fi.
 - **Space:** recordings may use the flash's free space minus a reserve of 256 KB. The reserve keeps
   room for the battery library, charge sessions, programs and settings files. The long history is
-  a fixed file made at the first boot, so it never competes for space later.
+  made at the first boot and never competes for space later: its 94 files have a fixed size
+  (376 KB on the flash, "Long history" below).
 - **Size per time step:**
 
   | Time step | Bytes per record | Records |
@@ -102,17 +107,26 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   9 values, a "fresh" flag per value) to the recorder. It uses a ring of 64 readings in PSRAM,
   which is 13 s at 5 Hz. When the ring is full, readings are dropped and counted
   (`dropped_readings` in the recording's info), never blocked on.
-- **The recorder task** (low priority, PSRAM stack) folds readings into records and appends them.
-  It writes when 4 KB are pending or 30 s have passed, whichever comes first. Each write is
-  followed by an `fsync`. A 4 KB write is cut so the file ends on a 4 KB boundary, so the next
-  `fsync` has no partly written block to copy.
+- **The recorder task** (low priority) folds readings into records and appends them. It writes
+  when 4 KB are pending or 30 s have passed, whichever comes first. Each write is followed by an
+  `fsync`. A 4 KB write is cut so the file ends exactly where LittleFS's next block begins, so the
+  next append has no partly written block to copy. Those places are not multiples of 4 KB:
+  LittleFS keeps a file as a chain of blocks, and block i > 0 starts with ctz(i) + 1 pointers of
+  4 bytes, so with 4 KB blocks the data of blocks 1, 2, 3, 4 begins at 4,096, 8,188, 12,276 and
+  16,368 bytes (`src/core/lfs_layout.h`). A write of the 30 s rule that reaches no such place is
+  written whole.
+- **Stacks:** the recorder task and the two download workers (`rec_dl`, `rec_js`) have their stacks
+  in internal RAM, because they read or write the flash: while the flash is written its cache is
+  off, and a task whose stack is in PSRAM cannot run then. The control worker (`rec_ctl`) never
+  touches the flash (it hands every write to the recorder task and waits), so its stack is in
+  PSRAM. Internal RAM is the scarcer one (CLAUDE.md).
 - **Late readings:** a reading older than the current time step (or, in "every reading", older
   than the last reading) is dropped and counted.
 - **A long silence** (no reading for 10 minutes at 1 s steps) owes hundreds of gap records. They
   are written in batches of what the write buffer holds, never all at once; a reading that would
   close the next step waits in the ring until they are out.
-- **Why 30 s and 4 KB:** LittleFS copies the last, partly written block of a file at every
-  `fsync`. Writing every 5 s would erase a 4 KB block about 17,000 times a day. Writing in whole
+- **Why 30 s and 4 KB:** LittleFS copies the last, partly written block of a file at the next
+  append. Writing every 5 s would erase a 4 KB block about 17,000 times a day. Writing in whole
   blocks, or at most every 30 s, keeps that below 3,000 a day, spread over the free blocks by
   LittleFS's wear levelling. The cost: a power cut loses at most the last 30 s. A clean reboot
   (OTA, the Restart button) flushes first.
@@ -178,12 +192,26 @@ Markers are points in time with a sentence: the user's notes and the controller'
 The long history is always on. It keeps a few channels for days, so "what did the output do last
 night" can be answered without having started a recording.
 
-- **Two tiers in one fixed file**, `/data/hist/long.bin`, made at the first boot:
+- **Two tiers in fixed files** in `/data/hist/`, made at the first boot:
 
-  | Tier | Bucket | Kept | Records |
-  |---|---|---|---|
-  | fine | 1 min | the last 2 days | 2,880 |
-  | coarse | 10 min | the last 30 days | 4,320 |
+  | Tier | Bucket | Kept | Records | Files |
+  |---|---|---|---|---|
+  | fine | 1 min | the last 2 days | 2,880 | `fine_00.bin` … `fine_36.bin` |
+  | coarse | 10 min | the last 30 days | 4,320 | `coarse_00.bin` … `coarse_55.bin` |
+
+  and `header.bin`. Each tier file holds 78 records (4,056 B, the last one of a tier fewer), so it
+  fits in one 4 KB LittleFS block.
+- **Why so many files:** LittleFS never changes a block in place. A write in the middle of a file
+  copies the rest of the file to new blocks. In one 375 KB file, each 10-minute update would
+  rewrite most of the file: 8,000 to 21,000 block erases a day, against about 3,000 for the whole
+  flash's wear budget, and it would need up to 375 KB of free space for every update. With one
+  block per file, an update rewrites only the two or three files it touches (one or two fine, one
+  coarse): 300 to 430 block erases a day, plus LittleFS's own directory updates.
+- **Made at the first boot, after a space check:** the files need about 376 KB (94 blocks of
+  4 KB) beyond the 256 KB reserve. With less free space the controller logs a warning, runs
+  without the long history (`GET /api/history/long` answers 503 with a sentence) and tries again
+  at the next start. It never stops the boot. Once made, the long history never competes for space
+  again: its files keep their size.
 
 - **Each record** (52 B) holds:
   - the bucket's start as Unix minutes, the sample count and a CRC-16;
@@ -195,7 +223,10 @@ night" can be answered without having started a recording.
   The two tiers come to 7,200 × 52 B = 374,400 B, plus a 512 B header.
 - **Writing:** each tier is a ring, and its next slot follows from its time. The fine tier is
   written every 10 minutes (ten records at once), the coarse tier every 10 minutes (one record).
-  A crash loses at most 10 minutes; the RAM history still has them until the reboot.
+  The records due are grouped by file: each file touched is opened, written and synced once, so a
+  10-minute update costs two or three block erases. A record leaves the queue only after its
+  file's `fsync` worked; after a failed write the next try waits 60 s. A crash loses at most
+  10 minutes; the RAM history still has them until the reboot.
 - **The 10-min buckets** are merged from the 1-min ones (minimum of the minima, maximum of the
   maxima, means weighted by the sample counts), so both tiers agree.
 - **It needs the clock:** records are keyed by Unix time, so the long history is written only
@@ -282,8 +313,10 @@ Recordings are shown as objects, not raw files (VibraShock):
 | `src/core/rec_format.{h,cpp}` | The file format: header, records, CRC; encode and decode. Portable, host-tested. |
 | `src/core/rec_writer.{h,cpp}` | Folds readings into records for a time step: min, max, mean, sample count, gaps. No I/O: it fills a buffer the caller writes. |
 | `src/core/rec_reader.{h,cpp}` | Reads records from a byte source the caller gives: seek by time, buckets for `max_points`, bad-record counting. |
-| `src/core/long_history.{h,cpp}` | The two-tier ring: slot from time, bucket folding, the header. No I/O. |
-| `src/app/recorder.{h,cpp}` | The recorder task, the PSRAM ring, the files, space, the reboot continuation, the markers from the event stream. |
+| `src/core/long_history.{h,cpp}` | The two-tier ring: slot from time, bucket folding, the write plan per file, the header. No I/O. |
+| `src/core/lfs_layout.{h,cpp}` | Where LittleFS's blocks begin in a file (the CTZ layout), for the cut of the writes. |
+| `src/core/rec_session.{h,cpp}` | One recording's life: start, the flush rule and the block cut, space and the full end, the maximum duration, the 60 s tail, the parts after a restart and at the 49.7-day limit, markers, write failures. No I/O: it works on a `RecFiles` layer (LittleFS in the firmware, memory in `test_host/test_rec_session.cpp`). |
+| `src/app/recorder.{h,cpp}` | The recorder task, the PSRAM ring, the files, space, the reboot continuation, the markers from the event stream, the long history's files. |
 | `src/app/api_rec.cpp` | The endpoints. |
 | `tools/rec2csv.py` | The reader on a PC, the same CSV as the API. |
 | `src/core/rec_csv.{h,cpp}` | The CSV rows and header, the file name, the marker index, the streaming of a part. No heap. |
@@ -292,7 +325,9 @@ Recordings are shown as objects, not raw files (VibraShock):
 ## Not tested
 
 Nothing of this has run on the real controller yet. In particular:
-- LittleFS timing and wear on the ESP32;
+- LittleFS timing and wear on the ESP32, including the block boundaries the writes are cut at and
+  the one erase per long-history file update (both follow LittleFS's source, not a measurement);
+- making the 94 long-history files at the first boot, and the 503 when the flash is too full;
 - the 30 s flush under a saturated bus;
 - a power cut during a write;
 - the reboot continuation after a real restart.

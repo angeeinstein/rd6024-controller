@@ -110,6 +110,14 @@ void set_text(std::array<char, N>& field, const char* text) {
 // an unknown index.
 bool set_channels(PartHeader& h, const uint8_t* indices, size_t count);
 
+// The channels a request names ("out1.v,out1.i", a comma list) as positions in a recording's
+// channel table (rec_channels[rec_count], reading indices). Each name must be one of the
+// recording's channels, once; at most rec_count of them. An empty or null list selects every
+// channel in table order. False with a sentence for an unknown channel, one the recording does not
+// have, or one named twice: the caller answers 422. positions must hold kMaxChannels entries.
+bool select_channels(const char* list, const uint8_t* rec_channels, size_t rec_count, uint8_t* positions,
+                     size_t* count, char* err, size_t err_size);
+
 size_t record_size(Kind kind, size_t channels);  // 8 + 4n or 4 + 12n; 0 for an invalid kind or n
 constexpr size_t kMaxRecordSize = 4 + 12 * kMaxChannels;  // 172
 
@@ -171,7 +179,12 @@ struct Marker {
 void encode_marker(const Marker& m, uint8_t* out);  // kMarkerSize bytes
 bool decode_marker(const uint8_t* in, Marker& out);  // false when the CRC fails
 
-// ---- the long history (/data/hist/long.bin) ----------------------------------------------------
+// ---- the long history (/data/hist/) -------------------------------------------------------------
+//
+// One header file and one file per 78 slots of each tier (recording-format.md "The long
+// history"): header.bin, fine_00.bin .. fine_36.bin, coarse_00.bin .. coarse_55.bin. A file of 78
+// records (4,056 B) fits in one 4 KB LittleFS block, so the update of a slot rewrites that one
+// block and nothing else.
 
 constexpr size_t kLongHeaderSize = 512;
 constexpr size_t kLongRecordSize = 52;
@@ -180,9 +193,17 @@ constexpr uint32_t kLongFineCount = 2880;    // 2 days of 1-min buckets
 constexpr uint32_t kLongFineMinutes = 1;
 constexpr uint32_t kLongCoarseCount = 4320;  // 30 days of 10-min buckets
 constexpr uint32_t kLongCoarseMinutes = 10;
-constexpr size_t kLongFileSize =
+constexpr uint32_t kLongFileRecords = 78;    // slots per file: 78 x 52 = 4,056 B <= one 4 KB block
+constexpr size_t kLongFileBytes = kLongFileRecords * kLongRecordSize;
+static_assert(kLongFileBytes == 4056 && kLongFileBytes <= 4096, "a tier file fits in one LittleFS block");
+constexpr uint32_t kLongFineFiles = (kLongFineCount + kLongFileRecords - 1) / kLongFileRecords;      // 37
+constexpr uint32_t kLongCoarseFiles = (kLongCoarseCount + kLongFileRecords - 1) / kLongFileRecords;  // 56
+static_assert(kLongFineFiles == 37 && kLongCoarseFiles == 56, "recording-format.md: 37 and 56 files");
+constexpr uint32_t kLongFiles = 1 + kLongFineFiles + kLongCoarseFiles;  // the header and the tiers: 94
+// The bytes of all files: the header and 7,200 records.
+constexpr size_t kLongDataBytes =
     kLongHeaderSize + (kLongFineCount + kLongCoarseCount) * kLongRecordSize;  // 374,912
-static_assert(kLongFileSize == 374912, "recording-format.md: 374,912 bytes");
+static_assert(kLongDataBytes == 374912, "recording-format.md: 374,912 bytes");
 
 enum class LongTier : uint8_t { fine, coarse };
 
@@ -216,8 +237,23 @@ uint32_t long_bucket_minutes(LongTier t);  // 1 or 10
 uint32_t long_count(LongTier t);           // 2880 or 4320
 // The slot of the bucket that starts at unix_minute: (m / bucket) % count.
 uint32_t long_slot(LongTier t, uint32_t unix_minute);
-// Its byte offset in the file.
-uint32_t long_offset(LongTier t, uint32_t unix_minute);
+
+// Where a slot is: slot s is in file s / 78 of its tier, at byte (s % 78) x 52.
+struct LongPos {
+  LongTier tier = LongTier::fine;
+  uint16_t file = 0;    // 0..36 (fine), 0..55 (coarse)
+  uint16_t offset = 0;  // bytes from the file's start
+};
+LongPos long_pos_of_slot(LongTier t, uint32_t slot);
+LongPos long_pos(LongTier t, uint32_t unix_minute);  // the slot of unix_minute
+uint32_t long_files(LongTier t);                      // 37 or 56
+// Records in file `file` of the tier: 78, the last file the remainder (fine 72, coarse 30); 0
+// for a file the tier does not have.
+uint32_t long_file_records(LongTier t, uint32_t file);
+inline size_t long_file_bytes(LongTier t, uint32_t file) { return long_file_records(t, file) * kLongRecordSize; }
+// "fine_07.bin", "coarse_55.bin" (no directory). Returns the length; 0 when it does not fit.
+size_t long_file_name(LongTier t, uint32_t file, char* out, size_t size);
+constexpr const char* kLongHeaderName = "header.bin";
 
 }  // namespace rec
 }  // namespace rdc

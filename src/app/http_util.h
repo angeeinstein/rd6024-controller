@@ -61,6 +61,10 @@ typedef struct http_async_token http_async_token_t;
 http_async_token_t *http_async_token_new(httpd_req_t *req);
 bool http_async_token_cancelled(http_async_token_t *t);
 void http_async_token_release(http_async_token_t *t);
+// Ends an async request: httpd_req_async_handler_complete, except for a cancelled token. Then the
+// client is gone and the socket's slot may belong to another client (IDF 5.2), and complete would
+// write that slot's "in use" flag; the copy is freed without touching it. Releases the token.
+void http_async_finish(httpd_req_t *req, http_async_token_t *t);
 
 // psu_write_fn that sends one chunk of a chunked answer; ctx is the httpd_req_t.
 int http_chunk_writer(void *ctx, const char *data, size_t len);

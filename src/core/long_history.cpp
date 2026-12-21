@@ -1,6 +1,7 @@
 #include "long_history.h"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace rdc {
@@ -165,7 +166,7 @@ void LongHistory::push(LongTier tier, const LongRecord& r) {
     ++dropped_;
   }
   LongWrite& w = q_[(q_head_ + q_len_) % kLongQueue];
-  w.offset = long_offset(tier, r.unix_minute);
+  w.pos = long_pos(tier, r.unix_minute);
   encode_long_record(r, w.bytes.data());
   ++q_len_;
 }
@@ -281,13 +282,6 @@ void LongHistory::close_all() {
   if (q_len_ > 0) due_ = true;
 }
 
-size_t LongHistory::run_length(size_t i) const {
-  if (i >= q_len_) return 0;
-  size_t n = 1;
-  while (i + n < q_len_ && pending_at(i + n).offset == pending_at(i + n - 1).offset + kLongRecordSize) ++n;
-  return n;
-}
-
 void LongHistory::consume(size_t n) {
   if (n > q_len_) n = q_len_;
   q_head_ = (q_head_ + n) % kLongQueue;
@@ -298,12 +292,67 @@ void LongHistory::consume(size_t n) {
   }
 }
 
+size_t LongHistory::plan_flush(LongFileWrite* out, size_t max) const {
+  if (out == nullptr) return 0;
+  size_t n = 0;
+  for (size_t i = 0; i < q_len_ && n < max; ++i) {
+    const LongPos& p = pending_at(i).pos;
+    bool seen = false;
+    for (size_t k = 0; k < n && !seen; ++k) seen = out[k].tier == p.tier && out[k].file == p.file;
+    if (seen) continue;
+    LongFileWrite w;
+    w.tier = p.tier;
+    w.file = p.file;
+    w.begin = p.offset;
+    w.end = static_cast<uint16_t>(p.offset + kLongRecordSize);
+    uint8_t covered[(kLongFileRecords + 7) / 8] = {};
+    for (size_t j = i; j < q_len_; ++j) {
+      const LongPos& q = pending_at(j).pos;
+      if (q.tier != p.tier || q.file != p.file) continue;
+      if (q.offset < w.begin) w.begin = q.offset;
+      if (q.offset + kLongRecordSize > w.end) w.end = static_cast<uint16_t>(q.offset + kLongRecordSize);
+      const size_t s = q.offset / kLongRecordSize;
+      covered[s / 8] = static_cast<uint8_t>(covered[s / 8] | (1u << (s % 8)));
+    }
+    for (size_t s = w.begin / kLongRecordSize; s < w.end / kLongRecordSize && !w.read_first; ++s)
+      w.read_first = (covered[s / 8] & (1u << (s % 8))) == 0;
+    out[n++] = w;
+  }
+  return n;
+}
+
+void LongHistory::fill(const LongFileWrite& w, uint8_t* span) const {
+  if (span == nullptr) return;
+  for (size_t i = 0; i < q_len_; ++i) {
+    const LongWrite& q = pending_at(i);
+    if (q.pos.tier != w.tier || q.pos.file != w.file || q.pos.offset < w.begin ||
+        q.pos.offset + kLongRecordSize > w.end)
+      continue;
+    std::memcpy(span + (q.pos.offset - w.begin), q.bytes.data(), kLongRecordSize);
+  }
+}
+
+void LongHistory::consume_file(LongTier tier, uint16_t file) {
+  size_t kept = 0;
+  for (size_t i = 0; i < q_len_; ++i) {
+    const LongWrite& w = q_[(q_head_ + i) % kLongQueue];
+    if (w.pos.tier == tier && w.pos.file == file) continue;
+    if (kept != i) q_[(q_head_ + kept) % kLongQueue] = w;  // kept <= i: never overwrites one still to read
+    ++kept;
+  }
+  q_len_ = kept;
+  if (q_len_ == 0) {
+    q_head_ = 0;
+    due_ = false;
+  }
+}
+
 bool LongHistory::find(LongTier tier, uint32_t unix_minute, LongRecord& out) const {
   if (!clock_set_) return false;
-  const uint32_t off = long_offset(tier, unix_minute);
+  const LongPos pos = long_pos(tier, unix_minute);
   for (size_t k = q_len_; k > 0; --k) {
     const LongWrite& w = pending_at(k - 1);
-    if (w.offset != off) continue;
+    if (w.pos.tier != tier || w.pos.file != pos.file || w.pos.offset != pos.offset) continue;
     LongRecord r;
     if (decode_long_record(w.bytes.data(), r) && r.unix_minute == unix_minute) {
       out = r;
@@ -367,37 +416,39 @@ LongPlan plan_long(int64_t from_unix_ms, int64_t to_unix_ms, int64_t now_unix_ms
   return p;
 }
 
-bool LongCursor::begin(ByteSource& file, const LongHistory* ram, const LongPlan& plan) {
-  file_ = &file;
+bool LongCursor::begin(LongSource& files, const LongHistory* ram, const LongPlan& plan) {
+  files_ = &files;
   ram_ = ram;
   plan_ = plan;
   done_ = 0;
   bad_ = 0;
+  chunk_set_ = false;
   chunk_bytes_ = 0;
   chunk_offset_ = 0;
+  chunk_end_ = 0;
   return true;
 }
 
 bool LongCursor::bucket(uint32_t minute, LongRecord& out) {
   if (ram_ != nullptr && ram_->find(plan_.tier, minute, out)) return true;
-  const uint32_t off = long_offset(plan_.tier, minute);
-  if (chunk_bytes_ == 0 || off < chunk_offset_ || off + kLongRecordSize > chunk_offset_ + chunk_bytes_) {
-    // Read ahead up to kChunkRecords slots, not past the tier's last slot.
-    const uint32_t tier_end =
-        long_offset(plan_.tier, 0) + long_count(plan_.tier) * static_cast<uint32_t>(kLongRecordSize);
-    uint32_t n = (tier_end - off) / kLongRecordSize;
-    if (n > kChunkRecords) n = kChunkRecords;
+  const LongPos pos = long_pos(plan_.tier, minute);
+  const uint32_t off = pos.offset;
+  const bool in_chunk =
+      chunk_set_ && chunk_file_ == pos.file && off >= chunk_offset_ && off + kLongRecordSize <= chunk_end_;
+  if (!in_chunk) {
+    // From this slot to the end of its file: a range in time order reads each file once.
+    const uint32_t file_end = static_cast<uint32_t>(long_file_bytes(plan_.tier, pos.file));
+    chunk_set_ = true;
+    chunk_file_ = pos.file;
     chunk_offset_ = off;
-    chunk_bytes_ = file_->read_at(off, chunk_, n * kLongRecordSize);
-    if (off + kLongRecordSize > chunk_offset_ + chunk_bytes_) {
-      chunk_bytes_ = 0;
-      return false;
-    }
+    chunk_end_ = file_end;
+    chunk_bytes_ = file_end > off ? files_->read(plan_.tier, pos.file, off, chunk_, file_end - off) : 0;
   }
+  if (off + kLongRecordSize > chunk_offset_ + chunk_bytes_) return false;  // not readable: no data
   const uint8_t* p = chunk_ + (off - chunk_offset_);
   LongRecord r;
   if (!decode_long_record(p, r)) {
-    bool blank = true;  // a slot never written (the file is made with zeros) is no data, not damage
+    bool blank = true;  // a slot never written (the files are made with zeros) is no data, not damage
     for (size_t k = 0; k < kLongRecordSize && blank; ++k) blank = p[k] == 0;
     if (!blank) ++bad_;
     return false;
@@ -408,7 +459,7 @@ bool LongCursor::bucket(uint32_t minute, LongRecord& out) {
 }
 
 bool LongCursor::next(LongRecord& out) {
-  if (file_ == nullptr || done_ >= plan_.points) return false;
+  if (files_ == nullptr || done_ >= plan_.points) return false;
   const uint32_t bm = plan_.bucket_minutes;
   const uint32_t start = plan_.first_minute + done_ * plan_.per_point * bm;
   const uint32_t range_end = plan_.first_minute + plan_.buckets * bm;

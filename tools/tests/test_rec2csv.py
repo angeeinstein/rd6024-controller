@@ -10,6 +10,7 @@ Python reader must find the same numbers and make the same CSV bytes.
 from __future__ import annotations
 
 import io
+import json
 import math
 import os
 import sys
@@ -278,6 +279,41 @@ class CommandLineTest(unittest.TestCase):
             no_marks = run("--no-marks", "--no-bom")
             self.assertTrue(no_marks.startswith(b"time_utc,out1.v_V,out1.i_A,temp.ext_\xc2\xb0C\r\n"))
             self.assertNotIn(b"Link back", no_marks)
+
+    def test_takes_the_clock_from_info_json(self):
+        # A part that began before the clock was set: the header has no clock, info.json the start
+        # the controller filled in later. The same CSV as the C++ formatter's
+        # (test_rec_csv.cpp info_json_gives_the_clock_a_header_lacks).
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp) / "r3"
+            rec_dir.mkdir()
+            (rec_dir / "p1.rec").write_bytes((DATA / "sample_r1.rec").read_bytes())
+            info = {"format": 1, "id": "r3", "name": "Soft start", "step_ms": 0,
+                    "parts": [{"k": 1, "start_unix_ms": 1766239380000, "start_boot_ms": 1000}]}
+            (rec_dir / "info.json").write_text(json.dumps(info), encoding="utf-8")
+            out = Path(tmp) / "out.csv"
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(rec2csv.main([str(rec_dir / "p1.rec"), "--no-marks", "--no-bom", "-o", str(out)]), 0)
+            self.assertEqual(out.read_bytes(), (DATA / "sample_r1_info_expected.csv").read_bytes())
+            # The default file name has the start too.
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(rec2csv.main([str(rec_dir / "p1.rec"), "--no-marks"]), 0)
+                self.assertTrue((Path(tmp) / "Soft_start_2025-12-20_140300.csv").is_file())
+            finally:
+                os.chdir(cwd)
+            # A header with its own clock keeps it; an info.json that cannot be read is skipped.
+            parts = [rec2csv.parse_part(sample())]
+            self.assertEqual(rec2csv.apply_info_clock(parts, {"parts": [{"k": 1, "start_unix_ms": 5}]}), 0)
+            self.assertEqual(parts[0].header.start_unix_ms, 1766239380000)
+            (rec_dir / "info.json").write_text("{not json", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(rec2csv.main([str(rec_dir / "p1.rec"), "--no-marks", "--no-bom", "-o", str(out)]), 0)
+            self.assertIn("cannot be read", err.getvalue())
+            self.assertTrue(out.read_bytes().startswith(b"time_s,"))  # no clock: seconds
 
     def test_marker_column_stays_without_a_marks_file(self):
         # As the API's markers=true: the column is there, empty.
