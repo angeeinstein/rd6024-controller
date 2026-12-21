@@ -49,6 +49,8 @@ change). The reader of record is [`tools/rec2csv.py`](../../tools/rec2csv.py).
   order (the recording's end, a clean reboot, the 49.7-day change). Missing after a power cut;
   the part file's length then stands in. A part closed by a clean reboot holds its last time step
   as a whole record (with the reads it had), so its file's length can be up to one step longer.
+  A reader places the next part after this running length (when there is no clock to place it
+  by), not after the file's length; `tools/rec2csv.py` and the controller do the same.
 - The file is replaced as a whole (a temporary file, then a rename), never edited in place.
 
 ## `p<k>.rec`: header

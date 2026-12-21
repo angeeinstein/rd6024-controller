@@ -215,6 +215,29 @@ class CsvTest(unittest.TestCase):
         out = rec2csv.export([p1, p2], [], rec2csv.CsvOptions(time="seconds", markers=False))
         self.assertIn(b"3.420,9.500,1\r\n3.440,5.000,0\r\n", out)
 
+    def test_a_clean_reboot_places_the_next_part_by_the_saved_running_length(self):
+        # A clean reboot closes a part with its last time step only partly filled and saves the
+        # real running length in info.json (parts[].length_ms). The next part (no clock) must follow
+        # that length, not the file's extent, or its rows come up to a step late.
+        p1 = rec2csv.parse_part(sample())
+        p2 = rec2csv.parse_part(sample())
+        p2.header.part = 2
+        extent = p1.length_ms()
+        ran = extent - p1.header.step_ms // 2
+        opts = rec2csv.CsvOptions(time="seconds", markers=False, bom=False)
+
+        def first_row_of_part2(parts):
+            rows = rec2csv.export(parts, [], opts).split(b"\r\n")[1:]  # without the header
+            return float(rows[len(p1.records)].split(b",")[0])
+
+        self.assertAlmostEqual(first_row_of_part2([p1, p2]), extent / 1000)
+        rec2csv.apply_info_clock([p1, p2], {"parts": [{"k": 1, "length_ms": ran}, {"k": 2}]})
+        self.assertEqual(p1.ran_ms, ran)
+        self.assertAlmostEqual(first_row_of_part2([p1, p2]), ran / 1000)
+        # without a saved length (an unclean shutdown) the file's extent places it, as before
+        p1.ran_ms = None
+        self.assertAlmostEqual(first_row_of_part2([p1, p2]), extent / 1000)
+
     def test_numbers(self):
         f = rec2csv.fmt_number
         self.assertEqual(f(12.345600128173828, 3, "."), b"12.346")

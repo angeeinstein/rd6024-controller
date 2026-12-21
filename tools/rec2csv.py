@@ -215,6 +215,14 @@ class Part:
     records: List[Record]
     partial_tail: bool
     bad_records: int = 0
+    # The part's running length from info.json (parts[].length_ms), set after a clean reboot: its
+    # last time step may be only partly filled, so the file's extent would place the next part late.
+    ran_ms: Optional[int] = None
+
+    def placed_length_ms(self) -> int:
+        """The length that places the next part (rec_session.h part_ran_ms): info.json's running
+        length when known, else the file's extent (an unclean shutdown)."""
+        return self.ran_ms if self.ran_ms is not None and self.ran_ms > 0 else self.length_ms()
 
     def length_ms(self) -> int:
         """Kind 2: records x step; kind 1: the last good record's t."""
@@ -475,7 +483,7 @@ def export(parts: Sequence[Part], marks: Sequence[Marker], o: CsvOptions, from_m
     first_unix = parts[0].header.start_unix_ms
     for k, p in enumerate(parts):
         t0 = part_t0_ms(k == 0, first_unix, p.header.start_unix_ms, t0, prev_len)
-        prev_len = p.length_ms()
+        prev_len = p.placed_length_ms()
         out += part_rows(o, p, t0, from_ms, to_ms, marks)
     return bytes(out)
 
@@ -486,15 +494,21 @@ def apply_info_clock(parts: Sequence[Part], info: object) -> int:
     Lenient like the controller: entries that do not fit are ignored. Returns how many parts got
     a time."""
     starts = {}
+    lengths = {}
     entries = info.get("parts") if isinstance(info, dict) else None
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0  # noqa: E731
     for e in entries if isinstance(entries, list) else []:
-        if not isinstance(e, dict):
+        if not isinstance(e, dict) or not isinstance(e.get("k"), int):
             continue
-        k, t = e.get("k"), e.get("start_unix_ms")
-        if isinstance(k, int) and isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+        k, t, ln = e["k"], e.get("start_unix_ms"), e.get("length_ms")
+        if num(t):
             starts[k] = int(t)
+        if num(ln):
+            lengths[k] = int(ln)
     n = 0
     for p in parts:
+        if p.header.part in lengths:
+            p.ran_ms = lengths[p.header.part]
         if p.header.start_unix_ms == 0 and p.header.part in starts:
             p.header.start_unix_ms = starts[p.header.part]
             n += 1

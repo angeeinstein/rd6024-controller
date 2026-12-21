@@ -1150,7 +1150,9 @@ void part_t0s(const Meta &m, int64_t *t0) {
     for (size_t p = 0; p < m.info.part_count; p++) {
         t0[p] = part_t0_ms(p == 0, m.info.parts[0].start_unix_ms, m.info.parts[p].start_unix_ms, prev_t0, prev_len);
         prev_t0 = t0[p];
-        prev_len = m.part_len_ms[p];
+        // the running length saved at a clean reboot (its last step may be only partly filled),
+        // else the file's extent: the next part is never placed later than it began
+        prev_len = part_ran_ms(m.info.parts[p], m.part_len_ms[p]);
     }
 }
 
