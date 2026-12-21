@@ -207,7 +207,7 @@ function ApCard({ ap, mdns, reload }: { ap: WifiInfo['ap']; mdns: WifiInfo['mdns
       <div className="row">
         <span className="k">
           Its password
-          <small className="muted block">{ap.default_password ? 'still the factory password printed in the manual' : 'changed'}</small>
+          <small className="muted block">{ap.default_password ? 'still the factory password (see the help): change it' : 'changed'}</small>
         </span>
         <span className="v">
           {ap.default_password ? <span className="mini warn">factory</span> : null}{' '}

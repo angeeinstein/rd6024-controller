@@ -26,7 +26,7 @@ If the new firmware does not start, the controller goes back to the old one by i
 | What you see | What to do |
 |---|---|
 | “The output is on. Switch it off before uploading firmware …” | Switch the output off, then install again. |
-| “A charge is running …” or “A sequence is running …”, or “… Stop it first.” | Stop the charge, the program or constant power first: the controller restarts during an update. |
+| “A charge is running …” or “A program or constant power is running …”, or “… Stop it first.” | Stop the charge, the program or constant power first: the controller restarts during an update. |
 | “Choose the firmware file: it ends in .bin …” | You chose another file. Choose the `.bin`. |
 | “This is not an RD6024 controller build …”, “The image is damaged or not a valid build.” | The file is not firmware for this controller, or it is damaged. Download it again. |
 | “The upload took longer than 120 s.” | The Wi-Fi is too slow or was interrupted. Move closer and try again; the old firmware keeps running. |

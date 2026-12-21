@@ -199,6 +199,11 @@ turns that section into its notes.
   the dialogs that had none.
 
 ### Fixed
+- Control: OVP and OCP are greyed out while a program or constant power owns the output too (the
+  controller refused the change then anyway). Device: the restore question no longer says Wi-Fi
+  networks are restored (they are not), and an update refused during a run names a program or
+  constant power instead of a "sequence". Wi-Fi: the factory password note points to the help, not
+  to a manual that does not exist.
 - `PUT /api/supply/settings` (and a Modbus write of several settings registers) with more than
   one setting could apply part of it when the supply's write queue was nearly full: the writes of
   one request are now queued all or none (503, Modbus exception 0x06, and nothing changes).
