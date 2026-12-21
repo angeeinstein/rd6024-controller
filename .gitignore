@@ -14,3 +14,4 @@ managed_components/
 src/generated/
 web/test-results/
 web/playwright-report/
+sdkconfig.bridge

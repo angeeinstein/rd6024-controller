@@ -6,6 +6,9 @@ turns that section into its notes.
 ## [Unreleased]
 
 ### Added
+- `tools/esp32_bridge`: a small firmware that makes the ESP32-S3 board a USB-TTL adapter for phase 0,
+  part B (native USB to UART1 on GPIO17/18, the baud rate the PC sets), so the probe can reach the
+  supply's module connector without a separate adapter.
 - MQTT (phase 6, `docs/spec/mqtt-notify.md`), off until switched on with the admin PIN in
   Settings › MQTT (`GET`/`PUT /api/mqtt`): the state, the charge, the run, the recording and every
   event to a broker (`mqtt://` or `mqtts://` with the built-in CA bundle or the broker's own CA
