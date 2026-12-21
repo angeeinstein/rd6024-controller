@@ -209,12 +209,20 @@ Ctx *g_ctx = nullptr;
 
 // A plain sentence for a failed request.
 void http_sentence(esp_err_t e, int status, const char *url, char *out, size_t len) {
-    // The host, for the sentence: between "//" and the next '/'.
+    // The host and port only, for the sentence: the sentence is readable without admin, so no
+    // user name or password (before an '@'), path, query or fragment of the address goes in it.
     char host[80] = "";
     const char *h = strstr(url, "//");
     if (h != nullptr) {
         h += 2;
-        size_t n = strcspn(h, "/");
+        size_t n = strcspn(h, "/?#");
+        for (size_t k = n; k > 0; k--) {
+            if (h[k - 1] == '@') { // userinfo ends at the last '@' of the authority
+                h += k;
+                n -= k;
+                break;
+            }
+        }
         n = n < sizeof(host) - 1 ? n : sizeof(host) - 1;
         memcpy(host, h, n);
         host[n] = '\0';
@@ -602,10 +610,10 @@ cJSON *notifier_backup_json(bool admin) {
     if (f) {
         for (size_t k = 0; k < nt::known_event_count(); k++) {
             const nt::KnownEvent &e = nt::known_event(k);
+            // Every event with its effective choice (a default too), so a restore brings back
+            // exactly this selection: PUT turns a value equal to the default back into "default".
             const std::optional<bool> ch = f->choice(e.name);
-            if (ch) {
-                cJSON_AddBoolToObject(ev, e.name, *ch);
-            }
+            cJSON_AddBoolToObject(ev, e.name, ch ? *ch : nt::default_on(e.name, e.level));
         }
     }
     return o;
@@ -691,6 +699,7 @@ int notifier_put(const cJSON *body, char *err, size_t err_len) {
                 snprintf(err, err_len, "\"%.40s\" is not an event the controller knows.", it->string != nullptr ? it->string : "");
                 return 422;
             }
+            const std::optional<bool> was = filter->choice(k->name);
             if (cJSON_IsNull(it) || (cJSON_IsBool(it) && cJSON_IsTrue(it) == nt::default_on(k->name, k->level))) {
                 filter->reset(k->name);
             } else if (cJSON_IsBool(it)) {
@@ -703,7 +712,8 @@ int notifier_put(const cJSON *body, char *err, size_t err_len) {
                 snprintf(err, err_len, "\"%s\" must be true, false or null (the default).", k->name);
                 return 422;
             }
-            events_changed = true;
+            // Only a real change counts (a restored backup names every event).
+            events_changed = events_changed || filter->choice(k->name) != was;
         }
     }
     // Save: the token, the secret, the choices, then the settings. When a later write fails, the

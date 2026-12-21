@@ -790,7 +790,7 @@ unavailable (`docs/spec/mqtt-notify.md`).
 - `test`: `none`, `waiting`, `delivered`, `failed`; `test_error`: the HTTP client's sentence
   ("ntfy.sh refused it (HTTP 403): check the access token or the secret.", "No connection to
   ntfy.sh (no network, an unknown name, or nothing answers there).", or "It could not be sent
-  within 30 s (no network?)."). `last_error`: the last failed try, `null` after a delivery.
+  within 30 s (no network?)."). `last_error`: the last failed try, `null` after a delivery. Its sentence names only the receiver's host and port (never a user name, password, path or query of the address), because it is readable without admin.
 - `events`: every event the firmware knows (`notify::known_event`), in its order; `on` is what is
   sent now (the default rule and the owner's choice).
 - `mqtt`: the `<root>/event` topic carries every event unfiltered while MQTT is on; the list does
@@ -825,7 +825,7 @@ many were dropped.
 | `POST /api/time` | `{"unix_ms"}`: the browser's clock, used only while NTP has not synced |
 | `GET /api/health` | `{"reset_reason", "boot_count", "last_crash": {"task", "pc", "backtrace"} \| null, "heap": {...}, "tasks": [...], "boot_stages_ms": {...}}` |
 | `POST /api/system/reboot` | admin |
-| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "notify": <notify config without token and secret; events: the choices that differ from the defaults; without admin also without the ntfy topic, the webhook address and their "on">}` |
+| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "notify": <notify config without token and secret; events: every known event with its effective choice, so a restore brings back exactly this selection; without admin also without the ntfy topic, the webhook address and their "on">}` |
 | `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim, then `interfaces`, `mqtt` and `notify` as their own PUTs would (each optional; the first refusal stops the restore with its status and sentence). Secrets that are not in the backup stay as they are on this controller. |
 | `GET /api/events?limit=100` | `[<event>...]`, newest first |
 | `POST /api/sim` | `{"enabled": bool, "model"?: "RD6024", "load_ohms"?: 10}`, admin; switches to the simulated supply at runtime. 409 while the real output is on or unknown, or writes are still queued. In simulator mode STOP is still sent to a real supply on the UART as well. |
