@@ -112,6 +112,10 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
 // (CLAUDE.md), also in Local mode and without a supply link (it then latches and is sent as soon
 // as the supply answers). Must return within microseconds: called from the button task.
 void psu_service_stop(psu_source_t src);
+// How many STOPs were asked for since boot (any source; lock-free). A command queued elsewhere (MQTT)
+// takes it on arrival: when it differs at run time, a STOP came in between and the command must not
+// undo it (core/mqtt_commands.h, check_stop_order).
+uint32_t psu_service_stop_seq(void);
 
 // POST /api/stop/release: clears the latch; the output stays off. 200, or 409 with err.
 int psu_service_stop_release(psu_source_t src, char *err, size_t err_len);

@@ -178,6 +178,8 @@ std::atomic<bool> g_stop_req{false};
 // saved program: a run start still waiting for its fresh reading (psu_run_check) does not start
 // when it changed meanwhile. Lock-free, so STOP stays lock-free.
 std::atomic<uint32_t> g_run_gen{0};
+// Every STOP asked for, any source (psu_service_stop_seq): commands queued before it do not run after it.
+std::atomic<uint32_t> g_stop_seq{0};
 // The start of a saved program on its way (psu_run_begin_pending), under g_mtx: one at a time.
 char g_run_pending_id[kProgramIdSize] = "";
 uint32_t g_run_pending_token = 0;
@@ -1551,6 +1553,7 @@ class ServicePort final : public rdc::ChargePort {
     bool stop_write_pending() override { return g_svc->sched.stop_pending(); }
     void latch_stop() override {
         // As the STOP button (applied at once: this runs under g_mtx).
+        g_stop_seq.fetch_add(1);
         g_stop_src.store(PSU_SRC_SYSTEM);
         g_stop_req.store(true);
         apply_pending_stop_locked();
@@ -1959,6 +1962,7 @@ class RunPort final : public rdc::AutoPort {
     bool stop_write_pending() override { return g_svc->sched.stop_pending(); }
     void latch_stop() override {
         // As the STOP button (applied at once: this runs under g_mtx).
+        g_stop_seq.fetch_add(1);
         g_stop_src.store(PSU_SRC_SYSTEM);
         g_stop_req.store(true);
         apply_pending_stop_locked();
@@ -3269,8 +3273,13 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
     return 200;
 }
 
+uint32_t psu_service_stop_seq(void) {
+    return g_stop_seq.load();
+}
+
 void psu_service_stop(psu_source_t src) {
     // Lock-free: never blocks the button or the httpd task. Applied at the next lock.
+    g_stop_seq.fetch_add(1); // commands queued before it (MQTT) do not run after it
     g_run_gen.fetch_add(1); // a run start still waiting does not start
     g_stop_src.store(src);
     g_stop_req.store(true);

@@ -72,6 +72,13 @@ CommandResult parse_command(const char* root, const char* topic, size_t topic_le
 constexpr int64_t kCommandMaxAgeMs = 2000;
 CommandResult check_age(const CommandResult& r, int64_t age_ms);
 
+// A command that arrived before a STOP (from any source) but runs after it is not run: STOP runs at
+// once, so a release or an output ON that waited in the queue must never undo it. output OFF and
+// STOP still run. `stopped_since` is true when a STOP happened between the command's arrival and
+// now (the firmware compares a STOP counter taken at arrival with the one now). An accepted result
+// with no STOP since, and every other result, comes back unchanged.
+CommandResult check_stop_order(const CommandResult& r, bool stopped_since);
+
 // The guard request for output on/off, v_set and i_set; stop and stop_release give an empty one
 // (they are Guard::stop() and release_stop(), not setpoints).
 Setpoints to_setpoints(const Command& c);

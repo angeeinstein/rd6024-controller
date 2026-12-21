@@ -179,6 +179,17 @@ CommandResult check_age(const CommandResult& r, int64_t age_ms) {
   return out;
 }
 
+CommandResult check_stop_order(const CommandResult& r, bool stopped_since) {
+  if (!r.ok() || !stopped_since) return r;
+  const CommandKind k = r.command.kind;
+  if (k == CommandKind::output_off || k == CommandKind::stop) return r;
+  CommandResult out = refuse("Ignored a ", command_name(k),
+                             " command that arrived before a STOP: STOP always wins. Send it "
+                             "again if it is still meant.");
+  out.command = r.command;
+  return out;
+}
+
 Setpoints to_setpoints(const Command& c) {
   Setpoints s;
   switch (c.kind) {

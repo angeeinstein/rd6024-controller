@@ -225,6 +225,13 @@ Under `<prefix>/<component>/rd6024_<device id>/<object>/config` (retained, QoS 1
   `set/stop_release` that waited more than 2 s between their arrival and their turn are refused
   ("Ignored a late output ON command: it waited more than 2 s to run, so it may no longer be
   meant. Send it again."). `set/output OFF` and STOP always run.
+- **STOP always wins** (`mqtt::check_stop_order`): a command that arrived before a STOP (from any
+  source: MQTT, the web UI, the button, an instrument interface, a charge or run that latched it)
+  but would run after it is refused ("Ignored a stop_release command that arrived before a STOP:
+  STOP always wins. Send it again if it is still meant."). Because STOP runs at once in the
+  handler, a `set/stop_release` or `set/output ON` still waiting in the queue would otherwise undo
+  it. The firmware takes `psu_service_stop_seq()` on arrival and compares it at run time.
+  `set/output OFF` and STOP still run.
 - An accepted command goes through the guard **exactly as the web UI's request**: source
   `manual` (an MQTT client is one more screen of manual control; `remote` is benchlink's, which
   takes ownership of the output first). The firmware calls the same path as `POST /api/output`,

@@ -195,3 +195,30 @@ TEST(late_commands_are_refused_except_off_and_stop) {
   CHECK_EQ(std::string(check_age(bad, 60000).text()), std::string(bad.text()));
   CHECK(check_age(parse("other/x", "1"), 60000).status == CommandStatus::not_ours);
 }
+
+// Codex review: a STOP runs at once in the handler; a release or an output ON queued before it
+// must not run after it and undo it.
+TEST(commands_queued_before_a_stop_do_not_run_after_it) {
+  const char* root = "rd6024/1a2b3c";
+  auto parse = [&](const char* t, const char* p) {
+    return parse_command(root, t, std::strlen(t), p, std::strlen(p), false, true);
+  };
+  const CommandResult rel = parse("rd6024/1a2b3c/set/stop_release", "PRESS");
+  REQUIRE(rel.ok());
+  CHECK(check_stop_order(rel, false).ok());
+  const CommandResult r = check_stop_order(rel, true);
+  CHECK(r.status == CommandStatus::refused);
+  CHECK_EQ(std::string(r.text()),
+           std::string("Ignored a stop_release command that arrived before a STOP: STOP always wins. "
+                       "Send it again if it is still meant."));
+  CHECK(check_stop_order(parse("rd6024/1a2b3c/set/output", "ON"), true).status == CommandStatus::refused);
+  CHECK(check_stop_order(parse("rd6024/1a2b3c/set/v_set", "12"), true).status == CommandStatus::refused);
+  CHECK(check_stop_order(parse("rd6024/1a2b3c/set/i_set", "1"), true).status == CommandStatus::refused);
+  // the safe ones still run
+  CHECK(check_stop_order(parse("rd6024/1a2b3c/set/output", "OFF"), true).ok());
+  CHECK(check_stop_order(parse("rd6024/1a2b3c/set/stop", ""), true).ok());
+  // a refusal or not-ours stays as it is
+  const CommandResult bad = parse("rd6024/1a2b3c/set/v_set", "x");
+  CHECK_EQ(std::string(check_stop_order(bad, true).text()), std::string(bad.text()));
+  CHECK(check_stop_order(parse("other/x", "1"), true).status == CommandStatus::not_ours);
+}

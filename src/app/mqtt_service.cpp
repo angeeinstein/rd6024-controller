@@ -295,6 +295,7 @@ constexpr size_t kInPayloadMax = 32; // longer payloads are passed as their firs
                                      // accepted command is shorter, and STOP takes anything
 struct Incoming {
     int64_t t_ms; // when it arrived (ms since boot): a command that waited too long is refused
+    uint32_t stop_seq; // psu_service_stop_seq() on arrival: a STOP since then wins over it
     uint16_t topic_len;
     uint16_t len;
     bool retained;
@@ -499,6 +500,7 @@ void on_mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
             }
             Incoming in;
             in.t_ms = time_ms_since_boot();
+            in.stop_seq = psu_service_stop_seq();
             const size_t tl = e->topic_len > 0 ? static_cast<size_t>(e->topic_len) : 0;
             in.topic_len = static_cast<uint16_t>(tl < kInTopicMax ? tl : kInTopicMax);
             memcpy(in.topic, e->topic, in.topic_len);
@@ -867,11 +869,15 @@ bool take_incoming(Ctx &x, int64_t now) {
             x.rec_timer.reset();
             continue;
         }
-        // The core's rules, then its age rule: output ON, v_set, i_set and stop_release that waited
-        // over 2 s are not run late; output OFF and STOP always run.
-        const mq::CommandResult r = mq::check_age(
-            mq::parse_command(x.root, in.topic, in.topic_len, in.payload, in.len, in.retained, x.cfg.commands),
-            now - in.t_ms);
+        // The core's rules, then its age rule (output ON, v_set, i_set and stop_release that waited
+        // over 2 s are not run late), then its STOP rule (none of them runs after a STOP that came
+        // after it: STOP runs at once in the handler, so a queued release must not undo it). Output
+        // OFF and STOP always run.
+        const mq::CommandResult r = mq::check_stop_order(
+            mq::check_age(mq::parse_command(x.root, in.topic, in.topic_len, in.payload, in.len, in.retained,
+                                            x.cfg.commands),
+                          now - in.t_ms),
+            psu_service_stop_seq() != in.stop_seq);
         if (r.status == mq::CommandStatus::not_ours) {
             continue;
         }
