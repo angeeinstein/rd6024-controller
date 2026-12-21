@@ -202,6 +202,11 @@ turns that section into its notes.
   the dialogs that had none.
 
 ### Fixed
+- The firmware crashed at every start on a real board, right after loading the battery list, and
+  restarted in a loop, so its Wi-Fi access point never appeared. Reading the built-in example
+  programs put a 19 KB temporary copy of a program on the 8 KB start-up stack. Programs are now
+  reset in place, and the build fails if any function of ours needs more than 3 KB of stack for
+  itself.
 - Control: OVP and OCP are greyed out while a program or constant power owns the output too (the
   controller refused the change then anyway). Device: the restore question no longer says Wi-Fi
   networks are restored (they are not), and an update refused during a run names a program or

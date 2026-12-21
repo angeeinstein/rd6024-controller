@@ -234,7 +234,7 @@ cJSON *read_file_program(uint32_t n, int64_t *created, bool *newer, uint32_t *re
 size_t parse_object(const cJSON *prog, rdc::Program &out, ProgramProblems &pr) {
     char *text = cJSON_PrintUnformatted(prog);
     if (text == nullptr) {
-        pr = ProgramProblems();
+        program_problems_clear(pr);
         pr.count = 1;
         snprintf(pr.list[0].text, sizeof(pr.list[0].text), "Out of memory.");
         return 1;
@@ -449,7 +449,7 @@ int parse_body(const char *body, size_t len, rdc::Program &p, char *notes_out, s
 // ---- the shared helpers ---------------------------------------------------------------------------
 
 size_t program_parse(const char *json, size_t len, rdc::Program &out, ProgramProblems &problems) {
-    problems = ProgramProblems();
+    program_problems_clear(problems);
     size_t want = len / 2 + 8;
     if (want > kProgramMaxTokens) {
         want = kProgramMaxTokens;

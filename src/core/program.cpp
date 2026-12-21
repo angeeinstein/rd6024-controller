@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <new>
+#include <type_traits>
 
 #include "events.h"  // copy_text
 #include "text_buf.h"
@@ -636,9 +638,14 @@ struct Reader {
 
 }  // namespace
 
+// Built in place: `p = Program()` would first build a whole second Program (about 19 KB) on the
+// stack, more than the 8 KB stack of the task that loads the built-in programs at start-up.
+static_assert(std::is_trivially_destructible<Program>::value, "reset_program() builds over the old one");
+void reset_program(Program& p) { ::new (static_cast<void*>(&p)) Program(); }
+
 size_t parse_program(const char* json, size_t len, JsonToken* tokens, size_t max_tokens, Program& out,
                      ProgramProblem* problems, size_t max_problems) {
-  out = Program();
+  reset_program(out);
   JsonDoc doc;
   if (!doc.parse(json, len, tokens, max_tokens)) {
     if (problems != nullptr && max_problems > 0)
@@ -917,7 +924,7 @@ bool finish(Program& out, char* why, size_t len) {
 }  // namespace
 
 bool build_soft_start(float v, float i, int64_t ramp_ms, Program& out, char* why, size_t len) {
-  out = Program();
+  reset_program(out);
   if (!positive(v) || !positive(i)) return refuse(why, len, "The voltage and the current limit must be above 0.");
   if (ramp_ms < 100 || ramp_ms > 3600 * 1000) return refuse(why, len, "The ramp time must be from 0.1 s to 1 hour.");
   TextBuf(out.name, sizeof out.name).s("Soft start to ").n(v).s(" V");
@@ -934,7 +941,7 @@ bool build_soft_start(float v, float i, int64_t ramp_ms, Program& out, char* why
 }
 
 bool build_timed_output(float v, float i, int64_t on_ms, Program& out, char* why, size_t len) {
-  out = Program();
+  reset_program(out);
   if (!std::isfinite(v) || v < 0 || !positive(i)) return refuse(why, len, "The voltage must be 0 or more and the current limit above 0.");
   if (on_ms < 1000 || on_ms > kMaxStepMs) return refuse(why, len, "The time must be from 1 s to 30 days.");
   TextBuf t(out.name, sizeof out.name);
@@ -951,7 +958,7 @@ bool build_timed_output(float v, float i, int64_t on_ms, Program& out, char* why
 }
 
 bool build_sweep(const SweepSpec& s, Program& out, char* why, size_t len) {
-  out = Program();
+  reset_program(out);
   // Bounded before any arithmetic: from, to and the step within what a setpoint can be, and the
   // number of points counted in double (a huge span over a tiny step would overflow an integer).
   if (!std::isfinite(s.from) || !std::isfinite(s.to) || s.from < 0 || s.to < 0 || s.from > kMaxSetpoint ||
