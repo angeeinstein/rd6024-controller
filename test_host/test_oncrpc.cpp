@@ -873,3 +873,24 @@ TEST(a_held_stop_that_ran_early_leaves_the_path_and_a_forged_mark_is_refused) {
   CHECK_EQ(stops(l.supply), 1u);
   CHECK_EQ(l.session.errors_total(), 4u);
 }
+
+// A VXI-11 client that writes 40 queries before reading: each read gets the next answers in order
+// (the session holds a line with queries until the earlier answers are read), and none is lost.
+TEST(vxi11_queries_written_before_reading_are_all_answered_in_order) {
+  Link l;
+  REQUIRE(l.create());
+  std::string m;
+  for (int k = 0; k < 40; ++k) m += "*IDN?\n";
+  CHECK_EQ(l.write(m.c_str()), m.size());
+  std::string got;
+  for (int k = 0; k < 100 && got.size() < 40 * 30; ++k) {
+    uint32_t err = 99, reason = 0;
+    got += l.read_reply(l.read(), &err, &reason);
+    REQUIRE(err == 0u);
+  }
+  std::string want;
+  for (int k = 0; k < 40; ++k) want += "RIDEN,RD6024,12345,1.36/0.1.0\n";
+  CHECK_EQ(got, want);
+  CHECK(!l.session.output_held());
+  CHECK_EQ(l.session.errors_total(), 0u);
+}

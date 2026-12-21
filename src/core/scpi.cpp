@@ -720,6 +720,7 @@ void Session::device_clear() {
   out_len_ = 0;
   line_active_ = false;
   wait_ = Wait::none;
+  out_hold_ = false;
   opc_armed_ = false;
   failed_query_ = false;
   urgent_line_done_ = false;
@@ -879,7 +880,7 @@ void Session::run_urgent(int64_t now_ms) {
     // The rest of the waiting line: the commands before the wait ran and set the path.
     urgent_units(line_.data() + line_pos_, line_len_ - line_pos_, path_, now_ms);
   }
-  urgent_line_done_ = true;
+  if (line_active_) urgent_line_done_ = true;  // (none while the output holds the next line)
   // Complete lines received meanwhile (the input is not consumed while a wait holds it). With an
   // END owed, the last line is complete too (urgent_lines takes a last line without '\n').
   size_t last_nl = in_len_;
@@ -892,7 +893,7 @@ void Session::run_urgent(int64_t now_ms) {
 }
 
 void Session::run_urgent_in(char* extra, size_t len, int64_t now_ms) {
-  if (wait_ == Wait::none) return;
+  if (!held()) return;
   run_urgent(now_ms);  // the input first: it came before
   if (urgent_extra_pos_ > len) urgent_extra_pos_ = 0;  // not the bytes scanned before: all again
   size_t pos = urgent_extra_pos_;
@@ -990,6 +991,23 @@ void Session::process(int64_t now_ms) {
       return;
     }
     const size_t take = nl + 1;
+    if (!discarding_ && nl <= kMaxLine) {
+      // Room for the answers this line may give, behind those not read yet: else it waits (the
+      // client reads, consume() makes room). Pipelined queries are answered, not dropped with
+      // -410 depending on how the bytes arrived.
+      size_t queries = 0;
+      for (size_t k = 0; k < nl; ++k) queries += in_[k] == '?' ? 1 : 0;
+      if (queries > 0) {
+        const size_t most = queries * (kMaxAnswer + 1);  // each with its ';' or the '\n'
+        const size_t need = most < out_.size() ? most : out_.size();
+        if (out_len_ + need > out_.size()) {
+          out_hold_ = true;
+          run_urgent(now_ms);
+          return;
+        }
+      }
+    }
+    out_hold_ = false;
     if (discarding_) {
       discarding_ = false;  // the rest of the overlong line
     } else if (nl > kMaxLine) {
@@ -1009,6 +1027,8 @@ void Session::process(int64_t now_ms) {
     }
     std::memmove(in_.data(), in_.data() + take, in_len_ - take);
     in_len_ -= take;
+    // What the urgent scans saw of the input moves with it (scanned lines are not scanned again).
+    urgent_in_pos_ = urgent_in_pos_ > take ? urgent_in_pos_ - take : 0;
     if (end_pending_) {
       // Room now for the END owed to the last line: that line is complete and runs in its turn.
       in_[in_len_++] = '\n';

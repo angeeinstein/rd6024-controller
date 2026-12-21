@@ -22,6 +22,9 @@
 //  - Numbers with the suffixes V, MV, A, MA, W, MW (MA is milliampere here), and MIN, MAX, DEF.
 //    Booleans: ON, OFF, or a number (rounded; not 0 = ON).
 //  - The answers of all queries on a line come as one line, separated by ';', ended by '\n'.
+//  - A line with queries runs only while the output has room for the most its queries can answer
+//    (kMaxAnswer each); else it waits until the caller consumes some (output_held()), so pipelined
+//    queries are answered in order, not dropped with -410. Urgent commands run meanwhile.
 //
 // Missing or stale readings answer 9.91E+37 (SCPI's "not a number"), never 0 and never the last
 // value. A query whose answer is not a number (OUTP:MODE?, SYST:DATE?, *IDN? before the supply
@@ -55,6 +58,8 @@ constexpr size_t kInputMax = 512;         // bytes waiting to be executed
 constexpr size_t kOutputMax = 1024;       // answer bytes waiting to be sent or read
 constexpr size_t kErrorQueueSize = 16;    // the last one becomes -350 on overflow
 constexpr size_t kErrorTextLen = 128;     // per entry: "<description>; <the controller's sentence>"
+// The longest answer one query gives (SYST:ERR?: the code, the quotes and the entry's text).
+constexpr size_t kMaxAnswer = kErrorTextLen + 16;
 constexpr int64_t kOpcTimeoutMs = 10000;  // *OPC?, *WAI: wait at most this long for the writes
 constexpr const char* kNotANumber = "9.91E+37";
 
@@ -178,6 +183,12 @@ class Session {
   void process(int64_t now_ms);
   // True while a *OPC? or *WAI waits for the writes before it.
   bool busy() const { return wait_ != Wait::none; }
+  // True while the next line has a query and its answers might not fit behind the answers not
+  // read yet: it waits until the caller consumes some (output paused, not dropped). Lines
+  // without a query never wait for this. Urgent commands run meanwhile as during a wait.
+  bool output_held() const { return out_hold_; }
+  // Something holds the input: a wait or the output.
+  bool held() const { return busy() || out_hold_; }
   // While a wait holds the input: SYST:STOP, OUTP OFF and *RST in `extra` run at once too. `extra`
   // is what was received after the input and is kept by the caller until the input has room (the
   // firmware's RxSpill): it continues the input's last line. The rules are the input's: complete
@@ -287,6 +298,7 @@ class Session {
 
   Wait wait_ = Wait::none;
   int64_t wait_deadline_ms_ = 0;
+  bool out_hold_ = false;  // the next line waits for room in the output (output_held())
   bool urgent_line_done_ = false;  // the waiting line's rest was scanned
   size_t urgent_in_pos_ = 0;       // the input up to here was scanned
   size_t urgent_extra_pos_ = 0;    // run_urgent_in's `extra` up to here was scanned

@@ -1038,12 +1038,24 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
     switch (c.kind) {
         case Kind::scpi_raw: {
             c.session.set_mode(x.cfg.scpi);
-            c.session.process(now);
-            const size_t room = sizeof(c.out) - c.out_len;
-            const size_t n = c.session.output_len() < room ? c.session.output_len() : room;
-            if (n > 0) {
-                queue_out(c, reinterpret_cast<const uint8_t *>(c.session.output()), n);
-                c.session.consume(n);
+            // A line with queries waits while its answers might not fit behind those not sent yet
+            // (Session::output_held): what is answered goes out, and the lines go on as the client
+            // reads (SENDPLUS wakes the task). Pipelined queries are all answered.
+            while (!c.closing) {
+                c.session.process(now);
+                const size_t room = sizeof(c.out) - c.out_len;
+                const size_t n = c.session.output_len() < room ? c.session.output_len() : room;
+                if (n > 0) {
+                    queue_out(c, reinterpret_cast<const uint8_t *>(c.session.output()), n);
+                    c.session.consume(n);
+                }
+                if (!c.session.output_held()) {
+                    break;
+                }
+                flush(c);
+                if (n == 0 && sizeof(c.out) - c.out_len == room) {
+                    break; // the client does not read now: nothing moved
+                }
             }
             return c.session.busy();
         }
@@ -1111,12 +1123,12 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
     return false;
 }
 
-// While a *OPC? or *WAI waits, SYST:STOP, OUTP OFF and *RST in the lines kept in the spill run at
-// once too, not only those in the session's 512-byte input: however much was sent before them,
+// While a *OPC? or *WAI waits, or unread answers hold the next line, SYST:STOP, OUTP OFF and *RST
+// in the lines kept in the spill run at once too, not only those in the session's 512-byte input: however much was sent before them,
 // they never wait. Called where the spill is as it stands (not from inside a drain, while its
 // front is being fed into the session).
 void urgent_in_spill(Conn &c, int64_t now) {
-    if (c.kind == Kind::scpi_raw && c.session.busy() && c.spill.size() > 0) {
+    if (c.kind == Kind::scpi_raw && c.session.held() && c.spill.size() > 0) {
         c.session.run_urgent_in(reinterpret_cast<char *>(c.spill.data()), c.spill.size(), now);
     }
 }

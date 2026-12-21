@@ -101,8 +101,13 @@ here too. The API is in [`api.md`](api.md#instrument-interfaces).
 **Raw socket (5025):** one command line per `\n` (a `\r` before it is ignored), up to 256 bytes
 (a longer line is dropped with −363); several commands on one line are separated by `;`. The
 answers of all queries on a line come as one line, separated by `;`, ended by `\n`. Commands are
-executed in order. As with every raw-socket instrument, a client waits for a query's answer
-before sending the next query.
+executed in order. A client may send many lines at once without reading in between: a line with
+queries runs only while the 1 KB of answers not read yet has room for the most its queries can
+answer (145 bytes a query: the longest answer, `SYST:ERR?`'s, and its separator); otherwise it waits until the client reads, and the answers go out in
+order. So 40 lines of `*IDN?` in one segment get 40 answers, however TCP splits them. Lines without a
+query never wait for this, and `SYST:STOP`, `OUTP OFF` and `*RST` run at once while a line waits,
+as behind a `*OPC?` (below). A client that never reads fills the input and the 1 KB kept beyond
+it and is then closed.
 
 **VXI-11:** the ONC RPC portmapper (program 100000 version 2, TCP and UDP 111; `NULL` and
 `GETPORT`) points the core channel (program 0x0607AF, version 1) to TCP 9009. The procedures
@@ -213,7 +218,7 @@ text where there is one:
 | −240 Hardware error | the supply link is not `ok`; a value the command needs is not known; a write of this client that was accepted failed later (each client's writes carry its tag, so only the writer hears of it); `*OPC?` gave up after 10 s |
 | −350 Queue overflow | more than 16 errors: the 16th becomes −350 |
 | −363 Input buffer overrun | a line longer than 256 bytes |
-| −410 Query INTERRUPTED | the answers were not read and do not fit (1 KB) |
+| −410 Query INTERRUPTED | the answers of one line do not fit in 1 KB (a later line waits for the client to read instead) |
 
 A query that fails answers nothing (raw socket) or an empty answer (VXI-11), and puts its error
 in the queue: SCPI clients read `SYST:ERR?` after an empty answer.

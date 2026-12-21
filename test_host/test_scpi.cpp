@@ -1346,3 +1346,97 @@ TEST(a_forged_mark_beyond_the_input_is_refused_too) {
   CHECK_EQ(c.b.error_code(), -113);
   CHECK_EQ(c.b.error_code(), 0);
 }
+
+// Pipelined queries on the raw socket (Codex review): 40 lines of *IDN? in one segment are all
+// answered as the client reads, whatever the packetization; none is dropped with -410.
+TEST(pipelined_queries_wait_for_room_and_are_all_answered) {
+  Bench b;
+  const std::string idn = "RIDEN,RD6024,12345,1.36/0.1.0\n";
+  std::string m;
+  for (int k = 0; k < 40; ++k) m += "*IDN?\n";
+  REQUIRE(m.size() <= scpi::kInputMax);
+  CHECK_EQ(b.s.feed(m.data(), m.size()), m.size());
+  b.s.process(b.now);
+  CHECK(b.s.output_held());
+  CHECK(!b.s.busy());  // waits for the client, not for time
+  CHECK(b.s.output_len() <= scpi::kOutputMax);
+  std::string got;
+  for (int round = 0; round < 100 && (b.s.output_len() > 0 || b.s.input_len() > 0); ++round) {
+    // The client reads a little at a time.
+    const size_t n = b.s.output_len() < 100 ? b.s.output_len() : 100;
+    got.append(b.s.output(), n);
+    b.s.consume(n);
+    b.s.process(b.now);
+  }
+  CHECK(!b.s.output_held());
+  std::string want;
+  for (int k = 0; k < 40; ++k) want += idn;
+  CHECK_EQ(got, want);
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(a_line_without_a_query_does_not_wait_for_unread_answers) {
+  Bench b;
+  std::string m;
+  for (int k = 0; k < 40; ++k) m += "*IDN?\n";
+  b.s.feed(m.data(), m.size());
+  b.s.process(b.now);
+  REQUIRE(b.s.output_held());
+  // Read everything, then fill the output again and send a write: it runs behind the answers.
+  b.s.consume(b.s.output_len());
+  b.s.process(b.now);
+  while (b.s.input_len() > 0) {
+    b.s.consume(b.s.output_len());
+    b.s.process(b.now);
+  }
+  const size_t before = b.s.output_len();
+  REQUIRE(before > 0);
+  const size_t calls = b.supply.calls.size();
+  const std::string w = "VOLT 5\n";
+  b.s.feed(w.data(), w.size());
+  b.s.process(b.now);
+  CHECK(!b.s.output_held());
+  CHECK_EQ(b.supply.calls.size(), calls + 1);
+  CHECK_EQ(b.s.output_len(), before);
+}
+
+TEST(output_off_and_stop_never_wait_behind_unread_answers) {
+  Bench b;
+  std::string m;
+  for (int k = 0; k < 40; ++k) m += "*IDN?\n";
+  m += "OUTP OFF\nVOLT?;:SYST:STOP\n";
+  REQUIRE(m.size() <= scpi::kInputMax);
+  b.s.feed(m.data(), m.size());
+  b.s.process(b.now);
+  REQUIRE(b.s.output_held());
+  // Both ran at once, though their lines wait behind answers the client has not read.
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(b.supply.calls[0].kind == FakeRemote::Kind::set_output && !*b.supply.calls[0].sp.on);
+  CHECK(b.supply.calls[1].kind == FakeRemote::Kind::stop);
+  b.s.process(b.now + 100);
+  CHECK_EQ(b.supply.calls.size(), 2u);  // scanned once
+  // The client reads: every line runs in order; output off once more in its place, STOP not.
+  for (int round = 0; round < 100 && b.s.input_len() > 0; ++round) {
+    b.s.consume(b.s.output_len());
+    b.s.process(b.now);
+  }
+  REQUIRE(b.supply.calls.size() == 3u);
+  CHECK(b.supply.calls[2].kind == FakeRemote::Kind::set_output && !*b.supply.calls[2].sp.on);
+  b.s.consume(b.s.output_len());
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(urgent_commands_in_kept_bytes_run_while_the_output_holds) {
+  Bench b;
+  std::string m;
+  for (int k = 0; k < 100; ++k) m += "*IDN?\n";  // more than the input: the rest is kept
+  const size_t taken = b.s.feed(m.data(), m.size());
+  REQUIRE(taken < m.size());
+  b.s.process(b.now);
+  REQUIRE(b.s.output_held());
+  std::string extra = m.substr(taken) + "OUTP OFF\n";
+  scpi::refuse_control_bytes(&extra[0], extra.size());
+  b.s.run_urgent_in(&extra[0], extra.size(), b.now);
+  REQUIRE(b.supply.calls.size() == 1u);
+  CHECK(b.supply.calls[0].kind == FakeRemote::Kind::set_output && !*b.supply.calls[0].sp.on);
+}
