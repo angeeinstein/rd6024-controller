@@ -253,7 +253,11 @@ class Vxi11Core {
   Next step(RecordReader& rec, size_t room, int64_t now_ms, uint8_t* out, size_t cap, VxiAheadWork& work,
             size_t& len);
 
-  Vxi11Core(scpi::Session& session, VxiLinks& links) : session_(session), links_(links) {}
+  // The session answers a line whose queries all failed with scpi::kEmptyAnswer (each read gets
+  // its own reply); a caller that also uses it for the raw socket sets that back for it.
+  Vxi11Core(scpi::Session& session, VxiLinks& links) : session_(session), links_(links) {
+    session_.set_empty_answers(true);
+  }
   ~Vxi11Core() { release(); }
   Vxi11Core(const Vxi11Core&) = delete;
   Vxi11Core& operator=(const Vxi11Core&) = delete;

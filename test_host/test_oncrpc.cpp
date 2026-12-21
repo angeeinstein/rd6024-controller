@@ -894,3 +894,26 @@ TEST(vxi11_queries_written_before_reading_are_all_answered_in_order) {
   CHECK(!l.session.output_held());
   CHECK_EQ(l.session.errors_total(), 0u);
 }
+
+// Codex review: a failed query followed by a good one in one device_write. Each read gets the reply
+// to its own request: the empty answer first, then the current.
+TEST(vxi11_a_failed_query_keeps_its_place_among_the_answers) {
+  Link l;
+  REQUIRE(l.create());
+  CHECK_EQ(l.write("VOLT? BAD\nCURR?\n"), 16u);
+  uint32_t err = 99, reason = 0;
+  CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string(""));
+  CHECK_EQ(err, 0u);
+  CHECK_EQ(reason, static_cast<uint32_t>(kVxiReasonEnd));
+  CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string("1.5000\n"));
+  CHECK_EQ(err, 0u);
+  // And the other way round, with a read by termChar that must not run past the mark.
+  CHECK_EQ(l.write("CURR?;CURR?\nVOLT? BAD\nCURR?\n"), 28u);
+  CHECK_EQ(l.read_reply(l.read(1024, 2000, kVxiTermCharSet, ';'), &err, &reason), std::string("1.5000;"));
+  CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string("1.5000\n"));
+  CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string(""));
+  CHECK_EQ(reason, static_cast<uint32_t>(kVxiReasonEnd));
+  CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string("1.5000\n"));
+  l.write("SYST:ERR?");
+  CHECK_EQ(std::atoi(l.read_reply(l.read(), &err, &reason).c_str()), -104);
+}

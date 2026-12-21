@@ -106,9 +106,14 @@ TEST(a_query_whose_answer_is_not_a_number_fails_without_an_answer) {
   Bench b;
   b.supply.rd.st.mode.reset();
   b.supply.rd.st.clock.reset();
-  CHECK_EQ(b.cmd("OUTP:MODE?"), std::string(""));
-  CHECK(b.s.failed_query());
+  CHECK_EQ(b.cmd("OUTP:MODE?"), std::string(""));  // raw socket: nothing
   CHECK_EQ(b.error_code(), -240);
+  b.s.set_empty_answers(true);  // VXI-11: the empty answer's mark, in order
+  CHECK_EQ(b.cmd("OUTP:MODE?;OUTP:MODE?"), std::string(1, scpi::kEmptyAnswer));
+  CHECK_EQ(b.cmd("OUTP:MODE?\nCURR?"), std::string(1, scpi::kEmptyAnswer) + "1.5000\n");
+  CHECK_EQ(b.cmd("CURR?;OUTP:MODE?"), std::string("1.5000\n"));  // one answered: the line answers
+  b.s.reset();
+  b.s.set_empty_answers(false);
   CHECK_EQ(b.cmd("SYST:DATE?"), std::string(""));
   CHECK_EQ(b.error_code(), -240);
 }

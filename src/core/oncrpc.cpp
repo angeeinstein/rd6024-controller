@@ -587,13 +587,28 @@ size_t Vxi11Core::read_reply(uint32_t xid, int64_t now_ms, bool timed_out, uint8
   (void)now_ms;
   XdrWriter w(out, cap);
   const size_t avail = session_.output_len();
+  if (avail > 0 && session_.output()[0] == scpi::kEmptyAnswer) {
+    // A line whose queries all failed: an empty answer (instruments.md), the error is in the queue.
+    session_.consume(1);
+    accepted_reply(w, xid, kSuccess);
+    w.u32(kVxiNoError);
+    w.u32(kVxiReasonEnd);
+    w.opaque(nullptr, 0);
+    read_waiting_ = false;
+    return w.ok() ? w.len() : 0;
+  }
   if (avail > 0) {
     // One answer line at a time: up to and with its '\n' (the message end, END), or requestSize
-    // bytes (REQCNT), or the termChar (CHR) when the client asked for it.
+    // bytes (REQCNT), or the termChar (CHR) when the client asked for it. Never past an empty
+    // answer's mark: that is the next read's.
     const char* o = session_.output();
     size_t n = 0;
     uint32_t reason = 0;
     while (n < avail && n < read_size_) {
+      if (o[n] == scpi::kEmptyAnswer) {
+        reason = kVxiReasonEnd;
+        break;
+      }
       const char c = o[n++];
       if ((read_flags_ & kVxiTermCharSet) != 0 && static_cast<uint8_t>(c) == read_term_) reason |= kVxiChr;
       if (c == '\n') reason |= kVxiReasonEnd;
@@ -608,16 +623,6 @@ size_t Vxi11Core::read_reply(uint32_t xid, int64_t now_ms, bool timed_out, uint8
     session_.consume(n);
     read_waiting_ = false;
     return w.len();
-  }
-  if (session_.failed_query() && !session_.busy()) {
-    // The query failed: an empty answer (instruments.md), the error is in the queue.
-    session_.clear_failed_query();
-    accepted_reply(w, xid, kSuccess);
-    w.u32(kVxiNoError);
-    w.u32(kVxiReasonEnd);
-    w.opaque(nullptr, 0);
-    read_waiting_ = false;
-    return w.ok() ? w.len() : 0;
   }
   if (!timed_out) return 0;
   accepted_reply(w, xid, kSuccess);

@@ -1038,6 +1038,7 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
     switch (c.kind) {
         case Kind::scpi_raw: {
             c.session.set_mode(x.cfg.scpi);
+            c.session.set_empty_answers(false); // a failed query answers nothing here
             // A line with queries waits while its answers might not fit behind those not sent yet
             // (Session::output_held): what is answered goes out, and the lines go on as the client
             // reads (SENDPLUS wakes the task). Pipelined queries are all answered.
@@ -1061,6 +1062,7 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
         }
         case Kind::vxi_core: {
             c.session.set_mode(x.cfg.scpi);
+            c.session.set_empty_answers(true); // each device_read gets its own reply, empty or not
             c.session.process(now);
             // Calls in order, each only with room for the longest reply (Vxi11Core::step): what is
             // queued is sent first when the room is short, and when it still is, the calls wait

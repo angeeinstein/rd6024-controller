@@ -722,7 +722,6 @@ void Session::device_clear() {
   wait_ = Wait::none;
   out_hold_ = false;
   opc_armed_ = false;
-  failed_query_ = false;
   urgent_line_done_ = false;
   urgent_in_pos_ = 0;
   urgent_extra_pos_ = 0;
@@ -781,8 +780,14 @@ void Session::finish_line() {
     } else {
       error(kQueryInterrupted, "The earlier answers were not read.");
     }
+  } else if (line_had_query_ && empty_answers_) {
+    // Every query failed: the empty answer, in order (kEmptyAnswer). The room was kept for it.
+    if (out_len_ < out_.size()) {
+      out_[out_len_++] = kEmptyAnswer;
+    } else {
+      error(kQueryInterrupted, "The earlier answers were not read.");
+    }
   }
-  failed_query_ = line_had_query_ && !resp_any_;
   line_active_ = false;
 }
 

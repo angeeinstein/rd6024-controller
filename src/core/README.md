@@ -469,7 +469,7 @@ The spec is `docs/spec/instruments.md`; the firmware side is `src/app/instrument
   the time each group was read, the link), `copy_fresh()` (status 2 s, slow groups 5 s, identity and
   calibration once read; always a live link), `copy_model()`, `copy_group_of()`, `decode_fresh()`.
 - `scpi.h` (`rdc::scpi`): `Session(supply)` with `set_mode()`, `feed()`, `end_of_message()`
-  (VXI-11 END), `process(now_ms)`, `busy()`, `output()`/`consume()`, `failed_query()`,
+  (VXI-11 END), `process(now_ms)`, `busy()`, `output()`/`consume()`, `set_empty_answers()` (VXI-11: `kEmptyAnswer`),
   `status_byte()`, `device_clear()`, `reset()`, `errors_total()`; `ErrorQueue` (16 entries, the
   last becomes -350); the error codes and status bits as constants.
 - `modbus_view.h` (`rdc::modbus`): `RegisterView::handle(pdu, len, copy, mode, supply, now_ms, out)`

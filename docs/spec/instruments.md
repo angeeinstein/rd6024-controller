@@ -221,7 +221,10 @@ text where there is one:
 | −410 Query INTERRUPTED | the answers of one line do not fit in 1 KB (a later line waits for the client to read instead) |
 
 A query that fails answers nothing (raw socket) or an empty answer (VXI-11), and puts its error
-in the queue: SCPI clients read `SYST:ERR?` after an empty answer.
+in the queue: SCPI clients read `SYST:ERR?` after an empty answer. Over VXI-11 the empty answer
+keeps its place: after one `device_write` of `VOLT? BAD` and `CURR?` on two lines, the first
+`device_read` gets the empty answer and the second the current (a line where only some queries
+failed answers with the others).
 
 ## Modbus TCP
 

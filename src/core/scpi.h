@@ -113,6 +113,10 @@ constexpr char kStopRan = 0x01;
 // where it arrives: refuse_control_bytes() turns it into kRefusedByte (ASCII SUB), and the command
 // holding one fails with -102 in its turn and never runs early.
 constexpr char kRefusedByte = 0x1A;
+// VXI-11 (set_empty_answers): a line whose every query failed puts this one byte in the output, in
+// its place among the answers, so each device_read gets the reply to its own request: the empty
+// answer for the failed one, then the next line's. No client byte can be it (refused as above).
+constexpr char kEmptyAnswer = 0x02;
 void refuse_control_bytes(char* p, size_t n);
 
 // The commands of the table (scpi.cpp, kCommands).
@@ -161,6 +165,9 @@ class Session {
   explicit Session(RemoteSupply& supply);
 
   void set_mode(RemoteMode m) { mode_ = m; }
+  // VXI-11: a line whose every query failed answers kEmptyAnswer (one byte in the output) instead
+  // of nothing. Off for the raw socket, where a failed query answers nothing. Kept by reset().
+  void set_empty_answers(bool on) { empty_answers_ = on; }
   RemoteMode mode() const { return mode_; }
 
   // Adds received bytes, as the client sent them (control bytes refused: refuse_control_bytes()).
@@ -219,11 +226,6 @@ class Session {
   const char* output() const { return out_.data(); }
   size_t output_len() const { return out_len_; }
   void consume(size_t n);
-
-  // VXI-11: the last line had a query and every query on it failed (nothing in the output for it).
-  // Cleared by the next line, and by clear_failed_query().
-  bool failed_query() const { return failed_query_; }
-  void clear_failed_query() { failed_query_ = false; }
 
   // *STB? as it would answer now (MAV from the output).
   uint8_t status_byte() const;
@@ -291,7 +293,7 @@ class Session {
   size_t resp_len_ = 0;
   bool resp_any_ = false;
   bool line_had_query_ = false;
-  bool failed_query_ = false;
+  bool empty_answers_ = false;
 
   std::array<char, kOutputMax> out_{};
   size_t out_len_ = 0;
