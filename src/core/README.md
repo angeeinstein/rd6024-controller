@@ -68,6 +68,13 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `lfs_layout` | Where LittleFS's blocks begin inside a file (its CTZ skip-list), so writes end on a block |
 | `rec_session` | One recording's life on a `RecFiles` layer: start, writes, space, limits, the tail after a session, restart parts, markers, failures |
 | `rec_csv` | The CSV export: header, rows, markers, file name, the streaming of a part (the same bytes as `tools/rec2csv.py`) |
+| `remote` | What the instrument interfaces share: the mode (off, read, control), `RemoteSupply` (the supply as typed requests, no register writes), `RemoteResult`, the register copy and its freshness rules |
+| `scpi` | SCPI for one client: parser, command table, error queue, IEEE 488.2 status registers, `*OPC?` waits |
+| `modbus_view` | The Modbus register view: served ranges from the copy, forwarded ranges, the write map to requests, the exception for each refusal |
+| `modbus_tcp` | Modbus TCP framing (MBAP) over a byte stream |
+| `rtu_frame` | Modbus RTU request frames over a byte stream (by length or the inter-frame gap) |
+| `oncrpc` | XDR, ONC RPC, TCP record marking, the portmapper and the VXI-11 core channel |
+| `netmask` | The allowed-clients list: IPv4 addresses and CIDR networks, at most 8 |
 | `json_writer` | Builds JSON in a caller's buffer (no heap): escaping, U+FFFD for bad UTF-8, rounded numbers, null for missing values |
 | `sha256` | SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104), for the webhook signature |
 | `mqtt_topics` | The MQTT topic tree, the default root and client id, the root rules |
@@ -456,6 +463,40 @@ Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold 
   `CsvPartRows` (`begin(options, reader, t0_ms, from_ms, to_ms, marks, refs, n)`,
   `fill(buf, size)` in pieces of at most `kCsvMaxPiece`).
 
+### Instrument interfaces: `remote.h`, `scpi.h`, `modbus_view.h`, `modbus_tcp.h`, `rtu_frame.h`, `oncrpc.h`, `netmask.h`
+
+The spec is `docs/spec/instruments.md`; the firmware side is `src/app/instruments.cpp`.
+
+- `remote.h`: `RemoteMode` (`remote_mode_name()`, `parse_remote_mode()`); `RemoteSupply`, the
+  supply as a remote client may use it: `readings()` (fresh values only), `set_output()`, `stop()`,
+  `stop_release()`, `protection_set()`, `protection_clear()`, `preset_recall()`, `preset_put()`,
+  `settings_set()` (registers 66..72), `clock_set()`, `writes_settled()`, `write_failures()`.
+  There is no raw register write, so no request can reach 55..62 or 256. `RemoteResult` with
+  `RemoteOutcome` (`ok`, `conflict`, `refused`, `link`, `busy`). `RegisterCopy` (registers 0..119,
+  the time each group was read, the link), `copy_fresh()` (status 2 s, slow groups 5 s, identity and
+  calibration once read; always a live link), `copy_model()`, `copy_group_of()`, `decode_fresh()`.
+- `scpi.h` (`rdc::scpi`): `Session(supply)` with `set_mode()`, `feed()`, `end_of_message()`
+  (VXI-11 END), `process(now_ms)`, `busy()`, `output()`/`consume()`, `failed_query()`,
+  `status_byte()`, `device_clear()`, `reset()`, `errors_total()`; `ErrorQueue` (16 entries, the
+  last becomes -350); the error codes and status bits as constants.
+- `modbus_view.h` (`rdc::modbus`): `RegisterView::handle(pdu, len, copy, mode, supply, now_ms, out)`
+  → `Step::reply` or `Step::forward` (then `forwarded()` or `forward_failed()`); `write_target()`;
+  `exception_pdu()`; the exception codes.
+- `modbus_tcp.h`: `TcpDeframer` (`feed()`, `next()` → `none`, `frame`, `bad`), `build_tcp_frame()`.
+- `rtu_frame.h`: `RtuDeframer(gap_ms)` (`feed(data, len, now_ms)`, `next(frame, now_ms)` → `none`,
+  `frame`, `dropped`; `gap_due_ms()`), `rtu_request_length()`, `build_rtu_answer()`. The CRC is
+  `modbus_rtu`'s.
+- `oncrpc.h` (`rdc::rpc`): `XdrReader`, `XdrWriter`, `parse_call()`, the reply builders,
+  `RecordReader` and `record_mark()`, `portmap_handle()`, `Vxi11Core(session, links)` with
+  `handle()`, `poll()` (a device_read waiting for its answer), `waiting()`, `release()`. The field
+  order of every message is in the header's comment.
+- `netmask.h`: `parse_net_entry()` → `NetParse` (`ok`, `invalid`, `host_bits`: a network with host
+  bits set is refused, never widened), `net_entry_sentence()`, `format_net_entry()`,
+  `format_ipv4()`, `AllowList` (`add()`, `contains()`, `allows()`).
+
+Tests: `test_scpi`, `test_modbus_view` (with the proof that no single or multi-register write of
+any address reaches 55..62 or 256), `test_modbus_framing`, `test_oncrpc`, `test_netmask`, all on the
+fake supply of `test_host/fake_remote.h`.
 ### MQTT, Home Assistant and notifications (`docs/spec/mqtt-notify.md`)
 
 - `json_writer.h`: `JsonWriter(buf, size)`; `begin_object(key)`, `begin_array(key)`, `end()`,

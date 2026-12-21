@@ -25,6 +25,7 @@ The Control screen sets the supply’s output by hand and shows what it delivers
 | **Protection tripped (code unknown)** | The supply reported a protection the controller cannot name yet, most likely over-temperature. Let it cool, check the fan and the vents, then reset. |
 | **Charging · …** in the status bar | A charge owns the output; the chip shows its phase and state of charge. Tap it for the Battery screen; stop the charge there before changing the output here. |
 | **Program · step 4 of 12** or **Constant power · …** in the status bar | A program or constant power owns the output. Tap it for the Automation screen; stop it there (or with STOP) before changing the output here. |
+| **1 remote client** or **2 remote clients** in the status bar (on a phone a line under it) | Lab software is connected through SCPI, Modbus TCP or the RTU bridge; in *Control* mode it may change the setpoints and the output too. Tap it for Settings › Interfaces to see which programs, or to switch them off. STOP still works from here. |
 
 ## The supply's own protection (OVP and OCP)
 

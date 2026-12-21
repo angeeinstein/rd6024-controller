@@ -40,6 +40,7 @@ set(TESTS modbus_rtu rd_models sim_rd60xx modbus_master poll_scheduler guard pen
           integration charge_profile battery_model charger all_profiles charge_link charge_session
           json program sequencer regulator auto_off automation_session
           rec_format rec_writer rec_reader long_history rec_csv rec_session query lfs_layout
+          scpi modbus_view modbus_framing oncrpc netmask rx_spill
           sha256 mqtt_topics mqtt_payloads mqtt_commands ha_discovery notify)
 foreach(t IN LISTS TESTS)
   add_executable(test_${t} test_${t}.cpp test_main.cpp)

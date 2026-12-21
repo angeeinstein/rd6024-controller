@@ -6,6 +6,20 @@ turns that section into its notes.
 ## [Unreleased]
 
 ### Added
+- Instrument interfaces (phase 6, `docs/spec/instruments.md`), all off until switched on with the
+  admin PIN (`GET`/`PUT /api/interfaces`): SCPI over a raw socket (port 5025) and VXI-11
+  (portmapper 111, core channel 9009) for PyVISA, lxi-tools and LabVIEW; Modbus TCP (502) with the
+  Riden register map; an RTU bridge (8899) for programs that only know a serial port. Each can be
+  read only or in control; an allow list limits the clients. Every write goes through the same
+  guard as the web UI, and the calibration and system registers can never be written. mDNS
+  announces SCPI while it is on; `remote_connected`, `remote_disconnected`, `remote_refused` and
+  `interfaces_changed` events; `state.remote.clients`.
+  VXI-11 answers pipelined calls in order as the client reads them, and `SYST:STOP` in a call
+  still waiting for that runs at once. `SYST:STOP`, `OUTP OFF` and `*RST` never wait behind
+  `*OPC?` or `*WAI`, in every spelling the parser takes, the SCPI path rule included
+  (`OUTP:STAT ON;*WAI;STAT OFF` switches off at once), and a STOP run early keeps its place in the
+  path (`*OPC?;SYST:STOP;ERR?` answers). Control bytes (below 0x20, except tab, CR and LF) in a
+  SCPI command fail it with −102.
 - Recording in the firmware: named recordings on the controller's flash, started by hand
   (`/api/recordings/start`) or with a charge (on by default: voltage, current, power and the probe
   every 10 s) or a run (`record`, off by default). A recording goes on after a restart of the
@@ -152,6 +166,9 @@ turns that section into its notes.
   stalled or oversized upload cannot hold the web server.
 
 ### Fixed
+- `PUT /api/supply/settings` (and a Modbus write of several settings registers) with more than
+  one setting could apply part of it when the supply's write queue was nearly full: the writes of
+  one request are now queued all or none (503, Modbus exception 0x06, and nothing changes).
 - `rd_probe.py`:
   - closed input no longer counts as consent;
   - `write-test` always restores the setpoints;

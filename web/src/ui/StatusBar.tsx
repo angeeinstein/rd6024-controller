@@ -6,7 +6,7 @@ import { api, errorMessage } from '../api/client';
 import type { DevEvent, Owner, PsuLink } from '../api/types';
 import { fmtUtcClock, rssiBars } from '../lib/format';
 import { Icon } from '../lib/icons';
-import { isStale, selectCharge, selectRecording, selectRun, useApp } from '../store/app';
+import { isStale, selectCharge, selectRecording, selectRemote, selectRun, useApp } from '../store/app';
 import { sendStop } from '../store/live';
 import { navigate, useRoute } from '../store/route';
 import { setTheme, useTheme } from '../store/theme';
@@ -112,6 +112,7 @@ export function StatusBar() {
         <span className="pill acc owner">{OWNER_TEXT[owner]}</span>
       ) : null}
       <RecChip />
+      <RemoteChip />
       <QuickMenu />
       <StopButton />
     </div>
@@ -202,6 +203,50 @@ function RecBanner() {
       <i className="recdot" aria-hidden="true" />
       <b>Recording · {fmtClock(r.elapsed_s)}</b>
       <span className="muted lr-main">{r.name}</span>
+      <span className="chev">›</span>
+    </button>
+  );
+}
+
+const REMOTE_TITLE = 'Programs are connected through the instrument interfaces (SCPI, Modbus TCP, RTU bridge). In control mode they may change the setpoints and the output. Tap for Settings › Interfaces.';
+
+/** "1 remote client", "2 remote clients". */
+export function remoteClientsText(n: number): string {
+  return `${n} remote ${n === 1 ? 'client' : 'clients'}`;
+}
+
+function useRemoteCount(): number {
+  const r = useApp(selectRemote);
+  return r && typeof r.clients === 'number' && r.clients > 0 ? r.clients : 0;
+}
+
+/** Programs are connected through the instrument interfaces (SCPI, Modbus TCP, the RTU bridge):
+    something else may change the setpoints. A tap opens Settings › Interfaces. On a phone a line
+    under the status bar instead (RemoteBanner), so STOP keeps its room. */
+function RemoteChip() {
+  const n = useRemoteCount();
+  const stale = useApp(isStale);
+  if (!n) return null;
+  return (
+    <button className={`pill acc chg owner remote${stale ? ' stale' : ''}`} onClick={() => navigate({ tab: 'settings', page: 'interfaces' })} title={REMOTE_TITLE} data-testid="remote-chip">
+      <Icon name="plug" size={15} />
+      <span>{remoteClientsText(n)}</span>
+    </button>
+  );
+}
+
+/** On a phone: the remote clients as a line under the status bar (not on the Interfaces page,
+    which lists them). */
+function RemoteBanner() {
+  const n = useRemoteCount();
+  const stale = useApp(isStale);
+  const page = useRoute((s) => (s.tab === 'settings' ? s.page : null));
+  if (!n || page === 'interfaces') return null;
+  return (
+    <button className={`banner live ownerbar remotebar${stale ? ' stale' : ''}`} onClick={() => navigate({ tab: 'settings', page: 'interfaces' })} title={REMOTE_TITLE} data-testid="remote-banner">
+      <Icon name="plug" size={16} />
+      <b>{remoteClientsText(n)}</b>
+      <span className="muted lr-main">may change the setpoints</span>
       <span className="chev">›</span>
     </button>
   );
@@ -365,6 +410,7 @@ export function Banners() {
     <div className="banners">
       <OwnerBanner />
       <RecBanner />
+      <RemoteBanner />
       {status && !online ? (
         <div className="banner bad" role="alert" data-testid="banner-offline">
           <b>No connection to the controller.</b> The values shown are the last ones received. Check the Wi-Fi; the page reconnects by itself.

@@ -9,10 +9,11 @@ const PAGES: Record<SettingsPage, { label: string; icon: IconName; what: string;
   supply: { label: 'Supply', icon: 'supply', what: 'Its settings, presets M1–M9, clock, Modbus', C: lazy(() => import('./SupplyPage')) },
   limits: { label: 'Limits', icon: 'limits', what: 'Highest voltage, current and power', C: lazy(() => import('./LimitsPage')) },
   wifi: { label: 'Wi-Fi', icon: 'wifi', what: 'Networks, scan, access point', C: lazy(() => import('./WifiPage')) },
+  interfaces: { label: 'Interfaces', icon: 'plug', what: 'SCPI, Modbus TCP, RTU bridge for lab software', C: lazy(() => import('./InterfacesPage')) },
   device: { label: 'Device and firmware', icon: 'chip', what: 'Version, update, health, backup', C: lazy(() => import('./DevicePage')) },
   appearance: { label: 'Appearance', icon: 'palette', what: 'Light or dark', C: lazy(() => import('./AppearancePage')) },
 };
-const ORDER: SettingsPage[] = ['supply', 'limits', 'wifi', 'device', 'appearance'];
+const ORDER: SettingsPage[] = ['supply', 'limits', 'wifi', 'interfaces', 'device', 'appearance'];
 
 export default function SettingsView() {
   const page = useRoute((s) => s.page);

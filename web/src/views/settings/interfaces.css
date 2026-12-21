@@ -1,0 +1,102 @@
+/* Settings › Interfaces (InterfacesPage.tsx): loaded with the page. */
+.if-host {
+  margin: 12px 0 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.if-host .seg {
+  max-width: 100%;
+}
+.if-host .seg button {
+  font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, 'Liberation Mono', monospace;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.if-modes {
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  margin: 10px 0;
+}
+.if-modes .choice {
+  align-items: flex-start;
+  font: inherit;
+}
+.if-modes .choice:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.if-switch {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin: 10px 0;
+  font-size: 13px;
+}
+.if-addr,
+.if-clients {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0 4px;
+}
+.if-addr code,
+.if-clients code,
+.if-switch code,
+.allowlist code {
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.addrline {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  align-items: center;
+}
+.clientrow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+}
+.card.if-off .if-addr code {
+  color: var(--muted);
+}
+.allowlist {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.allowlist li {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.allowlist li .muted {
+  flex: 1;
+}
+.allow-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.allow-add input {
+  flex: 1;
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  /* the address on its own line, what it is for and Copy below it */
+  .addrline {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .addrline code {
+    grid-column: 1 / -1;
+  }
+}

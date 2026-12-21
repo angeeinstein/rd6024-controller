@@ -68,10 +68,18 @@ struct PollTx {
   uint16_t count = 0;               // registers to read or write
   std::array<uint16_t, kMaxWriteRegs> values{};  // for writes and STOP (STOP: register 18 = 0)
   uint32_t seq = 0;                 // identifies a write for on_result()
+  uint32_t tag = 0;                 // the writer's tag from queue_write() (0: none)
 
   bool none() const { return kind == PollKind::none; }
   // Writes of one register use function 6, longer ones function 16.
   bool single() const { return count == 1; }
+};
+
+// One write of a group (PollScheduler::queue_writes): `count` registers from `start`.
+struct WriteSpan {
+  uint16_t start = 0;
+  const uint16_t* values = nullptr;
+  size_t count = 0;
 };
 
 struct SchedulerConfig {
@@ -109,8 +117,16 @@ class PollScheduler {
   void set_status_hz(float hz);
   const SchedulerConfig& config() const { return config_; }
 
-  QueueResult queue_write(uint16_t start, const uint16_t* values, size_t count);
+  // `tag` names the writer (the firmware: an instrument-interface client), so a failure can be
+  // reported to it alone; it comes back in the write's PollTx. A coalesced write takes the newest tag.
+  QueueResult queue_write(uint16_t start, const uint16_t* values, size_t count, uint32_t tag = 0);
   QueueResult queue_write(uint16_t reg, uint16_t value) { return queue_write(reg, &value, 1); }
+  // The writes of one request, all or none: a request must never change the supply in part. Every
+  // write is checked first (refused: none is queued), then the slots they need, counted exactly
+  // as queue_write() would take them (a write to the same registers as the one queued before it
+  // coalesces and needs none); more than free_slots() is full, and none is queued. Otherwise all
+  // are queued in order: queued, or coalesced when every one of them coalesced.
+  QueueResult queue_writes(const WriteSpan* writes, size_t n, uint32_t tag = 0);
   // STOP: output off ahead of everything else. Drops every queued write (they belong to what
   // STOP aborts). Works in every state.
   void request_stop();
@@ -136,6 +152,10 @@ class PollScheduler {
   // checked on the assumption that it would apply (e.g. lower I, then raise V), so they must not
   // go out on their own. A write in flight is not put back after a failure.
   void cancel_writes();
+  // The writers' tags of the queued writes that a cancel or a STOP dropped since the last call,
+  // each once (0, "no tag", is never listed): those writes never reached the supply, so their
+  // writers must hear of it like a failed write. Copies at most `max` into out; returns how many.
+  size_t take_dropped_tags(uint32_t* out, size_t max);
 
   // The next transaction, or kind none when nothing is due yet.
   PollTx next(int64_t now_ms);
@@ -164,14 +184,18 @@ class PollScheduler {
     uint16_t count = 0;
     std::array<uint16_t, kMaxWriteRegs> values{};
     uint8_t attempts = 0;
+    uint32_t tag = 0;
   };
 
   Entry& at(size_t k) { return queue_[(head_ + k) % kWriteQueueSize]; }
   void clear_queue();
+  void note_dropped(uint32_t tag);
   PollTx read_tx(GroupId g) const;
   GroupId pick_slow();
   bool push_front(const Entry& e);
 
+  std::array<uint32_t, kWriteQueueSize> dropped_tags_{};
+  size_t dropped_count_ = 0;
   SchedulerConfig config_;
   const Model* model_ = nullptr;
   float status_hz_;
