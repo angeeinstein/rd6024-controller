@@ -14,6 +14,8 @@ turns that section into its notes.
   guard as the web UI, and the calibration and system registers can never be written. mDNS
   announces SCPI while it is on; `remote_connected`, `remote_disconnected`, `remote_refused` and
   `interfaces_changed` events; `state.remote.clients`.
+  VXI-11 answers pipelined calls in order as the client reads them, and `SYST:STOP` in a call
+  still waiting for that runs at once.
 - Recording in the firmware: named recordings on the controller's flash, started by hand
   (`/api/recordings/start`) or with a charge (on by default: voltage, current, power and the probe
   every 10 s) or a run (`record`, off by default). A recording goes on after a restart of the
@@ -160,6 +162,9 @@ turns that section into its notes.
   stalled or oversized upload cannot hold the web server.
 
 ### Fixed
+- `PUT /api/supply/settings` (and a Modbus write of several settings registers) with more than
+  one setting could apply part of it when the supply's write queue was nearly full: the writes of
+  one request are now queued all or none (503, Modbus exception 0x06, and nothing changes).
 - `rd_probe.py`:
   - closed input no longer counts as consent;
   - `write-test` always restores the setpoints;

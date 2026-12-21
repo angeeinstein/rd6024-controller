@@ -215,6 +215,47 @@ TEST(write_multiple_and_queue_limits) {
   CHECK_EQ(tx.values[0], 1300);
 }
 
+TEST(a_group_of_writes_is_queued_all_or_none) {
+  // A request of several writes (the settings 66 and 67) must never change the supply in part:
+  // with one free slot, neither is queued (they were queued one by one, and 66 went out alone).
+  Started t;
+  for (uint16_t r = 100; t.s.free_slots() > 1; ++r) t.s.queue_write(r, 1);
+  const size_t before = t.s.pending_writes();
+  const uint16_t on = 1, off = 0;
+  const WriteSpan two[] = {{66, &on, 1}, {67, &off, 1}};
+  CHECK_EQ(t.s.queue_writes(two, 2), QueueResult::full);
+  CHECK_EQ(t.s.pending_writes(), before);
+  // One write fits.
+  CHECK_EQ(t.s.queue_writes(two, 1), QueueResult::queued);
+  CHECK_EQ(t.s.pending_writes(), before + 1);
+  CHECK_EQ(t.s.free_slots(), 0u);
+  // A write that coalesces with the newest queued one needs no slot, also when the queue is full.
+  const uint16_t on2 = 0;
+  const WriteSpan again[] = {{66, &on2, 1}};
+  CHECK_EQ(t.s.queue_writes(again, 1), QueueResult::coalesced);
+  // Every write is checked before any is queued: one never-write register refuses the group.
+  Started u;
+  const uint16_t v = 1200;
+  const WriteSpan bad[] = {{8, &v, 1}, {56, &v, 1}};
+  CHECK_EQ(u.s.queue_writes(bad, 2), QueueResult::refused);
+  CHECK_EQ(u.s.pending_writes(), 0u);
+  const WriteSpan empty[] = {{8, nullptr, 1}};
+  CHECK_EQ(u.s.queue_writes(empty, 1), QueueResult::refused);
+  CHECK_EQ(u.s.queue_writes(nullptr, 0), QueueResult::refused);
+  // Within the group, a write to the same registers as the one before it coalesces (counted
+  // exactly, not one slot per write): two slots are enough for 8, 8, 18.
+  for (uint16_t r = 100; u.s.free_slots() > 2; ++r) u.s.queue_write(r, 1);
+  const uint16_t v2 = 1300;
+  const WriteSpan three[] = {{8, &v, 1}, {8, &v2, 1}, {18, &on, 1}};
+  CHECK_EQ(u.s.queue_writes(three, 3), QueueResult::queued);
+  CHECK_EQ(u.s.free_slots(), 0u);
+  // Local mode refuses the whole group.
+  Started w;
+  w.s.set_local(true, w.now);
+  CHECK_EQ(w.s.queue_writes(two, 2), QueueResult::refused);
+  CHECK_EQ(w.s.pending_writes(), 0u);
+}
+
 TEST(status_is_not_starved_by_writes) {
   Started t;
   t.run(1000);

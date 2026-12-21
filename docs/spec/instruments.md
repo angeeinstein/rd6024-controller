@@ -71,7 +71,9 @@ here too. The API is in [`api.md`](api.md#instrument-interfaces).
   client. `SYST:STOP`, `OUTP OFF` and `*RST` in kept lines still run at once (SCPI, `*OPC?`
   below). On Modbus TCP and the bridge the requests waiting behind a forwarded read are kept as
   received, up to 1 KB and the frame being received (all of it scanned for output off, below);
-  more closes the client. Each segment is copied out of the network stack at once, so no Wi-Fi
+  more closes the client. On VXI-11 (and the portmapper) the calls waiting for room to answer are
+  kept the same way, up to 1 KB and the call being received (VXI-11 below); more closes the
+  client. Each segment is copied out of the network stack at once, so no Wi-Fi
   receive buffer is held while a client waits. A client that closes its side still gets what it
   is owed (at most 10 s), then the connection closes.
 - **Events:** the first connect or disconnect of an address on an interface raises
@@ -119,6 +121,22 @@ answers error 15 at once. A `device_write` is taken as far as the 512-byte input
 way), and what the client sends again of the rest, a `SYST:STOP` included, runs once there is
 room: a client that fills the input behind a waiting `*OPC?` and then sends `SYST:STOP` in a
 `device_write` of its own has it run when the wait ends (at most 10 s). The command language is the same as on the raw socket.
+
+**VXI-11 replies are sent before more calls are taken:** a client may send many calls at once
+(pipelined `device_write`/`device_read` pairs); they are answered in order as it reads. A call is
+taken only while the client's 1,400-byte reply buffer has room for the longest reply a call can
+get, 1,064 bytes (a `device_read` of 1,024 bytes: 36 bytes of RPC header, error, reason and
+length, then the data; 4 bytes of record mark); otherwise what is queued is sent and the calls
+wait until the client reads. A waiting `device_read`'s answer waits for the same room. Without
+this, two pipelined pairs that each write a line of 30 `*IDN?` (720 bytes of calls, 1,952 bytes
+of replies) closed the client as one that did not read its answers. **STOP still never waits:**
+while calls wait for room, `SYST:STOP`, `OUTP OFF` and `*RST` in every `device_write` already
+received (up to 1 KB of calls, above) run at once, with the raw socket's rules (complete lines
+only, also a line that spans several writes or began in the input; `SYST:STOP` once and blanked
+out; `OUTP OFF` and `*RST` quietly now and again in their place). The calls themselves only run
+in order, so every read gets the answer to the queries before it. A client that reads nothing
+fills its 1 KB of calls and is then closed. The portmapper on TCP takes a call only with room for
+its longest reply (36 bytes with the mark).
 
 **Parsing:** keywords in short or long form, any case (`VOLT`, `voltage`, `Volt`); optional
 parts in `[ ]` may be left out; a numeric suffix `1` is accepted on every keyword (`OUTP1`);
@@ -240,6 +258,9 @@ over the network.
   (output off) on its own; a value out of its register's range or above a limit → 0x03 (illegal
   data value); a conflict (owner, Local, STOP latched) or a full write queue → 0x06 (busy); the link
   not `ok`, or a value the request needs not known → 0x0B.
+- **A write of several registers applies all or nothing:** a request is checked whole before any
+  of it is queued, and the writes it needs (one per setting for 66–72) are queued all or none, so
+  a write of 66–67 with room for only one write answers 0x06 and changes neither.
 
 ## The RTU bridge
 
@@ -307,7 +328,7 @@ when the supply is on the bench:
 | `src/core/modbus_tcp.{h,cpp}`, `src/core/rtu_frame.{h,cpp}` | MBAP and RTU framing (the RTU CRC is the one in `modbus_rtu`), and the scan that takes an output off from anywhere in what was received. |
 | `src/core/modbus_stream.{h,cpp}` | The requests of one Modbus TCP or bridge client in the order they may run: all in order, or while a forwarded read is on its way only output off. Host-tested. |
 | `src/core/rx_spill.{h,cpp}` | Received bytes into a protocol in chunks, running it in between; the rest kept up to 1 KB, where a waiting SCPI session scans it for `SYST:STOP`, `OUTP OFF` and `*RST` (`Session::run_urgent_in`). Host-tested. |
-| `src/core/oncrpc.{h,cpp}` | ONC RPC / XDR for the portmapper and the VXI-11 core channel. |
+| `src/core/oncrpc.{h,cpp}` | ONC RPC / XDR for the portmapper and the VXI-11 core channel; the record reader keeps the calls that wait (1 KB), and `Vxi11Core::step` takes them in order only with room for the longest reply, running `SYST:STOP`, `OUTP OFF` and `*RST` of the waiting `device_write`s at once meanwhile (`Session::run_urgent_ahead`). Host-tested. |
 | `src/core/netmask.{h,cpp}` | The allowed-clients list (addresses and CIDR networks). |
 | `src/app/instruments.{h,cpp}` | The TCP/UDP servers (one task), the clients, mDNS, the settings, the link to the psu service as source `remote`. ESP-IDF 5.2 allows at most 16 BSD sockets and the web server keeps 10, so the task uses lwIP netconns (not counted against that limit) with an event callback that wakes it: the design of one `select` loop without socket descriptors. Its 12 KB stack (as httpd's: a write runs the same service calls) is in PSRAM (it never writes flash); the high-water mark is logged when the first client leaves. Clients live in PSRAM only (refused when there is none). |
 | `src/app/api_instruments.cpp` | `GET`/`PUT /api/interfaces`. |

@@ -724,19 +724,8 @@ void no_model_text_locked(char *err, size_t len) {
     }
 }
 
-// Queues a write and maps the result to an HTTP status. Caller holds g_mtx.
-int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err, size_t len) {
-    // An on-write or a preset recall (which may switch on with "Take Out") to the real supply.
-    if (!g_svc->sim_on) {
-        for (size_t k = 0; k < count; k++) {
-            const uint16_t reg = static_cast<uint16_t>(start + k);
-            if ((reg == rdc::reg::kOutput && values[k] != 0) || reg == rdc::reg::kPreset) {
-                g_svc->real_out_maybe_on = true;
-            }
-        }
-    }
-    const uint32_t tag = (g_writer_task != nullptr && xTaskGetCurrentTaskHandle() == g_writer_task) ? g_writer_tag : 0;
-    const rdc::QueueResult q = g_svc->sched.queue_write(start, values, count, tag);
+// The HTTP status and sentence of a queue result. Caller holds g_mtx.
+int queue_status_locked(rdc::QueueResult q, char *err, size_t len) {
     switch (q) {
         case rdc::QueueResult::queued:
         case rdc::QueueResult::coalesced:
@@ -755,6 +744,34 @@ int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err
     }
 }
 
+// Queues the writes of one request, all or none (PollScheduler::queue_writes): a request must
+// never change the supply in part, so when the queue has no room for all of them, none is queued
+// (503). One write is the same as queue_locked(). Caller holds g_mtx.
+int queue_group_locked(const rdc::WriteSpan *writes, size_t n, char *err, size_t len) {
+    // An on-write or a preset recall (which may switch on with "Take Out") to the real supply.
+    if (!g_svc->sim_on) {
+        for (size_t w = 0; w < n; w++) {
+            for (size_t k = 0; k < writes[w].count; k++) {
+                const uint16_t reg = static_cast<uint16_t>(writes[w].start + k);
+                if ((reg == rdc::reg::kOutput && writes[w].values[k] != 0) || reg == rdc::reg::kPreset) {
+                    g_svc->real_out_maybe_on = true;
+                }
+            }
+        }
+    }
+    const uint32_t tag = (g_writer_task != nullptr && xTaskGetCurrentTaskHandle() == g_writer_task) ? g_writer_tag : 0;
+    return queue_status_locked(g_svc->sched.queue_writes(writes, n, tag), err, len);
+}
+
+// Queues one write and maps the result to an HTTP status. Caller holds g_mtx.
+int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err, size_t len) {
+    rdc::WriteSpan w;
+    w.start = start;
+    w.values = values;
+    w.count = count;
+    return queue_group_locked(&w, 1, err, len);
+}
+
 // Turns accepted setpoints into writes (as test_integration's apply()). Caller holds g_mtx.
 int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
     Service &s = *g_svc;
@@ -769,26 +786,22 @@ int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
     if (sp.i_set && !(i = rdc::encode_current(*s.model, *sp.i_set, s.state.current_range))) {
         return encode_failed_locked("The current", *sp.i_set, "A", true, err, len);
     }
-    // All or nothing: a request must not change the supply in part. Make sure every write it
-    // needs fits before queueing the first (coalescing may need fewer slots; never more).
-    const size_t needed = ((v || i) ? 1u : 0u) + (sp.on ? 1u : 0u);
-    if (needed > s.sched.free_slots()) {
-        snprintf(err, len, "The supply is busy. Try again in a moment.");
-        return 503;
-    }
-    int status = 200;
+    // All or nothing: a request must not change the supply in part (queue_group_locked).
+    const uint16_t vi[2] = {v ? *v : uint16_t{0}, i ? *i : uint16_t{0}};
+    const uint16_t on = (sp.on && *sp.on) ? 1 : 0;
+    rdc::WriteSpan writes[2];
+    size_t n = 0;
     if (v && i) {
-        const uint16_t vi[2] = {*v, *i};
-        status = queue_locked(rdc::reg::kVSet, vi, 2, err, len);
+        writes[n++] = rdc::WriteSpan{rdc::reg::kVSet, vi, 2};
     } else if (v) {
-        status = queue_locked(rdc::reg::kVSet, &*v, 1, err, len);
+        writes[n++] = rdc::WriteSpan{rdc::reg::kVSet, &vi[0], 1};
     } else if (i) {
-        status = queue_locked(rdc::reg::kISet, &*i, 1, err, len);
+        writes[n++] = rdc::WriteSpan{rdc::reg::kISet, &vi[1], 1};
     }
-    if (status == 200 && sp.on) {
-        const uint16_t on = *sp.on ? 1 : 0;
-        status = queue_locked(rdc::reg::kOutput, &on, 1, err, len);
+    if (sp.on) {
+        writes[n++] = rdc::WriteSpan{rdc::reg::kOutput, &on, 1};
     }
+    const int status = n > 0 ? queue_group_locked(writes, n, err, len) : 200;
     if (status == 200) {
         s.pending.accept(sp);
     }
@@ -3467,14 +3480,19 @@ int psu_service_supply_settings(psu_source_t src, const char *body, char *err, s
             }
         }
     }
+    // One write per setting (as the supply has always been written), queued all or none: with
+    // room for only some of them, none is queued and the request answers 503, so a request never
+    // changes the settings in part (a Modbus write of 66..67 answers exception 0x06 then).
+    rdc::WriteSpan writes[7];
+    size_t n = 0;
     for (size_t k = 0; k < 7; k++) {
-        if (!present[k]) {
-            continue;
+        if (present[k]) {
+            writes[n++] = rdc::WriteSpan{kFields[k].reg, &values[k], 1};
         }
-        const int status = queue_locked(kFields[k].reg, &values[k], 1, err, err_len);
-        if (status != 200) {
-            return status;
-        }
+    }
+    const int status = queue_group_locked(writes, n, err, err_len);
+    if (status != 200) {
+        return status;
     }
     g_svc->sched.refresh_all(); // read the settings back soon
     return 200;

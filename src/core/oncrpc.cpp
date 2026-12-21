@@ -186,6 +186,79 @@ RecordReader::Result RecordReader::next() {
   }
 }
 
+bool RecordReader::message_end(size_t start, bool first, size_t& end) const {
+  size_t total = (first && !complete_) ? msg_len_ : 0;
+  size_t pos = start;
+  for (;;) {
+    if (raw_len_ - pos < kRecordMarkLen) return false;
+    const uint32_t mark = get32(raw_.data() + pos);
+    const size_t frag = mark & 0x7FFFFFFFu;
+    if (total + frag > kMaxRecord || raw_len_ - pos - kRecordMarkLen < frag) return false;
+    total += frag;
+    pos += kRecordMarkLen + frag;
+    if ((mark & 0x80000000u) != 0) {
+      end = pos;
+      return true;
+    }
+  }
+}
+
+bool RecordReader::locate(size_t k, size_t& start, size_t& end) const {
+  start = 0;
+  for (size_t idx = 0;; ++idx) {
+    if (!message_end(start, idx == 0, end)) return false;
+    if (idx == k) return true;
+    start = end;
+  }
+}
+
+size_t RecordReader::waiting() const {
+  size_t n = 0;
+  size_t start = 0, end = 0;
+  while (message_end(start, n == 0, end)) {
+    ++n;
+    start = end;
+  }
+  return n;
+}
+
+bool RecordReader::peek(size_t k, uint8_t* buf, size_t cap, size_t& len) const {
+  size_t start, end;
+  if (!locate(k, start, end)) return false;
+  len = 0;
+  if (k == 0 && !complete_ && msg_len_ > 0) {
+    if (msg_len_ > cap) return false;
+    std::memcpy(buf, msg_.data(), msg_len_);
+    len = msg_len_;
+  }
+  for (size_t pos = start; pos < end;) {
+    const size_t frag = get32(raw_.data() + pos) & 0x7FFFFFFFu;
+    if (frag > cap - len) return false;
+    if (frag > 0) std::memcpy(buf + len, raw_.data() + pos + kRecordMarkLen, frag);
+    len += frag;
+    pos += kRecordMarkLen + frag;
+  }
+  return true;
+}
+
+void RecordReader::poke(size_t k, const uint8_t* buf, size_t len) {
+  size_t start, end;
+  if (!locate(k, start, end)) return;
+  size_t off = 0;
+  if (k == 0 && !complete_ && msg_len_ > 0) {
+    const size_t n = msg_len_ < len ? msg_len_ : len;
+    std::memcpy(msg_.data(), buf, n);
+    off = n;
+  }
+  for (size_t pos = start; pos < end && off < len;) {
+    const size_t frag = get32(raw_.data() + pos) & 0x7FFFFFFFu;
+    const size_t n = frag < len - off ? frag : len - off;
+    if (n > 0) std::memcpy(raw_.data() + pos + kRecordMarkLen, buf + off, n);
+    off += n;
+    pos += kRecordMarkLen + frag;
+  }
+}
+
 void RecordReader::clear() {
   raw_len_ = 0;
   msg_len_ = 0;
@@ -394,6 +467,103 @@ size_t Vxi11Core::handle(const uint8_t* msg, size_t len, int64_t now_ms, uint8_t
       accepted_reply(w, h.xid, kProcUnavail);
       return w.ok() ? w.len() : 0;
   }
+}
+
+Vxi11Core::Next Vxi11Core::step(RecordReader& rec, size_t room, int64_t now_ms, uint8_t* out, size_t cap,
+                                VxiAheadWork& work, size_t& len) {
+  len = 0;
+  if (room < kVxiMaxReplyLen + kRecordMarkLen) {
+    return urgent_ahead(rec, work, now_ms) > 0 || read_waiting_ ? Next::held : Next::none;
+  }
+  if (read_waiting_) {
+    len = poll(now_ms, out, cap);
+    if (len > 0) return Next::reply;
+  }
+  switch (rec.next()) {
+    case RecordReader::Result::bad: return Next::bad;
+    case RecordReader::Result::none: return Next::none;
+    case RecordReader::Result::message: break;
+  }
+  if (ahead_done_ > 0) --ahead_done_;  // the front call was scanned: it leaves the waiting ones
+  len = handle(rec.message(), rec.message_len(), now_ms, out, cap);
+  return Next::reply;
+}
+
+bool Vxi11Core::write_data(const uint8_t* msg, size_t len, const uint8_t*& data, uint32_t& data_len,
+                           uint32_t& flags) const {
+  CallHeader h;
+  XdrReader a;
+  if (parse_call(msg, len, h, a) != CallParse::ok) return false;
+  if (h.prog != kVxi11CoreProg || h.vers != kVxi11CoreVers || h.proc != kDeviceWrite) return false;
+  uint32_t lid, io_timeout, lock_timeout;
+  if (!a.u32(lid) || !a.u32(io_timeout) || !a.u32(lock_timeout) || !a.u32(flags) ||
+      !a.opaque(data, data_len, kMaxRecord)) {
+    return false;
+  }
+  return lid_ != 0 && lid == lid_;
+}
+
+size_t Vxi11Core::urgent_ahead(RecordReader& rec, VxiAheadWork& work, int64_t now_ms) {
+  const size_t count = rec.waiting();
+  if (count <= ahead_done_ || lid_ == 0) {
+    if (count < ahead_done_) ahead_done_ = count;  // cannot happen: only step() takes calls
+    return count;
+  }
+  // The data of the waiting device_writes as the session will get it, in order: each write's
+  // data, and a '\n' where the END flag ends a line that its data did not end (end_of_message()).
+  // It continues the input's last line. `from`: where the writes not scanned before start.
+  char* text = work.text.data();
+  const size_t cap = work.text.size();
+  const bool open_at_start = session_.input_open_line();
+  size_t text_len = 0;
+  size_t from = 0;
+  bool open = open_at_start;
+  for (size_t k = 0; k < count; ++k) {
+    if (k == ahead_done_) from = text_len;
+    size_t mlen = 0;
+    const uint8_t* data;
+    uint32_t data_len, flags;
+    if (!rec.peek(k, work.msg.data(), work.msg.size(), mlen) ||
+        !write_data(work.msg.data(), mlen, data, data_len, flags)) {
+      continue;
+    }
+    if (data_len + 1 > cap - text_len) break;  // cannot happen: the reader holds less
+    std::memcpy(text + text_len, data, data_len);
+    text_len += data_len;
+    if (data_len > 0) open = data[data_len - 1] != '\n';
+    if ((flags & kVxiEnd) != 0 && open) {
+      text[text_len++] = '\n';
+      open = false;
+    }
+  }
+  session_.run_urgent_ahead(text, text_len, from, now_ms);
+  ahead_done_ = count;
+  // A STOP that ran is blanked out in `text`: the same in the waiting calls, so it runs once. The
+  // same walk as above (blanking changes no length, no flag and no '\n').
+  size_t pos = 0;
+  open = open_at_start;
+  for (size_t k = 0; k < count; ++k) {
+    size_t mlen = 0;
+    const uint8_t* data;
+    uint32_t data_len, flags;
+    if (!rec.peek(k, work.msg.data(), work.msg.size(), mlen) ||
+        !write_data(work.msg.data(), mlen, data, data_len, flags)) {
+      continue;
+    }
+    if (data_len + 1 > cap - pos) break;
+    uint8_t* d = work.msg.data() + (data - work.msg.data());
+    if (data_len > 0) open = d[data_len - 1] != '\n';
+    if (std::memcmp(d, text + pos, data_len) != 0) {
+      std::memcpy(d, text + pos, data_len);
+      rec.poke(k, work.msg.data(), mlen);
+    }
+    pos += data_len;
+    if ((flags & kVxiEnd) != 0 && open) {
+      ++pos;
+      open = false;
+    }
+  }
+  return count;
 }
 
 size_t Vxi11Core::poll(int64_t now_ms, uint8_t* out, size_t cap) {

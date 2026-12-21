@@ -139,6 +139,16 @@ class Session {
   // ones) make it scan again from its start. Call it after process() while busy(), with the
   // caller's buffer as it stands (not while it is being fed).
   void run_urgent_in(char* extra, size_t len, int64_t now_ms);
+  // SYST:STOP, OUTP OFF and *RST in text that waits before it is even fed, whether or not a wait
+  // holds the input (VXI-11: the data of device_writes received while calls wait for room to
+  // answer, Vxi11Core::step). `ahead` continues the input's last line, with the rules of
+  // run_urgent_in: complete lines only, none longer than kMaxLine; STOP runs once and is blanked
+  // out (in `ahead`, and in the input for its part of a line that spans both); output off and *RST
+  // run quietly now and again in their place. Only lines whose '\n' is at `from` or later run
+  // (the caller scanned the text before `from` already).
+  void run_urgent_ahead(char* ahead, size_t len, size_t from, int64_t now_ms);
+  // The input ends in the middle of a line (VXI-11's END then adds a '\n', end_of_message()).
+  bool input_open_line() const { return in_len_ > 0 && in_[in_len_ - 1] != '\n'; }
   // Bytes in the input that are not executed yet.
   size_t input_len() const { return in_len_; }
 
@@ -174,6 +184,9 @@ class Session {
   // overlong line).
   void urgent_lines(char* buf, size_t len, bool skip_first, int64_t now_ms);
   void urgent_units(char* buf, size_t len, int64_t now_ms);
+  // The urgent commands of the line that starts after the input's last '\n' and ends in
+  // extra[0..nl) (nl: the position of extra's first '\n').
+  void urgent_joined(char* extra, size_t nl, int64_t now_ms);
   void exec_unit(const char* text, size_t len, int64_t now_ms);
   void error(int16_t code, const char* detail = nullptr);
   void answer(const char* text);

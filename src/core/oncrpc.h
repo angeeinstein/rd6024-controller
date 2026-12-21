@@ -139,6 +139,13 @@ void rpc_mismatch_reply(XdrWriter& w, uint32_t xid);
 // --- TCP record marking ----------------------------------------------------------------------
 
 constexpr size_t kMaxRecord = 1024;  // the largest call accepted (a device_write of 512 bytes fits)
+constexpr size_t kRecordMarkLen = 4;
+// Calls received behind the one being taken are kept in the reader, up to this many bytes beside
+// the largest call: while calls wait for room to answer (Vxi11Core::step), everything the client
+// sent is here, where the urgent SCPI commands of its device_writes are found. More, and the
+// caller closes the connection (it sends calls without reading the answers).
+constexpr size_t kRecordKeep = 1024;
+constexpr size_t kRecordBuf = kMaxRecord + 2 * kRecordMarkLen + kRecordKeep;
 
 class RecordReader {
  public:
@@ -153,8 +160,22 @@ class RecordReader {
   size_t message_len() const { return msg_len_; }
   void clear();
 
+  // The complete messages that wait in the reader (received, not yet taken by next()), without
+  // taking them: how many there are; the k-th of them (0: the one next() returns next),
+  // reassembled into buf (false: there is no such message, or it does not fit cap); and writing
+  // buf[0..len) back into it, len being its length (a command blanked out by an urgent scan).
+  size_t waiting() const;
+  bool peek(size_t k, uint8_t* buf, size_t cap, size_t& len) const;
+  void poke(size_t k, const uint8_t* buf, size_t len);
+
  private:
-  std::array<uint8_t, kMaxRecord + 8> raw_{};
+  // Where the waiting message that starts at raw_[start] ends (after its last fragment); false
+  // when it is not complete. `first`: the message next() has started (fragments in msg_).
+  bool message_end(size_t start, bool first, size_t& end) const;
+  // The raw_ offset where the k-th waiting message starts and ends; false when it is not there.
+  bool locate(size_t k, size_t& start, size_t& end) const;
+
+  std::array<uint8_t, kRecordBuf> raw_{};
   size_t raw_len_ = 0;
   std::array<uint8_t, kMaxRecord> msg_{};
   size_t msg_len_ = 0;
@@ -169,12 +190,21 @@ void record_mark(uint32_t len, uint8_t* out);
 // Answers one portmapper call (a UDP datagram, or one TCP record without its mark). `core_port` is
 // the VXI-11 core channel's TCP port. Returns the reply's length in out, 0 for no reply.
 size_t portmap_handle(const uint8_t* msg, size_t len, uint16_t core_port, uint8_t* out, size_t cap);
+// The longest portmapper reply: PROG_MISMATCH, the accepted-reply header (6 words) and the low and
+// high version. A TCP caller takes a call only with room for this and its record mark.
+constexpr size_t kPmapMaxReply = 8 * 4;
 
 // --- VXI-11 core channel -------------------------------------------------------------------------
 
 constexpr uint32_t kVxiMaxRecvSize = 512;   // create_link's maxRecvSize: data per device_write
 constexpr uint32_t kVxiMaxReadSize = 1024;  // device_read answers at most this many bytes
-constexpr size_t kVxiMaxReply = kVxiMaxReadSize + 64;
+// The longest reply a core-channel call can get: a device_read of kVxiMaxReadSize bytes, after the
+// accepted-reply header (xid, REPLY, MSG_ACCEPTED, verifier flavor and length, accept_stat: 6
+// words) and Device_ReadResp's error, reason and data length (3 words). Every other reply is at
+// most 10 words (create_link). Its record mark comes on top (kRecordMarkLen).
+constexpr size_t kVxiMaxReplyLen = 9 * 4 + kVxiMaxReadSize;
+constexpr size_t kVxiMaxReply = kVxiMaxReadSize + 64;  // a reply buffer that holds any reply
+static_assert(kVxiMaxReplyLen <= kVxiMaxReply, "a reply buffer must hold the longest reply");
 constexpr uint32_t kVxiMaxIoTimeoutMs = 60000;
 
 enum VxiError : uint32_t {
@@ -195,9 +225,33 @@ struct VxiLinks {
   uint32_t next_lid = 1;
 };
 
+// Work space for Vxi11Core::step's scan of the calls that wait (one per task: the caller's).
+struct VxiAheadWork {
+  std::array<uint8_t, kMaxRecord> msg{};                 // one waiting call, reassembled
+  std::array<char, kMaxRecord + kRecordBuf> text{};      // the data of the waiting device_writes
+};
+
 // One core-channel TCP connection.
 class Vxi11Core {
  public:
+  enum class Next : uint8_t {
+    reply,  // a call was taken (or the waiting read answered): `len` bytes of reply (0: none)
+    none,   // no complete call waits
+    held,   // calls (or the waiting read's answer) wait for room (see step)
+    bad,    // a message longer than kMaxRecord: close the connection
+  };
+  // The connection's calls in order, paced by the room the caller has for replies (`room`: free
+  // bytes in its output buffer). A call is taken, or the waiting device_read answered, only with
+  // room for the longest reply and its record mark (kVxiMaxReplyLen + kRecordMarkLen), so a
+  // client that sends many calls at once gets them answered as it reads (instruments.md) and is
+  // not mistaken for one that never reads. While calls are held, SYST:STOP, OUTP OFF and *RST in
+  // the device_writes waiting in `rec` (all of what the client sent: kRecordKeep) run at once
+  // (Session::run_urgent_ahead): STOP never waits for the client to read. The calls themselves
+  // still run in order once there is room (STOP is blanked out where it ran; output off and *RST
+  // run again in their place). Call it until it returns none or held, sending each reply.
+  Next step(RecordReader& rec, size_t room, int64_t now_ms, uint8_t* out, size_t cap, VxiAheadWork& work,
+            size_t& len);
+
   Vxi11Core(scpi::Session& session, VxiLinks& links) : session_(session), links_(links) {}
   ~Vxi11Core() { release(); }
   Vxi11Core(const Vxi11Core&) = delete;
@@ -219,6 +273,11 @@ class Vxi11Core {
 
  private:
   size_t read_reply(uint32_t xid, int64_t now_ms, bool timed_out, uint8_t* out, size_t cap);
+  // The urgent SCPI commands of the device_writes for this link that wait in `rec`. Returns how
+  // many complete calls wait.
+  size_t urgent_ahead(RecordReader& rec, VxiAheadWork& work, int64_t now_ms);
+  // The data and flags of a device_write for this link in msg (false: another call).
+  bool write_data(const uint8_t* msg, size_t len, const uint8_t*& data, uint32_t& data_len, uint32_t& flags) const;
 
   scpi::Session& session_;
   VxiLinks& links_;
@@ -229,6 +288,7 @@ class Vxi11Core {
   uint32_t read_flags_ = 0;
   uint8_t read_term_ = 0;
   int64_t read_deadline_ms_ = 0;
+  size_t ahead_done_ = 0;  // waiting calls whose urgent commands already ran (from the front)
 };
 
 }  // namespace rpc

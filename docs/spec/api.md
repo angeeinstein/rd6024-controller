@@ -22,7 +22,9 @@ Conventions:
     (the parser would run out of stack);
   - after a refused body (400, 408, 413) the server closes the connection, so it does not have to
     read the rest;
-  - 503 means the supply's write queue is full.
+  - 503 means the supply's write queue is full. A request that needs several writes (V and I
+    with the output, several settings) has them queued all or none: when the queue has no room
+    for all of them, none is queued and nothing changes.
 - Every response carries `Cache-Control: no-store`, except hashed static assets.
 - **Against requests from other web sites (CSRF):**
   - **The header:** every request that changes something (`POST`, `PUT`, `DELETE` under `/api`)

@@ -704,29 +704,48 @@ void Session::run_urgent_in(char* extra, size_t len, int64_t now_ms) {
     size_t nl = 0;
     while (nl < len && extra[nl] != '\n') ++nl;
     if (nl == len) return;  // not complete yet
-    size_t tail = in_len_;
-    while (tail > 0 && in_[tail - 1] != '\n') --tail;
-    const size_t head = in_len_ - tail;
-    const bool dropped = discarding_ && tail == 0;  // the rest of an overlong line
-    if (!dropped && head + nl <= kMaxLine) {
-      if (head == 0) {
-        urgent_units(extra, nl, now_ms);
-      } else {
-        // One line in two buffers: scanned as one, and written back (STOP blanked in both parts).
-        std::array<char, kMaxLine> joined;
-        std::memcpy(joined.data(), in_.data() + tail, head);
-        std::memcpy(joined.data() + head, extra, nl);
-        urgent_units(joined.data(), head + nl, now_ms);
-        std::memcpy(in_.data() + tail, joined.data(), head);
-        std::memcpy(extra, joined.data() + head, nl);
-      }
-    }
+    urgent_joined(extra, nl, now_ms);
     pos = nl + 1;
   }
   size_t last_nl = len;
   while (last_nl > pos && extra[last_nl - 1] != '\n') --last_nl;
   if (last_nl > pos) urgent_lines(extra + pos, last_nl - pos, false, now_ms);
   urgent_extra_pos_ = last_nl > pos ? last_nl : pos;
+}
+
+void Session::urgent_joined(char* extra, size_t nl, int64_t now_ms) {
+  size_t tail = in_len_;
+  while (tail > 0 && in_[tail - 1] != '\n') --tail;
+  const size_t head = in_len_ - tail;
+  const bool dropped = discarding_ && tail == 0;  // the rest of an overlong line
+  if (dropped || head + nl > kMaxLine) return;
+  if (head == 0) {
+    urgent_units(extra, nl, now_ms);
+    return;
+  }
+  // One line in two buffers: scanned as one, and written back (STOP blanked in both parts).
+  std::array<char, kMaxLine> joined;
+  std::memcpy(joined.data(), in_.data() + tail, head);
+  std::memcpy(joined.data() + head, extra, nl);
+  urgent_units(joined.data(), head + nl, now_ms);
+  std::memcpy(in_.data() + tail, joined.data(), head);
+  std::memcpy(extra, joined.data() + head, nl);
+}
+
+void Session::run_urgent_ahead(char* ahead, size_t len, size_t from, int64_t now_ms) {
+  size_t nl = 0;
+  while (nl < len && ahead[nl] != '\n') ++nl;
+  if (nl == len) return;  // no complete line yet
+  if (nl >= from) urgent_joined(ahead, nl, now_ms);
+  size_t pos = nl + 1;
+  while (pos < len) {
+    size_t end = pos;
+    while (end < len && ahead[end] != '\n') ++end;
+    if (end == len) break;  // the last line is not complete yet
+    // As process() takes lines: one longer than kMaxLine is dropped with -363, nothing of it runs.
+    if (end >= from && end - pos <= kMaxLine) urgent_units(ahead + pos, end - pos, now_ms);
+    pos = end + 1;
+  }
 }
 
 void Session::process(int64_t now_ms) {

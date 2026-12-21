@@ -92,9 +92,12 @@ constexpr uint32_t kTaskStack = 12288;
 constexpr UBaseType_t kTaskPriority = 5; // as httpd: below the psu task (10)
 
 // Received bytes the protocol cannot take yet (a *OPC? waits) are kept up to RxSpill::kCapacity
-// (1 KB) per client; more closes the client. Modbus TCP and the bridge keep none here: their
-// requests wait in the request stream itself (kRequestKeep, 1 KB and a frame), where every byte is
-// scanned for output off (modbus_stream.h); more closes the client.
+// (1 KB) per client on the raw SCPI socket; more closes the client. Modbus TCP and the bridge keep
+// none here: their requests wait in the request stream itself (kRequestKeep, 1 KB and a frame),
+// where every byte is scanned for output off (modbus_stream.h). VXI-11 and the portmapper keep
+// none here either: their calls wait in the record reader (rpc::kRecordKeep, 1 KB and a call),
+// where the device_writes are scanned for SYST:STOP, OUTP OFF and *RST (Vxi11Core::step). More
+// closes the client.
 // A received segment is copied out at once into the task's rx buffer, which holds the largest one
 // lwIP can hand over: a client cannot send more than the receive window before it is read.
 constexpr size_t kRxBuf = TCP_WND;
@@ -104,6 +107,11 @@ constexpr size_t kOutBuf = 1400; // bytes waiting to be sent per client (a VXI-1
 constexpr size_t kMaxReply = 260;
 constexpr size_t kUrgentReply = 16;
 static_assert(kOutBuf >= kMaxReply + kUrgentReply, "a Modbus reply must always fit");
+// VXI-11 and the portmapper take a call only with room for the longest reply it can get and its
+// record mark (1,064 bytes: a device_read of 1 KB; the portmapper 36): Vxi11Core::step.
+constexpr size_t kVxiNeed = rdc::rpc::kVxiMaxReplyLen + rdc::rpc::kRecordMarkLen;
+constexpr size_t kPmapNeed = rdc::rpc::kPmapMaxReply + rdc::rpc::kRecordMarkLen;
+static_assert(kOutBuf >= kVxiNeed && kOutBuf >= kPmapNeed, "an RPC reply must always fit");
 
 // --- configuration (NVS remote/cfg) -------------------------------------------------------------
 
@@ -391,13 +399,9 @@ class Adapter : public rdc::RemoteSupply {
 
 rdc::rpc::VxiLinks g_links; // instr task only
 
-bool is_modbus(Kind k) {
-    return k == Kind::modbus || k == Kind::rtu;
-}
-
 struct Conn {
     explicit Conn(Kind k)
-        : kind(k), spill(is_modbus(k) ? 0 : rdc::RxSpill::kCapacity), session(adapter), vxi(session, g_links),
+        : kind(k), spill(k == Kind::scpi_raw ? rdc::RxSpill::kCapacity : 0), session(adapter), vxi(session, g_links),
           mb(k == Kind::rtu ? rdc::modbus::RequestStream::Framing::rtu : rdc::modbus::RequestStream::Framing::tcp) {}
     ~Conn() = default;
 
@@ -498,6 +502,7 @@ struct Ctx {
     uint32_t next_tag = 1;
     bool stack_logged = false;
     uint8_t scratch[rdc::rpc::kVxiMaxReply + 8];
+    rdc::rpc::VxiAheadWork ahead; // Vxi11Core::step's scan of the calls that wait
     uint8_t rx[kRxBuf]; // one received segment, copied out of lwIP (service)
 };
 Ctx *g_ctx = nullptr;
@@ -1044,25 +1049,30 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
         case Kind::vxi_core: {
             c.session.set_mode(x.cfg.scpi);
             c.session.process(now);
-            if (c.vxi.waiting()) {
-                const size_t n = c.vxi.poll(now, x.scratch, sizeof(x.scratch));
-                if (n > 0) {
-                    rpc_reply(c, x.scratch, n, now);
-                }
-            }
-            // Calls keep being handled while a read waits (a device_write with SYST:STOP must not
-            // wait behind it); the core answers a second read at once.
+            // Calls in order, each only with room for the longest reply (Vxi11Core::step): what is
+            // queued is sent first when the room is short, and when it still is, the calls wait
+            // until the client reads (SENDPLUS wakes the task). Without this, a batch of pipelined
+            // calls would overflow the output buffer and be taken for a client that does not read.
+            // While they wait, SYST:STOP, OUTP OFF and *RST in the waiting device_writes run at
+            // once. Calls also keep being handled while a read waits (a device_write with
+            // SYST:STOP must not wait behind it); the core answers a second read at once.
             while (!c.closing) {
-                const auto r = c.rec.next();
-                if (r == rdc::rpc::RecordReader::Result::bad) {
+                if (sizeof(c.out) - c.out_len < kVxiNeed) {
+                    flush(c);
+                    if (c.closing) {
+                        return false;
+                    }
+                }
+                size_t n = 0;
+                const auto r = c.vxi.step(c.rec, sizeof(c.out) - c.out_len, now, x.scratch, sizeof(x.scratch), x.ahead, n);
+                if (r == rdc::rpc::Vxi11Core::Next::bad) {
                     snprintf(c.why, sizeof(c.why), "it sent a message that is too long");
                     c.closing = true;
                     return false;
                 }
-                if (r == rdc::rpc::RecordReader::Result::none) {
+                if (r != rdc::rpc::Vxi11Core::Next::reply) {
                     break;
                 }
-                const size_t n = c.vxi.handle(c.rec.message(), c.rec.message_len(), now, x.scratch, sizeof(x.scratch));
                 if (n > 0) {
                     rpc_reply(c, x.scratch, n, now);
                 }
@@ -1070,7 +1080,14 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
             return c.vxi.waiting() || c.session.busy();
         }
         case Kind::pmap_tcp: {
+            // As VXI-11: a call only with room for its reply (36 bytes with the mark).
             while (!c.closing) {
+                if (sizeof(c.out) - c.out_len < kPmapNeed) {
+                    flush(c);
+                    if (c.closing || sizeof(c.out) - c.out_len < kPmapNeed) {
+                        return false;
+                    }
+                }
                 const auto r = c.rec.next();
                 if (r == rdc::rpc::RecordReader::Result::bad) {
                     c.closing = true;

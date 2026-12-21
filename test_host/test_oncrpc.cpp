@@ -473,3 +473,289 @@ TEST(vxi11_stop_queued_behind_a_waiting_read_runs_when_it_comes_through_the_spil
   const std::vector<uint32_t> want = {12, 9};
   CHECK(sink.written == want);
 }
+
+TEST(portmapper_replies_fit_the_room_a_tcp_caller_keeps) {
+  // instruments.cpp takes a portmapper call only with room for kPmapMaxReply and the mark.
+  uint8_t out[128];
+  const std::vector<std::vector<uint8_t>> calls = {
+      call(1, kPmapProg, 2, 0, {}),                                  // NULL
+      call(2, kPmapProg, 2, 3, {kVxi11CoreProg, 1, kProtoTcp, 0}),   // GETPORT
+      call(3, kPmapProg, 3, 3, {}),                                  // PROG_MISMATCH: the longest
+      call(4, 100003, 3, 0, {}),                                     // PROG_UNAVAIL
+      call(5, kPmapProg, 2, 3, {kVxi11CoreProg}),                    // GARBAGE_ARGS
+  };
+  size_t longest = 0;
+  for (const auto& c : calls) {
+    const size_t n = portmap_handle(c.data(), c.size(), 9009, out, sizeof(out));
+    CHECK(n > 0 && n <= kPmapMaxReply);
+    if (n > longest) longest = n;
+  }
+  CHECK_EQ(longest, kPmapMaxReply);
+}
+
+TEST(record_reader_shows_the_waiting_messages_without_taking_them) {
+  RecordReader rr;
+  // "ab" + "c" in two fragments, then "xyz", then the start of a third message.
+  const uint8_t s[] = {0x00, 0, 0, 2, 'a', 'b', 0x80, 0, 0, 1, 'c', 0x80, 0, 0, 3, 'x', 'y', 'z', 0x80, 0, 0, 5, 'q'};
+  CHECK_EQ(rr.feed(s, sizeof(s)), sizeof(s));
+  CHECK_EQ(rr.waiting(), 2u);
+  uint8_t buf[16];
+  size_t len = 0;
+  REQUIRE(rr.peek(0, buf, sizeof(buf), len));
+  CHECK_EQ(std::string(reinterpret_cast<const char*>(buf), len), std::string("abc"));
+  REQUIRE(rr.peek(1, buf, sizeof(buf), len));
+  CHECK_EQ(std::string(reinterpret_cast<const char*>(buf), len), std::string("xyz"));
+  CHECK(!rr.peek(2, buf, sizeof(buf), len));
+  CHECK(!rr.peek(0, buf, 2, len));  // does not fit
+  // Written back in place, across the fragments.
+  const uint8_t blank[] = {'A', ' ', 'C'};
+  rr.poke(0, blank, sizeof(blank));
+  REQUIRE(rr.next() == RecordReader::Result::message);
+  CHECK_EQ(std::string(reinterpret_cast<const char*>(rr.message()), rr.message_len()), std::string("A C"));
+  CHECK_EQ(rr.waiting(), 1u);
+  REQUIRE(rr.peek(0, buf, sizeof(buf), len));
+  CHECK_EQ(std::string(reinterpret_cast<const char*>(buf), len), std::string("xyz"));
+  REQUIRE(rr.next() == RecordReader::Result::message);
+  // A message next() has started (its first fragment taken into the message): peek joins it.
+  RecordReader part;
+  const uint8_t p1[] = {0x00, 0, 0, 2, 'h', 'i'};
+  part.feed(p1, sizeof(p1));
+  CHECK(part.next() == RecordReader::Result::none);
+  CHECK_EQ(part.waiting(), 0u);
+  const uint8_t p2[] = {0x80, 0, 0, 1, '!'};
+  part.feed(p2, sizeof(p2));
+  CHECK_EQ(part.waiting(), 1u);
+  REQUIRE(part.peek(0, buf, sizeof(buf), len));
+  CHECK_EQ(std::string(reinterpret_cast<const char*>(buf), len), std::string("hi!"));
+  const uint8_t up[] = {'H', 'I', '?'};
+  part.poke(0, up, sizeof(up));
+  REQUIRE(part.next() == RecordReader::Result::message);
+  CHECK_EQ(std::string(reinterpret_cast<const char*>(part.message()), part.message_len()), std::string("HI?"));
+  // The reader keeps a whole call and kRecordKeep more.
+  RecordReader full;
+  std::vector<uint8_t> lots(kRecordBuf + 10, 0);
+  CHECK_EQ(full.feed(lots.data(), lots.size()), kRecordBuf);
+}
+
+namespace {
+
+// The firmware's VXI-11 loop (instruments.cpp, run_protocol): an output buffer of 1,400 bytes
+// (kOutBuf), Vxi11Core::step with its room, each reply queued with its record mark. The client
+// reads when the test says so.
+struct Wire {
+  static constexpr size_t kOut = 1400;
+  Link& l;
+  RecordReader rec;
+  VxiAheadWork work;
+  std::vector<uint8_t> out;
+  bool overflow = false;
+  explicit Wire(Link& link) : l(link) {}
+  void send(const std::vector<uint8_t>& msg) {
+    std::vector<uint8_t> s;
+    add_record(s, msg);
+    REQUIRE(rec.feed(s.data(), s.size()) == s.size());
+  }
+  Vxi11Core::Next run() {
+    for (;;) {
+      size_t n = 0;
+      const Vxi11Core::Next r = l.core.step(rec, kOut - out.size(), l.now, l.out, sizeof(l.out), work, n);
+      if (r != Vxi11Core::Next::reply) return r;
+      if (n == 0) continue;
+      if (n + 4 > kOut - out.size()) {
+        overflow = true;  // queue_out() would close the client
+        return r;
+      }
+      uint8_t mark[4];
+      record_mark(static_cast<uint32_t>(n), mark);
+      out.insert(out.end(), mark, mark + 4);
+      out.insert(out.end(), l.out, l.out + n);
+    }
+  }
+  // The client reads everything queued: the replies, without their marks.
+  std::vector<std::vector<uint8_t>> read() {
+    std::vector<std::vector<uint8_t>> r;
+    size_t pos = filler;  // what fill() put there is not a reply
+    filler = 0;
+    while (pos + 4 <= out.size()) {
+      const size_t n = (static_cast<size_t>(out[pos + 1]) << 16) | (static_cast<size_t>(out[pos + 2]) << 8) | out[pos + 3];
+      if (pos + 4 + n > out.size()) {
+        CHECK(false);  // a reply cut short
+        break;
+      }
+      r.emplace_back(out.begin() + static_cast<std::ptrdiff_t>(pos + 4), out.begin() + static_cast<std::ptrdiff_t>(pos + 4 + n));
+      pos += 4 + n;
+    }
+    out.clear();
+    return r;
+  }
+  std::vector<uint8_t> write_call(uint32_t xid, const char* text, uint32_t flags = kVxiEnd) {
+    return call(xid, kVxi11CoreProg, 1, 11, {l.lid, 1000, 0, flags}, bytes(text), true);
+  }
+  std::vector<uint8_t> read_call(uint32_t xid) { return call(xid, kVxi11CoreProg, 1, 12, {l.lid, 1024, 2000, 0, 0, 0}); }
+  // Fills the output buffer as a client that has not read yet would have it.
+  void fill(size_t n) {
+    out.assign(n, 0);
+    filler = n;
+  }
+  size_t filler = 0;
+};
+
+size_t stops(const FakeRemote& f) {
+  size_t n = 0;
+  for (const auto& c : f.calls) n += c.kind == FakeRemote::Kind::stop ? 1u : 0u;
+  return n;
+}
+
+}  // namespace
+
+TEST(pipelined_calls_are_answered_as_the_client_reads_never_beyond_the_output_buffer) {
+  // Two write/read pairs, each write a line of 30 *IDN? (720 bytes of calls): 1,952 bytes of
+  // replies with their marks, more than the 1,400-byte output buffer. Every reply was queued at
+  // once before; the second read then closed the client as one that does not read.
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  std::string line;
+  for (int k = 0; k < 30; ++k) line += k == 0 ? "*IDN?" : ";*IDN?";
+  line += "\n";
+  size_t in = 0;
+  for (uint32_t x = 0; x < 2; ++x) {
+    const auto wc = w.write_call(40 + 2 * x, line.c_str());
+    const auto rc = w.read_call(41 + 2 * x);
+    w.send(wc);
+    w.send(rc);
+    in += wc.size() + rc.size() + 8;
+  }
+  CHECK_EQ(in, 720u);
+  // The first pair is answered; the second waits for room.
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK(!w.overflow);
+  auto replies = w.read();
+  REQUIRE(replies.size() == 2u);
+  size_t total = 0;
+  for (const auto& r : replies) total += r.size() + 4;
+  // The client reads: the rest is answered.
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK(!w.overflow);
+  const auto more = w.read();
+  REQUIRE(more.size() == 2u);
+  for (const auto& r : more) total += r.size() + 4;
+  CHECK_EQ(total, 1952u);
+  CHECK(total > Wire::kOut);
+  Reply r;
+  REQUIRE(parse_reply(more[1].data(), more[1].size(), r));
+  CHECK_EQ(r.xid, 43u);
+  uint32_t err = 99, reason = 0;
+  const uint8_t* data = nullptr;
+  uint32_t len = 0;
+  r.rest.u32(err);
+  r.rest.u32(reason);
+  REQUIRE(r.rest.opaque(data, len, 4096));
+  CHECK_EQ(err, 0u);
+  CHECK_EQ(len, 30u * 29u + 30u);  // 30 answers of 29 bytes, 29 ';' and the '\n'
+}
+
+TEST(stop_in_a_write_held_for_output_room_runs_at_once_and_once) {
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  w.fill(Wire::kOut - 100);  // the client has not read: no room for the longest reply
+  w.send(w.write_call(50, "VOLT 5;*IDN?"));
+  w.send(w.read_call(51));
+  w.send(w.write_call(52, "OUTP OFF;SYST:STOP"));
+  CHECK(w.run() == Vxi11Core::Next::held);
+  // STOP and output off ran; VOLT 5 before them waits for its turn.
+  REQUIRE(l.supply.calls.size() == 2u);
+  CHECK(l.supply.calls[0].kind == FakeRemote::Kind::set_output);
+  CHECK(l.supply.calls[0].sp.on && !*l.supply.calls[0].sp.on && !l.supply.calls[0].sp.v_set);
+  CHECK(l.supply.calls[1].kind == FakeRemote::Kind::stop);
+  // Woken again while still held (more data, SENDPLUS): nothing runs twice.
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(l.supply.calls.size(), 2u);
+  // The client reads: the calls run in order. Output off again in its place; STOP not again.
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  REQUIRE(l.supply.calls.size() == 4u);
+  CHECK(l.supply.calls[2].kind == FakeRemote::Kind::set_output);
+  CHECK(l.supply.calls[2].sp.v_set);
+  CHECK(l.supply.calls[3].kind == FakeRemote::Kind::set_output);
+  CHECK(!*l.supply.calls[3].sp.on);
+  CHECK_EQ(stops(l.supply), 1u);
+  CHECK_EQ(l.session.errors().size(), 0u);
+  CHECK_EQ(w.read().size(), 3u);  // every call answered
+}
+
+TEST(a_held_stop_split_over_writes_or_started_in_the_input_runs_once_whole) {
+  // A line that continues across device_writes (no END), and one that began in the input.
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  w.send(w.write_call(60, "SYST:", 0));  // taken: the input holds "SYST:"
+  CHECK(w.run() == Vxi11Core::Next::none);
+  w.read();
+  w.fill(Wire::kOut);
+  w.send(w.write_call(61, "ST", 0));
+  w.send(w.write_call(62, "OP"));  // END ends the line
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(stops(l.supply), 1u);
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK_EQ(stops(l.supply), 1u);
+  CHECK_EQ(l.session.errors().size(), 0u);  // blanked whole: no "SYST:" left behind
+  // A line not complete yet runs nothing early; its end, once it arrives, runs it.
+  w.fill(Wire::kOut);
+  w.send(w.write_call(63, "SYST:STOP", 0));
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(stops(l.supply), 1u);
+  w.send(w.write_call(64, "\n", 0));
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(stops(l.supply), 2u);
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK_EQ(stops(l.supply), 2u);
+  CHECK_EQ(l.session.errors().size(), 0u);
+}
+
+TEST(a_waiting_read_is_answered_only_with_room_and_calls_after_it_still_run) {
+  // A read waits for *OPC? while the output is full: STOP behind it runs at once (held calls are
+  // scanned), and the read's answer goes out once the client has read.
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  l.supply.settled = false;
+  w.send(w.write_call(70, "VOLT 5;*OPC?"));
+  w.send(w.read_call(71));
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK(l.core.waiting());
+  w.read();
+  w.fill(Wire::kOut - 50);
+  w.send(w.write_call(72, "SYST:STOP"));
+  l.supply.settled = true;
+  l.session.process(l.now);
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(stops(l.supply), 1u);
+  CHECK(l.core.waiting());  // no room for its answer yet
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK(!l.core.waiting());
+  const auto replies = w.read();
+  REQUIRE(replies.size() == 2u);
+  Reply r;
+  REQUIRE(parse_reply(replies[0].data(), replies[0].size(), r));
+  CHECK_EQ(r.xid, 71u);  // the read's "1"
+  CHECK_EQ(stops(l.supply), 1u);
+}
+
+TEST(held_calls_of_another_link_or_procedure_run_nothing_early) {
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  w.fill(Wire::kOut);
+  w.send(call(80, kVxi11CoreProg, 1, 11, {l.lid + 1, 1000, 0, kVxiEnd}, bytes("SYST:STOP"), true));  // wrong link
+  w.send(call(81, kVxi11CoreProg, 1, 14, {l.lid, 0, 0, 0}));  // device_trigger
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK(l.supply.calls.empty());
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK(l.supply.calls.empty());
+}

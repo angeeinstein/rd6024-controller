@@ -315,6 +315,26 @@ TEST(refusals_map_to_their_exceptions) {
   CHECK_EQ(b.ex(write1(18, 1)), kExTargetFailed);
 }
 
+TEST(a_write_of_several_settings_applies_all_or_nothing) {
+  // FC16 to 66..67 needs two writes in the psu service's queue. With room for one, the request
+  // answers 0x06 (busy) and nothing changes: not 66 alone (it was queued on its own once).
+  Bench b;
+  b.supply.free_slots = 1;
+  CHECK_EQ(b.ex(writen(66, {1, 0})), kExBusy);
+  CHECK(b.supply.written.empty());
+  CHECK_EQ(*b.supply.free_slots, 1u);
+  // One setting fits, and so does the pair once there is room for both.
+  CHECK_EQ(b.ex(write1(66, 1)), 0);
+  CHECK(b.supply.written == std::vector<uint16_t>({66}));
+  b.supply.free_slots = 2;
+  CHECK_EQ(b.ex(writen(66, {1, 0})), 0);
+  CHECK(b.supply.written == std::vector<uint16_t>({66, 66, 67}));
+  CHECK_EQ(*b.supply.free_slots, 0u);
+  // V and I in one request are one write: it fits one slot.
+  b.supply.free_slots = 1;
+  CHECK_EQ(b.ex(writen(8, {500, 250})), 0);
+}
+
 TEST(read_mode_allows_only_output_off) {
   Bench b;
   b.mode = RemoteMode::read;

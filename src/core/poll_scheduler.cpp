@@ -88,6 +88,34 @@ QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, s
   return QueueResult::queued;
 }
 
+QueueResult PollScheduler::queue_writes(const WriteSpan* writes, size_t n, uint32_t tag) {
+  if (writes == nullptr || n == 0) return QueueResult::refused;
+  if (local_) return QueueResult::refused;
+  size_t needed = 0;
+  // The newest queued write, as queue_write() sees it after each write of the group.
+  bool have_tail = size_ > 0;
+  uint16_t tail_start = have_tail ? at(size_ - 1).start : 0;
+  size_t tail_count = have_tail ? at(size_ - 1).count : 0;
+  for (size_t k = 0; k < n; ++k) {
+    const WriteSpan& w = writes[k];
+    if (w.values == nullptr || w.count == 0 || w.count > kMaxWriteRegs) return QueueResult::refused;
+    if (touches_never_write(w.start, w.count)) return QueueResult::refused;
+    if (!(have_tail && tail_start == w.start && tail_count == w.count)) ++needed;
+    have_tail = true;
+    tail_start = w.start;
+    tail_count = w.count;
+  }
+  if (needed > free_slots()) return QueueResult::full;
+  bool all_coalesced = true;
+  for (size_t k = 0; k < n; ++k) {
+    // Cannot fail now: every write was checked and the slots counted.
+    if (queue_write(writes[k].start, writes[k].values, writes[k].count, tag) != QueueResult::coalesced) {
+      all_coalesced = false;
+    }
+  }
+  return all_coalesced ? QueueResult::coalesced : QueueResult::queued;
+}
+
 void PollScheduler::note_dropped(uint32_t tag) {
   if (tag == 0) return;
   for (size_t k = 0; k < dropped_count_; ++k)

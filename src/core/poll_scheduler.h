@@ -75,6 +75,13 @@ struct PollTx {
   bool single() const { return count == 1; }
 };
 
+// One write of a group (PollScheduler::queue_writes): `count` registers from `start`.
+struct WriteSpan {
+  uint16_t start = 0;
+  const uint16_t* values = nullptr;
+  size_t count = 0;
+};
+
 struct SchedulerConfig {
   float status_hz = 5.0f;          // target rate of the status block
   int64_t stale_after_ms = 1000;
@@ -114,6 +121,12 @@ class PollScheduler {
   // reported to it alone; it comes back in the write's PollTx. A coalesced write takes the newest tag.
   QueueResult queue_write(uint16_t start, const uint16_t* values, size_t count, uint32_t tag = 0);
   QueueResult queue_write(uint16_t reg, uint16_t value) { return queue_write(reg, &value, 1); }
+  // The writes of one request, all or none: a request must never change the supply in part. Every
+  // write is checked first (refused: none is queued), then the slots they need, counted exactly
+  // as queue_write() would take them (a write to the same registers as the one queued before it
+  // coalesces and needs none); more than free_slots() is full, and none is queued. Otherwise all
+  // are queued in order: queued, or coalesced when every one of them coalesced.
+  QueueResult queue_writes(const WriteSpan* writes, size_t n, uint32_t tag = 0);
   // STOP: output off ahead of everything else. Drops every queued write (they belong to what
   // STOP aborts). Works in every state.
   void request_stop();

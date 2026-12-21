@@ -36,6 +36,12 @@ struct FakeRemote : rdc::RemoteSupply {
   // readings (rd.st.clock) do not change by a write: a test moves them on itself.
   std::optional<rdc::ClockValue> queued_clock;
   int readings_calls = 0;
+  // Room in the psu service's write queue (unset: always room). The service queues the writes of
+  // one request all or none (PollScheduler::queue_writes): a request that needs more writes than
+  // there are free slots is refused as busy and writes nothing; one that fits takes its slots.
+  // Writes per request as the service queues them: set_output one for V and I together and one
+  // for the output, the settings one per setting, every other request one; STOP none.
+  std::optional<size_t> free_slots;
 
   FakeRemote() { rd.controller_version = "0.1.0"; }
 
@@ -94,9 +100,20 @@ struct FakeRemote : rdc::RemoteSupply {
     return calls.back();
   }
   void w(uint16_t r) { written.push_back(r); }
+  // Takes the slots of a request's writes; false (nothing taken) when they do not all fit.
+  bool room(size_t needed) {
+    if (!free_slots) return true;
+    if (needed > *free_slots) return false;
+    *free_slots -= needed;
+    return true;
+  }
+  static rdc::RemoteResult busy() {
+    return rdc::RemoteResult::make(rdc::RemoteOutcome::busy, "The supply is busy. Try again in a moment.");
+  }
 
   rdc::RemoteResult set_output(const rdc::Setpoints& sp) override {
     add(Kind::set_output).sp = sp;
+    if (!room(((sp.v_set || sp.i_set) ? 1u : 0u) + (sp.on ? 1u : 0u))) return busy();
     if (sp.v_set) w(8);
     if (sp.i_set) w(9);
     if (sp.on) w(18);
@@ -114,17 +131,20 @@ struct FakeRemote : rdc::RemoteSupply {
     Call& c = add(Kind::protection_set);
     c.ovp = ovp;
     c.ocp = ocp;
+    if (!room(1)) return busy();
     if (ovp) w(82);
     if (ocp) w(83);
     return result();
   }
   rdc::RemoteResult protection_clear() override {
     add(Kind::protection_clear);
+    if (!room(1)) return busy();
     w(18);
     return result();
   }
   rdc::RemoteResult preset_recall(int n) override {
     add(Kind::recall).n = n;
+    if (!room(1)) return busy();
     w(19);
     return result();
   }
@@ -132,11 +152,15 @@ struct FakeRemote : rdc::RemoteSupply {
     Call& c = add(Kind::preset_put);
     c.n = n;
     c.preset = p;
+    if (!room(1)) return busy();
     for (int k = 0; k < 4; ++k) w(static_cast<uint16_t>(80 + 4 * n + k));
     return result();
   }
   rdc::RemoteResult settings_set(const rdc::SettingsRequest& s) override {
     add(Kind::settings).settings = s;
+    size_t needed = 0;
+    for (const auto& v : s.value) needed += v ? 1u : 0u;
+    if (!room(needed)) return busy();
     for (size_t k = 0; k < s.value.size(); ++k) {
       if (s.value[k]) w(static_cast<uint16_t>(66 + k));
     }
@@ -144,6 +168,7 @@ struct FakeRemote : rdc::RemoteSupply {
   }
   rdc::RemoteResult clock_set(const rdc::ClockValue& c) override {
     add(Kind::clock).clock = c;
+    if (!room(1)) return busy();
     for (uint16_t r = 48; r <= 53; ++r) w(r);
     const rdc::RemoteResult r = result();
     if (r.ok()) queued_clock = c;  // coalesced into the newest queued clock write
