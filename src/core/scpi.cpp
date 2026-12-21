@@ -732,8 +732,7 @@ void Session::reset() {
   device_clear();
   path_[0] = '\0';
   last_command_.reset();
-  resp_len_ = 0;
-  resp_any_ = false;
+  line_answered_ = false;
   line_had_query_ = false;
   esr_ = kEsrPon;
   ese_ = 0;
@@ -761,22 +760,21 @@ void Session::error(int16_t code, const char* detail) {
 
 void Session::answer(const char* text) {
   const size_t n = std::strlen(text);
-  const size_t sep = resp_any_ ? 1 : 0;
-  if (resp_len_ + sep + n + 1 > resp_.size()) {
-    error(kQueryInterrupted, "The answers did not fit.");
+  const size_t sep = line_answered_ ? 1 : 0;
+  if (out_len_ + sep + n + 1 > out_.size()) {
+    // Not with the room run_line keeps (kMaxAnswer); a guard.
+    error(kQueryInterrupted, "The answer did not fit.");
     return;
   }
-  if (sep) resp_[resp_len_++] = ';';
-  std::memcpy(resp_.data() + resp_len_, text, n);
-  resp_len_ += n;
-  resp_any_ = true;
+  if (sep) out_[out_len_++] = ';';
+  std::memcpy(out_.data() + out_len_, text, n);
+  out_len_ += n;
+  line_answered_ = true;
 }
 
 void Session::finish_line() {
-  if (resp_any_) {
-    if (out_len_ + resp_len_ + 1 <= out_.size()) {
-      std::memcpy(out_.data() + out_len_, resp_.data(), resp_len_);
-      out_len_ += resp_len_;
+  if (line_answered_) {
+    if (out_len_ < out_.size()) {
       out_[out_len_++] = '\n';
     } else {
       error(kQueryInterrupted, "The earlier answers were not read.");
@@ -978,7 +976,7 @@ void Session::process(int64_t now_ms) {
   for (;;) {
     if (line_active_) {
       run_line(now_ms);
-      if (wait_ != Wait::none) {
+      if (wait_ != Wait::none || out_hold_) {
         run_urgent(now_ms);
         return;
       }
@@ -997,23 +995,6 @@ void Session::process(int64_t now_ms) {
       return;
     }
     const size_t take = nl + 1;
-    if (!discarding_ && nl <= kMaxLine) {
-      // Room for the answers this line may give, behind those not read yet: else it waits (the
-      // client reads, consume() makes room). Pipelined queries are answered, not dropped with
-      // -410 depending on how the bytes arrived.
-      size_t queries = 0;
-      for (size_t k = 0; k < nl; ++k) queries += in_[k] == '?' ? 1 : 0;
-      if (queries > 0) {
-        const size_t most = queries * (kMaxAnswer + 1);  // each with its ';' or the '\n'
-        const size_t need = most < out_.size() ? most : out_.size();
-        if (out_len_ + need > out_.size()) {
-          out_hold_ = true;
-          run_urgent(now_ms);
-          return;
-        }
-      }
-    }
-    out_hold_ = false;
     if (discarding_) {
       discarding_ = false;  // the rest of the overlong line
     } else if (nl > kMaxLine) {
@@ -1027,9 +1008,9 @@ void Session::process(int64_t now_ms) {
       line_pos_ = 0;
       line_active_ = true;
       path_[0] = '\0';
-      resp_len_ = 0;
-      resp_any_ = false;
+      line_answered_ = false;
       line_had_query_ = false;
+      urgent_line_done_ = false;  // a hold or wait in this line scans its rest anew
     }
     std::memmove(in_.data(), in_.data() + take, in_len_ - take);
     in_len_ -= take;
@@ -1044,12 +1025,25 @@ void Session::process(int64_t now_ms) {
 }
 
 void Session::run_line(int64_t now_ms) {
+  out_hold_ = false;
   while (line_pos_ < line_len_) {
     const size_t end = unit_end(line_.data(), line_pos_, line_len_);
     const size_t start = line_pos_;
+    // A query writes its answer straight into the output, so a line's answers go out as they are
+    // made (40 "*IDN?" on one line are all answered). Room for the longest answer, its separator
+    // and the line's '\n' first; else the line waits here until the caller consumes some.
+    if (std::memchr(line_.data() + start, '?', end - start) != nullptr &&
+        out_.size() - out_len_ < kMaxAnswer + 2) {
+      out_hold_ = true;
+      return;
+    }
     line_pos_ = end < line_len_ ? end + 1 : line_len_;
     exec_unit(line_.data() + start, end - start, now_ms);
     if (wait_ != Wait::none) return;
+  }
+  if ((line_answered_ || (line_had_query_ && empty_answers_)) && out_len_ >= out_.size()) {
+    out_hold_ = true;  // the line's '\n' or empty answer (kept room makes this rare)
+    return;
   }
   finish_line();
 }

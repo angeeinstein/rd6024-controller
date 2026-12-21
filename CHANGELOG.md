@@ -20,7 +20,8 @@ turns that section into its notes.
   (`OUTP:STAT ON;*WAI;STAT OFF` switches off at once), and a STOP run early keeps its place in the
   path (`*OPC?;SYST:STOP;ERR?` answers). Control bytes (below 0x20, except tab, CR and LF) in a
   SCPI command fail it with −102. On the raw socket, many queries sent at once are all answered
-  in order as the client reads (a line with queries waits for room instead of losing answers).
+  in order as the client reads, also many on one line (answers go out as they are made; a query
+  waits for room instead of losing answers).
 - Recording in the firmware: named recordings on the controller's flash, started by hand
   (`/api/recordings/start`) or with a charge (on by default: voltage, current, power and the probe
   every 10 s) or a run (`record`, off by default). A recording goes on after a restart of the

@@ -22,9 +22,10 @@
 //  - Numbers with the suffixes V, MV, A, MA, W, MW (MA is milliampere here), and MIN, MAX, DEF.
 //    Booleans: ON, OFF, or a number (rounded; not 0 = ON).
 //  - The answers of all queries on a line come as one line, separated by ';', ended by '\n'.
-//  - A line with queries runs only while the output has room for the most its queries can answer
-//    (kMaxAnswer each); else it waits until the caller consumes some (output_held()), so pipelined
-//    queries are answered in order, not dropped with -410. Urgent commands run meanwhile.
+//  - Answers go into the output as each query runs (no per-line buffer). A query runs only with
+//    room for the longest answer (kMaxAnswer), its ';' and the line's '\n'; else the line waits
+//    there until the caller consumes some (output_held()). So pipelined queries, also 40 on one
+//    line, are all answered in order, never dropped with -410. Urgent commands run meanwhile.
 //
 // Missing or stale readings answer 9.91E+37 (SCPI's "not a number"), never 0 and never the last
 // value. A query whose answer is not a number (OUTP:MODE?, SYST:DATE?, *IDN? before the supply
@@ -190,12 +191,16 @@ class Session {
   void process(int64_t now_ms);
   // True while a *OPC? or *WAI waits for the writes before it.
   bool busy() const { return wait_ != Wait::none; }
-  // True while the next line has a query and its answers might not fit behind the answers not
-  // read yet: it waits until the caller consumes some (output paused, not dropped). Lines
-  // without a query never wait for this. Urgent commands run meanwhile as during a wait.
+  // True while a query waits for room in the output (kMaxAnswer, its separator and the line's
+  // '\n'): the line goes on once the caller consumes some (paused, nothing dropped). Commands
+  // that are not queries never wait for this. Urgent commands run meanwhile as during a wait.
   bool output_held() const { return out_hold_; }
   // Something holds the input: a wait or the output.
   bool held() const { return busy() || out_hold_; }
+  // The output ends in the answers of a line that is not finished yet (no '\n' after them): a
+  // VXI-11 read that reaches them waits for the rest, or, while the output holds the line, takes
+  // them as they are (without END) so the line can go on.
+  bool output_line_open() const { return line_active_ && line_answered_; }
   // While a wait holds the input: SYST:STOP, OUTP OFF and *RST in `extra` run at once too. `extra`
   // is what was received after the input and is kept by the caller until the input has room (the
   // firmware's RxSpill): it continues the input's last line. The rules are the input's: complete
@@ -288,10 +293,8 @@ class Session {
   // The current path: the mnemonics before the last one of the previous header.
   Path path_{};
   std::optional<CommandId> last_command_;
-  // The answers of the line so far.
-  std::array<char, kOutputMax> resp_{};
-  size_t resp_len_ = 0;
-  bool resp_any_ = false;
+  // The line has put an answer in the output (its answers go there as they are made).
+  bool line_answered_ = false;
   bool line_had_query_ = false;
   bool empty_answers_ = false;
 

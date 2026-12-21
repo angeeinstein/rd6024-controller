@@ -33,6 +33,13 @@ struct Bench {
     s.consume(s.output_len());
     return out;
   }
+  // Sends one line and leaves its answers in the output (a line may answer in parts: its answers
+  // go out as they are made, also before a *OPC? on it ends).
+  void send(const std::string& line) {
+    const std::string l = line + "\n";
+    CHECK_EQ(s.feed(l.data(), l.size()), l.size());
+    s.process(now);
+  }
   std::string next_error() { return cmd("SYST:ERR?"); }
   int error_code() {
     const std::string e = next_error();
@@ -1201,7 +1208,8 @@ TEST(a_relative_stop_runs_at_once_in_the_waiting_line_and_in_later_lines) {
   Bench b;
   b.supply.settled = false;
   // The waiting line: the path SYST, from SYST:ERR? before the wait, makes STOP SYST:STOP.
-  b.cmd("SYST:ERR?;*OPC?;STOP");
+  b.send("SYST:ERR?;*OPC?;STOP");
+  CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("0,\"No error\""));  // so far
   REQUIRE(b.s.busy());
   REQUIRE(b.supply.calls.size() == 1u);
   CHECK(b.supply.calls[0].kind == FakeRemote::Kind::stop);
@@ -1276,7 +1284,7 @@ TEST(a_stop_that_ran_early_leaves_the_path_for_the_commands_after_it) {
                         Case{"SYST:ERR?;*OPC?;STOP;STOP:STAT?", "0,\"No error\";1;0\n"}}) {
     Bench b;
     b.supply.settled = false;
-    b.cmd(t.line);
+    b.send(t.line);
     REQUIRE(b.s.busy());
     CHECK_EQ(stops_in(b.supply), 1u);
     b.supply.settled = true;
@@ -1444,4 +1452,44 @@ TEST(urgent_commands_in_kept_bytes_run_while_the_output_holds) {
   b.s.run_urgent_in(&extra[0], extra.size(), b.now);
   REQUIRE(b.supply.calls.size() == 1u);
   CHECK(b.supply.calls[0].kind == FakeRemote::Kind::set_output && !*b.supply.calls[0].sp.on);
+}
+
+// Codex review: 40 queries on ONE line (240 bytes, within the 256-byte limit) are all answered.
+// The answers go out as they are made; the line waits for room as the client reads.
+TEST(forty_queries_on_one_line_are_all_answered) {
+  Bench b;
+  std::string line;
+  for (int k = 0; k < 40; ++k) line += k == 0 ? "*IDN?" : ";*IDN?";
+  REQUIRE(line.size() <= scpi::kMaxLine);
+  b.send(line);
+  CHECK(b.s.output_held());
+  std::string got;
+  for (int round = 0; round < 100 && (b.s.output_len() > 0 || b.s.output_held()); ++round) {
+    const size_t n = b.s.output_len() < 100 ? b.s.output_len() : 100;
+    got.append(b.s.output(), n);
+    b.s.consume(n);
+    b.s.process(b.now);
+  }
+  std::string want;
+  for (int k = 0; k < 40; ++k) want += (k == 0 ? "" : ";") + std::string("RIDEN,RD6024,12345,1.36/0.1.0");
+  want += "\n";
+  CHECK_EQ(got, want);
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(output_off_in_a_line_held_for_room_runs_at_once_and_once_more_in_its_place) {
+  Bench b;
+  std::string line;
+  for (int k = 0; k < 38; ++k) line += "*IDN?;";
+  line += "OUTP OFF";
+  b.send(line);
+  REQUIRE(b.s.output_held());
+  REQUIRE(b.supply.calls.size() == 1u);  // the rest of the held line was scanned
+  CHECK(b.supply.calls[0].kind == FakeRemote::Kind::set_output && !*b.supply.calls[0].sp.on);
+  for (int round = 0; round < 100 && b.s.output_held(); ++round) {
+    b.s.consume(b.s.output_len());
+    b.s.process(b.now);
+  }
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(!*b.supply.calls[1].sp.on);
 }

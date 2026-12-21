@@ -1155,6 +1155,19 @@ class Sink : public rdc::ByteSink {
     int64_t now_;
 };
 
+// Work received before a half-close that is not answered yet, kept while the replies wait for room
+// (the client reads, SENDPLUS wakes the task): it is still answered, within kHalfCloseMs.
+bool work_owed(const Conn &c) {
+    switch (c.kind) {
+        case Kind::scpi_raw: return c.session.output_len() > 0 || c.session.output_held();
+        case Kind::vxi_core:
+        case Kind::pmap_tcp: return c.rec.waiting() > 0;
+        case Kind::modbus:
+        case Kind::rtu: return c.mb.buffered() > 0 || c.fwd != Conn::Fwd::none;
+    }
+    return false;
+}
+
 // Reads everything that has arrived (copying each pbuf out at once) and runs the protocol. Returns
 // true when it waits for time.
 bool service(Ctx &x, Conn &c, int64_t now) {
@@ -1215,10 +1228,7 @@ bool service(Ctx &x, Conn &c, int64_t now) {
         urgent_in_spill(c, now); // the bytes just kept
     }
     if (c.rx_closed && !c.closing) {
-        // Answers still in the session (held for room, or not yet copied out) are owed too.
-        const bool session_owed =
-            c.kind == Kind::scpi_raw && (c.session.output_len() > 0 || c.session.output_held());
-        const bool owed = waiting || c.out_len > 0 || c.spill.size() > 0 || session_owed;
+        const bool owed = waiting || c.out_len > 0 || c.spill.size() > 0 || work_owed(c);
         if (!owed || now - c.rx_closed_ms > kHalfCloseMs) {
             c.closing = true;
         }

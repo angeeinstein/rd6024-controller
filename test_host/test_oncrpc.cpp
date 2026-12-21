@@ -938,3 +938,46 @@ TEST(vxi11_a_query_refused_by_the_parser_keeps_its_place_too) {
   uint32_t err = 99, reason = 0;
   CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string("1.5000\n"));
 }
+
+// Codex review: 40 queries on one VXI-11 line. The reads take the answers as the line makes room:
+// parts without END while the line is held, the last part with END; nothing is lost.
+TEST(vxi11_forty_queries_on_one_line_are_read_in_parts_and_all_answered) {
+  Link l;
+  REQUIRE(l.create());
+  std::string line;
+  for (int k = 0; k < 40; ++k) line += k == 0 ? "*IDN?" : ";*IDN?";
+  line += "\n";
+  CHECK_EQ(l.write(line.c_str()), line.size());
+  std::string got;
+  uint32_t reason = 0;
+  int parts = 0;
+  for (int k = 0; k < 20 && (reason & kVxiReasonEnd) == 0; ++k) {
+    uint32_t err = 99;
+    got += l.read_reply(l.read(), &err, &reason);
+    REQUIRE(err == 0u);
+    ++parts;
+  }
+  CHECK(parts > 1);
+  std::string want;
+  for (int k = 0; k < 40; ++k) want += (k == 0 ? "" : ";") + std::string("RIDEN,RD6024,12345,1.36/0.1.0");
+  CHECK_EQ(got, want + "\n");
+  CHECK_EQ(l.session.errors_total(), 0u);
+}
+
+// A read that reaches the answers of a line still waiting for *OPC? waits for the rest: one reply
+// with END, not a part of it.
+TEST(vxi11_a_read_waits_for_the_rest_of_a_line_behind_opc) {
+  Link l;
+  REQUIRE(l.create());
+  l.supply.settled = false;
+  l.write("CURR?;*OPC?\n");
+  CHECK_EQ(l.read(1024, 5000), 0u);  // waits: "1.5000" is out, the line is not done
+  CHECK(l.core.waiting());
+  l.supply.settled = true;
+  l.now += 100;
+  l.session.process(l.now);  // as the firmware does before it polls
+  const size_t n = l.core.poll(l.now, l.out, sizeof(l.out));
+  uint32_t err = 99, reason = 0;
+  CHECK_EQ(l.read_reply(n, &err, &reason), std::string("1.5000;1\n"));
+  CHECK_EQ(reason, static_cast<uint32_t>(kVxiReasonEnd));
+}

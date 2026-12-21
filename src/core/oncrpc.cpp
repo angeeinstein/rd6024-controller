@@ -614,7 +614,23 @@ size_t Vxi11Core::read_reply(uint32_t xid, int64_t now_ms, bool timed_out, uint8
       if (c == '\n') reason |= kVxiReasonEnd;
       if (reason != 0) break;
     }
-    if (reason == 0) reason = n == avail ? kVxiReasonEnd : kVxiReqCnt;
+    if (reason == 0 && n == read_size_) reason = kVxiReqCnt;
+    if (reason == 0 && n == avail && session_.output_line_open()) {
+      // The answers of a line that is still running (a query on it waits for room, or a *OPC?
+      // waits): wait for the rest, unless the output holds the line. Then these bytes go out
+      // without END, so the line can go on; the client reads again until END.
+      if (!session_.output_held()) {
+        if (!timed_out) return 0;
+        accepted_reply(w, xid, kSuccess);
+        w.u32(kVxiIoTimeout);
+        w.u32(0);
+        w.opaque(nullptr, 0);
+        read_waiting_ = false;
+        return w.ok() ? w.len() : 0;
+      }
+    } else if (reason == 0) {
+      reason = n == avail ? kVxiReasonEnd : kVxiReqCnt;
+    }
     accepted_reply(w, xid, kSuccess);
     w.u32(kVxiNoError);
     w.u32(reason);
