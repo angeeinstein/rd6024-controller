@@ -138,8 +138,8 @@ this, two pipelined pairs that each write a line of 30 `*IDN?` (720 bytes of cal
 of replies) closed the client as one that did not read its answers. **STOP still never waits:**
 while calls wait for room, `SYST:STOP`, `OUTP OFF` and `*RST` in every `device_write` already
 received (up to 1 KB of calls, above) run at once, with the raw socket's rules (complete lines
-only, also a line that spans several writes or began in the input; `SYST:STOP` once and blanked
-out; `OUTP OFF` and `*RST` quietly now and again in their place). The calls themselves only run
+only, also a line that spans several writes or began in the input; `SYST:STOP` once and marked
+as run; `OUTP OFF` and `*RST` quietly now and again in their place). The calls themselves only run
 in order, so every read gets the answer to the queries before it. A client that reads nothing
 fills its 1 KB of calls and is then closed. The portmapper on TCP takes a call only with room for
 its longest reply (36 bytes with the mark).
@@ -150,7 +150,19 @@ numbers with units `V`, `MV`, `A`, `MA`, `W`, `MW` (`MA` is milliampere here, no
 words `MIN`, `MAX`, `DEF`; booleans `ON`, `OFF` or a number (rounded; not 0 is on). After a `;`, a
 header without a leading `:` is first tried below the path of the command before it
 (`SOUR:VOLT 5;CURR 1` sets `SOUR:CURR`), then from the root (`VOLT:PROT 50;CURR 2` sets `CURR`):
-scripts that never learned the path rule work too.
+scripts that never learned the path rule work too. Common commands (`*WAI`, `*CLS`, …) and a header
+that names nothing leave the path as it is; every line starts at the root. The scans that run
+`SYST:STOP`, `OUTP OFF` and `*RST` early (`*OPC?` below, VXI-11 above) read each header with the
+same resolver (`resolve_header`), so they find these commands in every spelling the parser takes:
+`OUTP:STAT ON;*WAI;STAT OFF` switches off at once (the path `OUTP` stays across `*WAI`), so does
+`OUTP:STAT ON;*WAI;STAT 0`, and `SYST:ERR?;STOP` stops at once; `STAT OFF` on a line of its own is
+no command (−113 in its turn) and runs nothing. Only a clear off runs early: `OUTP ON`, `OUTP 1`, a
+bad or a second parameter wait for their turn. A `SYST:STOP` that ran early is marked as run, not
+removed: in its turn it does not run again but still sets the path, so `*OPC?;SYST:STOP;ERR?` asks
+`SYST:ERR?` as it does without the wait. The mark is the byte 0x01 in place of the command's first
+character; so that no client can send it, every byte below 0x20 except tab, `\r` and `\n` is
+refused where it arrives (raw socket and VXI-11): the command that holds one fails with −102 and
+never runs early.
 
 **Answers:** V with 3 decimals, A with 4, W with 3, the input voltage with 2, temperatures with 1,
 Ah and Wh with 3; a missing or stale value `9.91E+37`. `MIN`, `MAX`, `DEF` of `VOLT` and `CURR`
@@ -165,7 +177,7 @@ in the queue. `*IDN?` names what is not known yet `unknown`.
 |---|---|
 | `*IDN?` | `RIDEN,RD6024,<serial>,<supply firmware>/<controller firmware>`; model and serial from the supply |
 | `*RST` | output off; setpoints unchanged (a reset must never switch anything on). While a charge or a run owns the output, −221 and nothing changes: VISA drivers send `*RST` when they connect, and that must not end a charge; `OUTP OFF` and `SYST:STOP` are the deliberate ways to end it |
-| `*CLS`, `*ESE`, `*ESE?`, `*ESR?`, `*SRE`, `*SRE?`, `*STB?`, `*OPC`, `*OPC?`, `*WAI`, `*TST?` | IEEE 488.2 status, per client (`*ESR?` answers 128, power on, after connecting); `*TST?` answers 0. `*OPC?` answers 1 (and `*WAI` lets the next command run) once no write is queued or on the wire, every accepted setpoint was read back (or given up), and a status read sent after the last write has arrived (any source's writes count, so the wait is bounded); after 10 s it answers 1 anyway with −240 in the queue. Commands after it wait, except `SYST:STOP`, `OUTP OFF` and `*RST`: those in the waiting line and in every complete line received while it waits run at once (`SYST:STOP` once; `OUTP OFF` and `*RST` once more in their place, so the end state is the one of the commands in order). That holds for the lines in the 512-byte input and for those kept beyond it on the raw socket (up to 1 KB more, Clients above; a line may start in one and end in the other): 64 lines of `VOLT?` and then `OUTP OFF` switch the output off at once. A line counts once its `\n` has arrived; one longer than 256 bytes is dropped with −363 in its turn, so nothing of it runs early either. |
+| `*CLS`, `*ESE`, `*ESE?`, `*ESR?`, `*SRE`, `*SRE?`, `*STB?`, `*OPC`, `*OPC?`, `*WAI`, `*TST?` | IEEE 488.2 status, per client (`*ESR?` answers 128, power on, after connecting); `*TST?` answers 0. `*OPC?` answers 1 (and `*WAI` lets the next command run) once no write is queued or on the wire, every accepted setpoint was read back (or given up), and a status read sent after the last write has arrived (any source's writes count, so the wait is bounded); after 10 s it answers 1 anyway with −240 in the queue. Commands after it wait, except `SYST:STOP`, `OUTP OFF` and `*RST` (in any spelling, the path rule included: Parsing above): those in the waiting line and in every complete line received while it waits run at once (`SYST:STOP` once, marked as run so the commands after it keep its path; `OUTP OFF` and `*RST` once more in their place, so the end state is the one of the commands in order). That holds for the lines in the 512-byte input and for those kept beyond it on the raw socket (up to 1 KB more, Clients above; a line may start in one and end in the other): 64 lines of `VOLT?` and then `OUTP OFF` switch the output off at once. A line counts once its `\n` has arrived; one longer than 256 bytes is dropped with −363 in its turn, so nothing of it runs early either. |
 | `*RCL <n>` | recall preset 1–9 (as the web UI's Recall) |
 | `[SOURce:]VOLTage[:LEVel][:IMMediate][:AMPLitude] <v>` and `?` (also `? MIN`/`? MAX`) | V set |
 | `[SOURce:]CURRent[:LEVel][:IMMediate][:AMPLitude] <a>` and `?` | I set |

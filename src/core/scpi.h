@@ -14,7 +14,9 @@
 //  - Several commands on a line are separated by ';'. A header without a leading ':' after a ';'
 //    is first tried below the path of the previous command ("SOUR:VOLT 5;CURR 1" sets
 //    SOUR:CURR), then from the root ("VOLT:PROT 50;CURR 2" sets CURR): lenient, so scripts that
-//    never learned the path rule work too. Common commands (*...) do not change the path.
+//    never learned the path rule work too. Common commands (*...) do not change the path. Every
+//    line starts at the root. One resolver (resolve_header) does this for the parser and for the
+//    urgent scans below, so both read a header the same way.
 //  - Keywords in short or long form, any case; optional nodes may be left out; a numeric suffix 1
 //    is accepted on every keyword ("OUTP1", "SOUR1:VOLT").
 //  - Numbers with the suffixes V, MV, A, MA, W, MW (MA is milliampere here), and MIN, MAX, DEF.
@@ -29,7 +31,9 @@
 // are refused with -203, except *RST, OUTP OFF and SYST:STOP. Those three never wait: while a
 // *OPC? or *WAI holds the input, they run at once (STOP once; output off and *RST again in their
 // place, quietly the first time); also in received lines the caller keeps beyond the input
-// (run_urgent_in). *RST refuses with -221 while a charge or a run owns the output.
+// (run_urgent_in). In any spelling the parser takes: "OUTP:STAT ON;*WAI;STAT OFF" switches off
+// at once (the path OUTP stays across *WAI), "OUTP ON" or "OUTP 1" never runs early. *RST
+// refuses with -221 while a charge or a run owns the output.
 // SYST:DATE and SYST:TIME write the whole clock; the other half comes from this session's last
 // clock write until the readings show it (remote.h, ClockMemo), else from the readings.
 //
@@ -39,6 +43,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "remote.h"
 
@@ -91,6 +96,41 @@ enum StbBit : uint8_t {
   kStbRqs = 0x40,  // (STB & SRE) != 0, the summary bit
 };
 
+// A SYST:STOP that an urgent scan ran early is marked in place: kStopRan replaces the first
+// character of its command, so the text keeps its length (the caller's buffers and the waiting
+// VXI-11 calls are written back byte for byte). In its turn the parser does not run it again and
+// reports nothing, but sets the path it leaves, SYSTem, as if it ran: "*OPC?;SYST:STOP;ERR?" asks
+// SYST:ERR? as it does without the wait. That path is exact: SYSTem:STOP has no optional node, so
+// every spelling of it leaves one mnemonic that matches SYSTem, and a path is matched keyword by
+// keyword (case, short or long form, suffix 1 alike).
+constexpr char kStopRan = 0x01;
+// So that no client can send that mark, every byte below 0x20 but '\t', '\r' and '\n' is refused
+// where it arrives: refuse_control_bytes() turns it into kRefusedByte (ASCII SUB), and the command
+// holding one fails with -102 in its turn and never runs early.
+constexpr char kRefusedByte = 0x1A;
+void refuse_control_bytes(char* p, size_t n);
+
+// The commands of the table (scpi.cpp, kCommands).
+enum class CommandId : uint8_t {
+  idn, rst, cls, ese, esr, sre, stb, opc, wai, tst, rcl,
+  volt, curr, volt_prot, curr_prot, volt_trip, curr_trip, prot_clear, volt_lim, curr_lim,
+  outp, outp_mode,
+  meas_volt, meas_curr, meas_pow, meas_vin, meas_temp, meas_charge, meas_energy,
+  err_next, err_count, version, beeper, brightness, date, time, stop, stop_state, stop_release,
+};
+
+// The path of the SCPI path rule: the mnemonics before the last one of the previous header ("SOUR"
+// after "SOUR:VOLT 5", "" after "VOLT 5"), '\0'-terminated. Empty at the start of every line.
+using Path = std::array<char, 64>;
+
+// The command a header names, by the parser's rules (above): `header` is the header of one
+// command as sent, without its parameters ("STAT", ":OUTP:STAT", "*RST", "SYST:ERR?"); `path` is
+// the path before it and becomes the path after it (unchanged for a common command and for a
+// header that names no command). False when it names none: a syntax error, an undefined header,
+// or a form the command does not have ("SYST:STOP?"). The parser itself and the urgent scans use
+// the same resolver.
+bool resolve_header(const char* header, size_t len, Path& path, CommandId& id);
+
 struct ErrorEntry {
   int16_t code = 0;
   std::array<char, kErrorTextLen> text{};  // without the quotes
@@ -118,9 +158,14 @@ class Session {
   void set_mode(RemoteMode m) { mode_ = m; }
   RemoteMode mode() const { return mode_; }
 
-  // Adds received bytes. Returns how many were taken: fewer than len when the input is full (the
-  // caller keeps the rest and stops reading, so TCP holds the client back).
+  // Adds received bytes, as the client sent them (control bytes refused: refuse_control_bytes()).
+  // Returns how many were taken: fewer than len when the input is full (the caller keeps the rest
+  // and stops reading, so TCP holds the client back).
   size_t feed(const char* data, size_t len);
+  // The same for bytes that went through refuse_control_bytes() where they arrived and may carry
+  // the urgent scans' kStopRan marks since: the raw socket's (refused before its RxSpill), and a
+  // VXI-11 device_write that run_urgent_ahead scanned while it waited.
+  size_t feed_checked(const char* data, size_t len);
   // VXI-11's END: the data so far is a complete line even without '\n'. When the input is full
   // and has no room for that '\n': with no '\n' in it at all it is one overlong line (dropped,
   // -363); otherwise its complete lines stay, and the '\n' is owed to its last line, added once
@@ -138,8 +183,9 @@ class Session {
   // firmware's RxSpill): it continues the input's last line. The rules are the input's: complete
   // lines only (a line that starts in the input and ends in `extra` counts as one), none longer
   // than kMaxLine (dropped with -363 when its turn comes, so nothing of it runs early either);
-  // STOP runs once and is blanked out of the text (in `extra`, and in the input for its part of a
-  // line that spans both); output off and *RST run again in their place. How far `extra` was
+  // STOP runs once and is marked in the text (kStopRan, in `extra` or in the input, wherever its
+  // first character is); output off and *RST run again in their place. `extra` must have been
+  // through refuse_control_bytes(). How far `extra` was
   // scanned is remembered until the wait ends; bytes fed from it (kept bytes go in before new
   // ones) make it scan again from its start. Call it after process() while busy(), with the
   // caller's buffer as it stands (not while it is being fed).
@@ -147,8 +193,9 @@ class Session {
   // SYST:STOP, OUTP OFF and *RST in text that waits before it is even fed, whether or not a wait
   // holds the input (VXI-11: the data of device_writes received while calls wait for room to
   // answer, Vxi11Core::step). `ahead` continues the input's last line, with the rules of
-  // run_urgent_in: complete lines only, none longer than kMaxLine; STOP runs once and is blanked
-  // out (in `ahead`, and in the input for its part of a line that spans both); output off and *RST
+  // run_urgent_in: complete lines only, none longer than kMaxLine; STOP runs once and is marked
+  // (kStopRan, in `ahead` or in the input); `ahead` must have been through refuse_control_bytes()
+  // (Vxi11Core does that for each call the first time it scans it); output off and *RST
   // run quietly now and again in their place. Only lines whose '\n' is at `from` or later run
   // (the caller scanned the text before `from` already).
   void run_urgent_ahead(char* ahead, size_t len, size_t from, int64_t now_ms);
@@ -174,6 +221,10 @@ class Session {
   // A new client (a new VXI-11 link): everything as after construction, the mode stays.
   void reset();
 
+  // The command the last command executed named (also one run early by an urgent scan); none when
+  // its header named none. For the tests: the parser and resolve_header agree.
+  std::optional<CommandId> last_command() const { return last_command_; }
+
   // Errors since the session started (for the API's "errors").
   uint32_t errors_total() const { return errors_total_; }
   const ErrorQueue& errors() const { return errq_; }
@@ -181,6 +232,7 @@ class Session {
  private:
   enum class Wait : uint8_t { none, opc_query, wai };
 
+  size_t take(const char* data, size_t len, bool refuse);
   void run_line(int64_t now_ms);
   // While a wait holds the input: runs SYST:STOP, OUTP OFF and *RST of the waiting line and of
   // the complete lines received since, at once (instruments.md: they never wait).
@@ -189,7 +241,11 @@ class Session {
   // than kMaxLine is left out, and so is the first one when `skip_first` (the rest of a dropped
   // overlong line).
   void urgent_lines(char* buf, size_t len, bool skip_first, int64_t now_ms);
-  void urgent_units(char* buf, size_t len, int64_t now_ms);
+  // The urgent commands of one line's commands in buf[0..len) (no '\n'), with the path the
+  // parser would have before the first of them: the session's at the wait point for the rest of
+  // the waiting line, the root for a line of its own. The path follows each command, as in the
+  // parser; an urgent one runs with the path it would have in its turn.
+  void urgent_units(char* buf, size_t len, Path path, int64_t now_ms);
   // The urgent commands of the line that starts after the input's last '\n' and ends in
   // extra[0..nl) (nl: the position of extra's first '\n'); with an END owed to the input's last
   // line, extra[0..nl) is a line of its own.
@@ -217,7 +273,8 @@ class Session {
   size_t line_pos_ = 0;
   bool line_active_ = false;
   // The current path: the mnemonics before the last one of the previous header.
-  std::array<char, 64> path_{};
+  Path path_{};
+  std::optional<CommandId> last_command_;
   // The answers of the line so far.
   std::array<char, kOutputMax> resp_{};
   size_t resp_len_ = 0;

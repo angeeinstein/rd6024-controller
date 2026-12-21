@@ -278,13 +278,7 @@ int days_in_month(int y, int m) {
 // The command table
 // ------------------------------------------------------------------------------------------
 
-enum class Id : uint8_t {
-  idn, rst, cls, ese, esr, sre, stb, opc, wai, tst, rcl,
-  volt, curr, volt_prot, curr_prot, volt_trip, curr_trip, prot_clear, volt_lim, curr_lim,
-  outp, outp_mode,
-  meas_volt, meas_curr, meas_pow, meas_vin, meas_temp, meas_charge, meas_energy,
-  err_next, err_count, version, beeper, brightness, date, time, stop, stop_state, stop_release,
-};
+using Id = CommandId;
 
 constexpr uint8_t kSet = 1;
 constexpr uint8_t kQuery = 2;
@@ -369,6 +363,185 @@ const Command* find_command(const Span* m, size_t mn, bool query, bool& form_ok)
   return found;
 }
 
+// ------------------------------------------------------------------------------------------
+// One command of a line: the parser's reading, shared by exec_unit and the urgent scans
+// ------------------------------------------------------------------------------------------
+
+// Where the command starting at buf[pos] ends: the next ';' outside quotes, or len.
+size_t unit_end(const char* buf, size_t pos, size_t len) {
+  size_t end = pos;
+  char quote = 0;
+  while (end < len) {
+    const char c = buf[end];
+    if (quote != 0) {
+      if (c == quote) quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == ';') {
+      break;
+    }
+    ++end;
+  }
+  return end;
+}
+
+constexpr size_t kMaxParams = 6;
+
+// One command, parsed. cmd null: `err` says why, or 0 for an empty command (nothing to do).
+struct Unit {
+  const Command* cmd = nullptr;
+  bool ran = false;  // a SYST:STOP an urgent scan ran early (kStopRan): only its path counts
+  bool query = false;
+  Span params[kMaxParams];
+  size_t np = 0;
+  int16_t err = 0;
+  const char* detail = nullptr;
+};
+
+// The command a header (without its '?') names, by the path rule: a header without a leading ':'
+// is tried below `path` first, then from the root (lenient: scripts that never learned the rule
+// work too). `next` is the path after it: everything before its last mnemonic; `path` as it is for
+// a common command, for a header that names none, and when the new path would not fit.
+const Command* resolve(Span header, bool query, const Path& path, Path& next, int16_t& err, const char*& detail) {
+  next = path;
+  if (header.p[0] == '*') {
+    for (const Command& c : kCommands) {
+      if (c.pattern[0] != '*') continue;
+      if (equal_ci(c.pattern, std::strlen(c.pattern), header.p, header.n)) {
+        if ((c.forms & (query ? kQuery : kSet)) != 0) return &c;
+        break;
+      }
+    }
+    err = kUndefinedHeader;
+    return nullptr;
+  }
+  bool absolute = false;
+  Span h2 = header;
+  if (h2.p[0] == ':') {
+    absolute = true;
+    ++h2.p;
+    --h2.n;
+  }
+  Span m[kMaxMnemonics];
+  size_t mn = 0;
+  bool form_ok = false;
+  char combined[128];
+  size_t used_len = 0;
+  const char* used = nullptr;
+  const Command* cmd = nullptr;
+  // Below the current path first, then from the root.
+  const size_t path_len = std::strlen(path.data());
+  if (!absolute && path_len > 0 && path_len + 1 + h2.n < sizeof(combined)) {
+    std::memcpy(combined, path.data(), path_len);
+    combined[path_len] = ':';
+    std::memcpy(combined + path_len + 1, h2.p, h2.n);
+    const size_t cl = path_len + 1 + h2.n;
+    if (split_mnemonics(combined, cl, m, mn)) {
+      const Command* c = find_command(m, mn, query, form_ok);
+      if (c != nullptr && form_ok) {
+        cmd = c;
+        used = combined;
+        used_len = cl;
+      }
+    }
+  }
+  if (cmd == nullptr) {
+    if (!split_mnemonics(h2.p, h2.n, m, mn)) {
+      err = kSyntaxError;
+      detail = "An empty keyword in the command.";
+      return nullptr;
+    }
+    const Command* c = find_command(m, mn, query, form_ok);
+    if (c == nullptr || !form_ok) {
+      err = kUndefinedHeader;
+      return nullptr;
+    }
+    cmd = c;
+    used = h2.p;
+    used_len = h2.n;
+  }
+  // The new path: everything before the last mnemonic.
+  size_t last = used_len;
+  while (last > 0 && used[last - 1] != ':') --last;
+  const size_t pl = last > 0 ? last - 1 : 0;
+  if (pl < next.size()) {
+    std::memcpy(next.data(), used, pl);
+    next[pl] = '\0';
+  }
+  return cmd;
+}
+
+// One command (the text between two ';') as the parser reads it: the header checked and resolved
+// against `path`, which then follows it; the parameters split at ','. Errors in the order the
+// parser reports them: the header's characters, the parameters, then the header's meaning.
+void parse_unit(const char* text, size_t len, Path& path, Unit& u) {
+  u = Unit();
+  const Span unit = trim(text, len);
+  if (unit.n == 0) return;
+  if (unit.p[0] == kStopRan) {
+    // Marked by urgent_units (a client cannot send the mark: refuse_control_bytes()). The path
+    // that every spelling of SYSTem:STOP leaves (scpi.h, kStopRan).
+    for (const Command& c : kCommands) {
+      if (c.id == Id::stop) u.cmd = &c;
+    }
+    u.ran = true;
+    Path next{};
+    std::memcpy(next.data(), "SYST", 4);
+    path = next;
+    return;
+  }
+  for (size_t k = 0; k < unit.n; ++k) {
+    const char c = unit.p[k];
+    if (static_cast<unsigned char>(c) < 0x20 && c != '\t' && c != '\r') {
+      u.err = kSyntaxError;
+      u.detail = "A control character in the command.";
+      return;
+    }
+  }
+  size_t h = 0;
+  while (h < unit.n && !is_space(unit.p[h])) ++h;
+  Span header{unit.p, h};
+  const Span params_text = trim(unit.p + h, unit.n - h);
+  if (header.n > 0 && header.p[header.n - 1] == '?') {
+    u.query = true;
+    --header.n;
+  }
+  if (header.n == 0) {
+    u.err = kSyntaxError;
+    return;
+  }
+  for (size_t k = 0; k < header.n; ++k) {
+    const char c = header.p[k];
+    if (!(is_alpha(c) || is_digit(c) || c == ':' || (c == '*' && k == 0))) {
+      u.err = kSyntaxError;
+      u.detail = "Unexpected character in the command.";
+      return;
+    }
+  }
+  if (params_text.n > 0) {
+    size_t s = 0;
+    for (size_t k = 0; k <= params_text.n; ++k) {
+      if (k == params_text.n || params_text.p[k] == ',') {
+        const Span p = trim(params_text.p + s, k - s);
+        if (p.n == 0) {
+          u.err = kSyntaxError;
+          u.detail = "An empty parameter.";
+          return;
+        }
+        if (u.np >= kMaxParams) {
+          u.err = kParameterNotAllowed;
+          return;
+        }
+        u.params[u.np++] = p;
+        s = k + 1;
+      }
+    }
+  }
+  Path next;
+  u.cmd = resolve(header, u.query, path, next, u.err, u.detail);
+  if (u.cmd != nullptr) path = next;
+}
+
 const char* outcome_sentence(RemoteOutcome o) {
   switch (o) {
     case RemoteOutcome::conflict: return "The controller refused it now.";
@@ -392,6 +565,22 @@ int16_t outcome_code(RemoteOutcome o) {
 }
 
 }  // namespace
+
+void refuse_control_bytes(char* p, size_t n) {
+  for (size_t k = 0; k < n; ++k) {
+    if (static_cast<unsigned char>(p[k]) < 0x20 && p[k] != '\t' && p[k] != '\r' && p[k] != '\n') {
+      p[k] = kRefusedByte;
+    }
+  }
+}
+
+bool resolve_header(const char* header, size_t len, Path& path, CommandId& id) {
+  Unit u;
+  parse_unit(header, len, path, u);
+  if (u.cmd == nullptr) return false;
+  id = u.cmd->id;
+  return true;
+}
 
 // ------------------------------------------------------------------------------------------
 // Error queue
@@ -457,7 +646,11 @@ ErrorEntry ErrorQueue::pop() {
 
 Session::Session(RemoteSupply& supply) : supply_(supply) { failures_seen_ = supply_.write_failures(); }
 
-size_t Session::feed(const char* data, size_t len) {
+size_t Session::feed(const char* data, size_t len) { return take(data, len, true); }
+
+size_t Session::feed_checked(const char* data, size_t len) { return take(data, len, false); }
+
+size_t Session::take(const char* data, size_t len, bool refuse) {
   if (end_pending_) {
     // The owed END comes first: nothing joins the line it ended. process() adds it as soon as it
     // frees room, so the input is full here and nothing is taken (the caller keeps the bytes).
@@ -469,10 +662,11 @@ size_t Session::feed(const char* data, size_t len) {
   const size_t take = len < room ? len : room;
   if (take > 0) {
     std::memcpy(in_.data() + in_len_, data, take);
+    if (refuse) refuse_control_bytes(in_.data() + in_len_, take);
     in_len_ += take;
     // Bytes from the front of run_urgent_in's `extra` moved into the input (the caller feeds kept
     // bytes first): its positions shifted, so it is scanned again from its start. Scanning a line
-    // twice is harmless (STOP is blanked once it ran; output off and *RST are idempotent). While a
+    // twice is harmless (STOP is marked once it ran; output off and *RST are idempotent). While a
     // wait holds a full input this does not happen; it is the safe answer if it ever does.
     urgent_extra_pos_ = 0;
   }
@@ -536,6 +730,7 @@ void Session::device_clear() {
 void Session::reset() {
   device_clear();
   path_[0] = '\0';
+  last_command_.reset();
   resp_len_ = 0;
   resp_any_ = false;
   line_had_query_ = false;
@@ -613,61 +808,45 @@ namespace {
 
 enum class Urgent : uint8_t { none, stop, output_off, rst };
 
-// STOP, output off and *RST must not wait behind *OPC? or *WAI: what a command is, from its text
-// alone (from the root; the path of an earlier command is not followed here).
-Urgent urgent_kind(const char* text, size_t len) {
-  const Span unit = trim(text, len);
-  size_t h = 0;
-  while (h < unit.n && !is_space(unit.p[h])) ++h;
-  Span header{unit.p, h};
-  if (header.n == 0 || header.p[header.n - 1] == '?') return Urgent::none;
-  if (equal_ci(header.p, header.n, "*RST", 4)) return Urgent::rst;
-  if (header.p[0] == ':') {
-    ++header.p;
-    --header.n;
+// STOP, output off and *RST must not wait behind *OPC? or *WAI: what a parsed command is. Output
+// off only with one parameter the parser reads as off; "OUTP ON", "OUTP 1" or a bad parameter
+// waits for its turn.
+Urgent urgent_kind(const Unit& u) {
+  if (u.cmd == nullptr || u.ran || u.query) return Urgent::none;
+  switch (u.cmd->id) {
+    case Id::stop: return Urgent::stop;
+    case Id::rst: return Urgent::rst;
+    case Id::outp: {
+      bool on = true;
+      return u.np == 1 && parse_bool(u.params[0], on) == 0 && !on ? Urgent::output_off : Urgent::none;
+    }
+    default: return Urgent::none;
   }
-  Span m[kMaxMnemonics];
-  size_t mn = 0;
-  if (!split_mnemonics(header.p, header.n, m, mn)) return Urgent::none;
-  Node nodes[kMaxNodes];
-  size_t nn = parse_pattern("SYSTem:STOP", nodes);
-  if (match_nodes(nodes, nn, 0, m, mn, 0)) return Urgent::stop;
-  nn = parse_pattern("OUTPut[:STATe]", nodes);
-  if (match_nodes(nodes, nn, 0, m, mn, 0)) {
-    bool on = true;
-    const Span param = trim(unit.p + h, unit.n - h);
-    if (parse_bool(param, on) == 0 && !on) return Urgent::output_off;
-  }
-  return Urgent::none;
 }
 
 }  // namespace
 
-void Session::urgent_units(char* buf, size_t len, int64_t now_ms) {
+void Session::urgent_units(char* buf, size_t len, Path path, int64_t now_ms) {
   size_t pos = 0;
   while (pos < len) {
-    size_t end = pos;
-    char quote = 0;
-    while (end < len) {
-      const char c = buf[end];
-      if (quote != 0) {
-        if (c == quote) quote = 0;
-      } else if (c == '"' || c == '\'') {
-        quote = c;
-      } else if (c == ';' || c == '\n') {
-        break;
-      }
-      ++end;
-    }
-    const Urgent u = urgent_kind(buf + pos, end - pos);
+    const size_t end = unit_end(buf, pos, len);
+    // As run_line takes it, with the path the parser will have then: it follows every command.
+    const Path before = path;
+    Unit unit;
+    parse_unit(buf + pos, end - pos, path, unit);
+    const Urgent u = urgent_kind(unit);
     if (u != Urgent::none) {
-      std::array<char, 64> path = path_;
+      const Path saved = path_;
       const Wait w = wait_;
+      path_ = before;
       wait_ = Wait::none;
       if (u == Urgent::stop) {
         exec_unit(buf + pos, end - pos, now_ms);
-        // Done: it does not run a second time (STOP latched refuses any later "on" anyway).
-        for (size_t k = pos; k < end; ++k) buf[k] = ' ';
+        // Done: marked, so it does not run a second time but keeps its place in the path (scpi.h,
+        // kStopRan). Its first character: the unit is not empty, it named SYST:STOP.
+        size_t k = pos;
+        while (k < end && is_space(buf[k])) ++k;
+        if (k < end) buf[k] = kStopRan;
       } else {
         // Output off and *RST run now, quietly, and once more in their place (both are idempotent),
         // so the final state is the one of the commands in order; their errors are reported then.
@@ -676,7 +855,7 @@ void Session::urgent_units(char* buf, size_t len, int64_t now_ms) {
         quiet_ = false;
       }
       wait_ = w;
-      path_ = path;
+      path_ = saved;
     }
     pos = end + 1;
   }
@@ -688,7 +867,8 @@ void Session::urgent_lines(char* buf, size_t len, bool skip_first, int64_t now_m
     size_t nl = pos;
     while (nl < len && buf[nl] != '\n') ++nl;
     // As process() takes lines: one longer than kMaxLine ('\r' counted) is dropped with -363.
-    if (!skip_first && nl - pos <= kMaxLine) urgent_units(buf + pos, nl - pos, now_ms);
+    // Each line starts at the root, as in process().
+    if (!skip_first && nl - pos <= kMaxLine) urgent_units(buf + pos, nl - pos, Path{}, now_ms);
     skip_first = false;
     pos = nl + 1;
   }
@@ -696,7 +876,8 @@ void Session::urgent_lines(char* buf, size_t len, bool skip_first, int64_t now_m
 
 void Session::run_urgent(int64_t now_ms) {
   if (!urgent_line_done_ && line_active_ && line_pos_ < line_len_) {
-    urgent_units(line_.data() + line_pos_, line_len_ - line_pos_, now_ms);
+    // The rest of the waiting line: the commands before the wait ran and set the path.
+    urgent_units(line_.data() + line_pos_, line_len_ - line_pos_, path_, now_ms);
   }
   urgent_line_done_ = true;
   // Complete lines received meanwhile (the input is not consumed while a wait holds it). With an
@@ -737,14 +918,15 @@ void Session::urgent_joined(char* extra, size_t nl, int64_t now_ms) {
   const bool dropped = discarding_ && tail == 0;  // the rest of an overlong line
   if (dropped || head + nl > kMaxLine) return;
   if (head == 0) {
-    urgent_units(extra, nl, now_ms);
+    urgent_units(extra, nl, Path{}, now_ms);
     return;
   }
-  // One line in two buffers: scanned as one, and written back (STOP blanked in both parts).
+  // One line in two buffers: scanned as one, and written back (a STOP's mark goes where its first
+  // character is).
   std::array<char, kMaxLine> joined;
   std::memcpy(joined.data(), in_.data() + tail, head);
   std::memcpy(joined.data() + head, extra, nl);
-  urgent_units(joined.data(), head + nl, now_ms);
+  urgent_units(joined.data(), head + nl, Path{}, now_ms);
   std::memcpy(in_.data() + tail, joined.data(), head);
   std::memcpy(extra, joined.data() + head, nl);
 }
@@ -760,7 +942,7 @@ void Session::run_urgent_ahead(char* ahead, size_t len, size_t from, int64_t now
     while (end < len && ahead[end] != '\n') ++end;
     if (end == len) break;  // the last line is not complete yet
     // As process() takes lines: one longer than kMaxLine is dropped with -363, nothing of it runs.
-    if (end >= from && end - pos <= kMaxLine) urgent_units(ahead + pos, end - pos, now_ms);
+    if (end >= from && end - pos <= kMaxLine) urgent_units(ahead + pos, end - pos, Path{}, now_ms);
     pos = end + 1;
   }
 }
@@ -837,20 +1019,7 @@ void Session::process(int64_t now_ms) {
 
 void Session::run_line(int64_t now_ms) {
   while (line_pos_ < line_len_) {
-    // The unit ends at a ';' outside quotes.
-    size_t end = line_pos_;
-    char quote = 0;
-    while (end < line_len_) {
-      const char c = line_[end];
-      if (quote != 0) {
-        if (c == quote) quote = 0;
-      } else if (c == '"' || c == '\'') {
-        quote = c;
-      } else if (c == ';') {
-        break;
-      }
-      ++end;
-    }
+    const size_t end = unit_end(line_.data(), line_pos_, line_len_);
     const size_t start = line_pos_;
     line_pos_ = end < line_len_ ? end + 1 : line_len_;
     exec_unit(line_.data() + start, end - start, now_ms);
@@ -860,118 +1029,20 @@ void Session::run_line(int64_t now_ms) {
 }
 
 void Session::exec_unit(const char* text, size_t len, int64_t now_ms) {
-  const Span unit = trim(text, len);
-  if (unit.n == 0) return;
-  size_t h = 0;
-  while (h < unit.n && !is_space(unit.p[h])) ++h;
-  Span header{unit.p, h};
-  const Span params_text = trim(unit.p + h, unit.n - h);
-  bool query = false;
-  if (header.n > 0 && header.p[header.n - 1] == '?') {
-    query = true;
-    --header.n;
-  }
-  if (header.n == 0) {
-    error(kSyntaxError);
+  Unit u;
+  parse_unit(text, len, path_, u);  // the path follows it
+  if (u.cmd == nullptr) {
+    if (u.err == 0) return;  // an empty command
+    last_command_.reset();
+    error(u.err, u.detail);
     return;
   }
-  for (size_t k = 0; k < header.n; ++k) {
-    const char c = header.p[k];
-    if (!(is_alpha(c) || is_digit(c) || c == ':' || (c == '*' && k == 0))) {
-      error(kSyntaxError, "Unexpected character in the command.");
-      return;
-    }
-  }
-
-  // Parameters, split at ','.
-  Span params[6];
-  size_t np = 0;
-  if (params_text.n > 0) {
-    size_t s = 0;
-    for (size_t k = 0; k <= params_text.n; ++k) {
-      if (k == params_text.n || params_text.p[k] == ',') {
-        const Span p = trim(params_text.p + s, k - s);
-        if (p.n == 0) {
-          error(kSyntaxError, "An empty parameter.");
-          return;
-        }
-        if (np >= 6) {
-          error(kParameterNotAllowed);
-          return;
-        }
-        params[np++] = p;
-        s = k + 1;
-      }
-    }
-  }
-
-  const Command* cmd = nullptr;
-  if (header.p[0] == '*') {
-    for (const Command& c : kCommands) {
-      if (c.pattern[0] != '*') continue;
-      const size_t pl = std::strlen(c.pattern);
-      if (equal_ci(c.pattern, pl, header.p, header.n)) {
-        if ((c.forms & (query ? kQuery : kSet)) != 0) cmd = &c;
-        break;
-      }
-    }
-  } else {
-    bool absolute = false;
-    Span h2 = header;
-    if (h2.p[0] == ':') {
-      absolute = true;
-      ++h2.p;
-      --h2.n;
-    }
-    Span m[kMaxMnemonics];
-    size_t mn = 0;
-    bool form_ok = false;
-    char combined[128];
-    size_t used_len = 0;
-    const char* used = nullptr;
-    // Below the current path first, then from the root.
-    const size_t path_len = std::strlen(path_.data());
-    if (!absolute && path_len > 0 && path_len + 1 + h2.n < sizeof(combined)) {
-      std::memcpy(combined, path_.data(), path_len);
-      combined[path_len] = ':';
-      std::memcpy(combined + path_len + 1, h2.p, h2.n);
-      const size_t cl = path_len + 1 + h2.n;
-      if (split_mnemonics(combined, cl, m, mn)) {
-        const Command* c = find_command(m, mn, query, form_ok);
-        if (c != nullptr && form_ok) {
-          cmd = c;
-          used = combined;
-          used_len = cl;
-        }
-      }
-    }
-    if (cmd == nullptr) {
-      if (!split_mnemonics(h2.p, h2.n, m, mn)) {
-        error(kSyntaxError, "An empty keyword in the command.");
-        return;
-      }
-      const Command* c = find_command(m, mn, query, form_ok);
-      if (c != nullptr && form_ok) {
-        cmd = c;
-        used = h2.p;
-        used_len = h2.n;
-      }
-    }
-    if (cmd != nullptr) {
-      // The new path: everything before the last mnemonic.
-      size_t last = used_len;
-      while (last > 0 && used[last - 1] != ':') --last;
-      const size_t pl = last > 0 ? last - 1 : 0;
-      if (pl < path_.size()) {
-        std::memcpy(path_.data(), used, pl);
-        path_[pl] = '\0';
-      }
-    }
-  }
-  if (cmd == nullptr) {
-    error(kUndefinedHeader);
-    return;
-  }
+  last_command_ = u.cmd->id;
+  if (u.ran) return;  // a SYST:STOP that ran early: the path is set, nothing more
+  const Command* cmd = u.cmd;
+  const bool query = u.query;
+  const Span* params = u.params;
+  const size_t np = u.np;
   if (query) line_had_query_ = true;
 
   // Parameter count checks: per command below; a shared helper for the common cases.

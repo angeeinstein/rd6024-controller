@@ -1,5 +1,7 @@
 // SCPI (docs/spec/instruments.md "SCPI"): parser, command table, error queue, status registers,
 // modes, and that every write is one of the typed requests (never a register write).
+#include <cstdio>
+#include <optional>
 #include <string>
 
 #include "fake_remote.h"
@@ -130,6 +132,77 @@ TEST(path_rule_and_the_lenient_fallback) {
   CHECK(b.supply.calls[1].kind == FakeRemote::Kind::set_output);
   CHECK(b.supply.calls[1].sp.i_set && *b.supply.calls[1].sp.i_set == 2.0f);
   CHECK_EQ(b.error_code(), 0);
+}
+
+namespace {
+
+// The command the last command of `line` names, as resolve_header reads it, walking the line's
+// headers from the root: -1 for none. The table below has no ';' inside quotes.
+int resolved_last(const std::string& line) {
+  scpi::Path path{};
+  int id = -1;
+  size_t pos = 0;
+  for (;;) {
+    size_t end = line.find(';', pos);
+    if (end == std::string::npos) end = line.size();
+    std::string unit = line.substr(pos, end - pos);
+    const size_t a = unit.find_first_not_of(' ');
+    unit = a == std::string::npos ? "" : unit.substr(a);
+    const std::string header = unit.substr(0, unit.find(' '));
+    scpi::CommandId c{};
+    if (!header.empty()) id = scpi::resolve_header(header.data(), header.size(), path, c) ? static_cast<int>(c) : -1;
+    if (end == line.size()) return id;
+    pos = end + 1;
+  }
+}
+
+}  // namespace
+
+TEST(resolve_header_names_the_command_the_parser_executes) {
+  using C = scpi::CommandId;
+  struct Case {
+    const char* line;
+    int id;  // -1: no command
+  };
+  const Case cases[] = {
+      {"OUTP:STAT ON;*WAI;STAT OFF", static_cast<int>(C::outp)},  // *WAI keeps the path
+      {"OUTP:STAT ON;*WAI;STAT 0", static_cast<int>(C::outp)},
+      {"outp:stat on;stat off", static_cast<int>(C::outp)},
+      {":OUTPUT:STATE 0", static_cast<int>(C::outp)},
+      {"OUTP1 OFF", static_cast<int>(C::outp)},
+      {"OUTP:MODE?;STAT OFF", static_cast<int>(C::outp)},
+      {"SYST:ERR?;OUTP OFF", static_cast<int>(C::outp)},  // from the root
+      {"OUTP ON;STAT OFF", -1},                            // OUTP leaves the root as the path
+      {"OUTP:STAT ON;VOLT 1;STAT OFF", -1},                // VOLT from the root: the path is the root
+      {"OUTP:PROT:CLE;STAT OFF", -1},
+      {"STAT OFF", -1},
+      {"SYST:ERR?;STOP", static_cast<int>(C::stop)},
+      {"SYST:ERR?;*CLS;STOP", static_cast<int>(C::stop)},  // a common command keeps the path
+      {"SYST:ERR?;FOO;STOP", static_cast<int>(C::stop)},   // so does an undefined header
+      {"SYST:ERR?;:SYST:STOP", static_cast<int>(C::stop)},
+      {"SYST:STOP:STAT?;REL", static_cast<int>(C::stop_release)},
+      {"SYST:STOP:STAT?", static_cast<int>(C::stop_state)},
+      {"SYST:STOP?", -1},  // no query form
+      {"STOP", -1},
+      {"*RST", static_cast<int>(C::rst)},
+      {"*rst", static_cast<int>(C::rst)},
+      {"*RST?", -1},
+      {"SOUR:VOLT 5;CURR 1", static_cast<int>(C::curr)},
+      {"VOLT:PROT 50;CURR 2", static_cast<int>(C::curr)},  // the lenient fallback
+      {"VOLT:PROT:LEV 50;TRIP?", static_cast<int>(C::volt_trip)},
+      {"VOLT:PROT 50;TRIP?", -1},  // the path is VOLT: VOLT:TRIP does not exist
+      {"MEAS:VOLT?;CURR?", static_cast<int>(C::meas_curr)},
+      {"OUTP#", -1},
+      {"OUTP::STAT OFF", -1},
+  };
+  for (const Case& c : cases) {
+    Bench b;
+    b.cmd(c.line);
+    const std::optional<scpi::CommandId> ran = b.s.last_command();
+    const int executed = ran ? static_cast<int>(*ran) : -1;
+    const bool ok = CHECK_EQ(executed, c.id) & CHECK_EQ(resolved_last(c.line), executed);
+    if (!ok) std::printf("        in \"%s\"\n", c.line);
+  }
 }
 
 TEST(setpoints_with_units_and_min_max_def) {
@@ -489,7 +562,7 @@ TEST(end_owed_while_opc_waits_runs_stop_and_output_off_of_the_last_line_at_once)
   b.s.process(b.now);
   CHECK(!b.s.busy());
   CHECK_EQ(b.s.input_len(), 0u);
-  // In its place: output off again, STOP not (blanked out).
+  // In its place: output off again, STOP not (marked as run).
   REQUIRE(b.supply.calls.size() == 3u);
   CHECK(b.supply.calls[2].kind == FakeRemote::Kind::set_output && !*b.supply.calls[2].sp.on);
   CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("1\n"));
@@ -824,7 +897,7 @@ struct RawConn : ByteSink {
   Bench b;
   RxSpill spill;
   size_t take(const uint8_t* data, size_t len) override {
-    return b.s.feed(reinterpret_cast<const char*>(data), len);
+    return b.s.feed_checked(reinterpret_cast<const char*>(data), len);
   }
   bool run() override {
     b.s.process(b.now);
@@ -843,7 +916,9 @@ struct RawConn : ByteSink {
     urgent();
   }
   // A segment arrives (and the loop goes round once more, as it does).
-  bool receive(const std::string& text) {
+  bool receive(const std::string& received) {
+    std::string text = received;
+    scpi::refuse_control_bytes(&text[0], text.size());  // where it arrives, as the firmware does
     const bool ok = spill.receive(reinterpret_cast<const uint8_t*>(text.data()), text.size(), *this);
     urgent();
     step();
@@ -927,7 +1002,7 @@ TEST(stop_beyond_the_input_runs_at_once_and_only_once) {
   CHECK_EQ(c.stops(), 1u);
   c.settle();
   CHECK_EQ(c.take_output(), answers(64));
-  CHECK_EQ(c.stops(), 1u);  // blanked out: not again in its place
+  CHECK_EQ(c.stops(), 1u);  // marked as run: not again in its place
   CHECK_EQ(c.b.error_code(), 0);
   CHECK(c.b.supply.calls.size() == 1u);
 }
@@ -944,7 +1019,7 @@ TEST(stop_split_between_the_input_and_the_kept_bytes_runs_at_once) {
   CHECK_EQ(c.stops(), 1u);
   c.settle();
   CHECK_EQ(c.take_output(), answers(63));
-  CHECK_EQ(c.stops(), 1u);  // blanked in both parts
+  CHECK_EQ(c.stops(), 1u);  // marked where its first character is
   CHECK_EQ(c.b.error_code(), 0);
 }
 
@@ -1056,4 +1131,218 @@ TEST(a_second_wait_on_the_same_line_scans_the_kept_bytes_again) {
   REQUIRE(c.b.supply.calls.size() == 4u);
   CHECK(!*c.b.supply.calls[3].sp.on);  // in its place
   CHECK_EQ(c.take_output(), "1;" + answers(64));
+}
+
+// --- the urgent scans follow the path rule, as the parser does ----------------------------------
+
+namespace {
+
+size_t stops_in(const FakeRemote& f) {
+  size_t n = 0;
+  for (const auto& c : f.calls) n += c.kind == FakeRemote::Kind::stop ? 1u : 0u;
+  return n;
+}
+
+}  // namespace
+
+TEST(a_relative_output_off_after_the_wait_runs_at_once) {
+  // The path OUTP stays across *WAI (a common command): STAT OFF is OUTP:STAT OFF.
+  for (const char* off : {"STAT OFF", "STAT 0", "stat off", "STATe 0", ":OUTP OFF", ":OUTPUT:STATE 0", "OUTP1:STAT OFF"}) {
+    Bench b;
+    b.supply.settled = false;
+    b.cmd(std::string("OUTP:STAT ON;*WAI;") + off);
+    REQUIRE(b.s.busy());
+    REQUIRE(b.supply.calls.size() == 2u);
+    CHECK(*b.supply.calls[0].sp.on);
+    CHECK(!*b.supply.calls[1].sp.on);  // at once, not after the wait
+    b.now += 100;
+    b.s.process(b.now);
+    CHECK_EQ(b.supply.calls.size(), 2u);  // scanned once
+    b.supply.settled = true;
+    b.s.process(b.now);
+    REQUIRE(!b.s.busy());
+    REQUIRE(b.supply.calls.size() == 3u);
+    CHECK(!*b.supply.calls[2].sp.on);  // and again in its place: the output ends off
+    CHECK_EQ(b.error_code(), 0);
+  }
+}
+
+TEST(only_a_clear_output_off_runs_early) {
+  // ON, 1, a bad parameter, two parameters, none: none of them is an off, none runs early; the
+  // off at the end does.
+  Bench b;
+  b.supply.settled = false;
+  b.cmd("OUTP:STAT ON;*WAI;STAT ON;STAT 1;STAT FOO;STAT OFF,1;STAT;STAT? OFF;STAT OFF");
+  REQUIRE(b.s.busy());
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(*b.supply.calls[0].sp.on);
+  CHECK(!*b.supply.calls[1].sp.on);
+  b.supply.settled = true;
+  b.s.process(b.now);
+  REQUIRE(!b.s.busy());
+  // In order: ON, ON (1), the four errors, OFF.
+  REQUIRE(b.supply.calls.size() == 5u);
+  CHECK(*b.supply.calls[2].sp.on);
+  CHECK(*b.supply.calls[3].sp.on);
+  CHECK(!*b.supply.calls[4].sp.on);
+  CHECK_EQ(b.error_code(), -104);  // FOO
+  CHECK_EQ(b.error_code(), -108);  // OFF,1
+  CHECK_EQ(b.error_code(), -109);  // no parameter
+  CHECK_EQ(b.error_code(), -108);  // a query with a parameter
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(a_relative_stop_runs_at_once_in_the_waiting_line_and_in_later_lines) {
+  Bench b;
+  b.supply.settled = false;
+  // The waiting line: the path SYST, from SYST:ERR? before the wait, makes STOP SYST:STOP.
+  b.cmd("SYST:ERR?;*OPC?;STOP");
+  REQUIRE(b.s.busy());
+  REQUIRE(b.supply.calls.size() == 1u);
+  CHECK(b.supply.calls[0].kind == FakeRemote::Kind::stop);
+  // A later line: the path is followed from its start.
+  const std::string later = "SYST:ERR?;STOP\n";
+  b.s.feed(later.data(), later.size());
+  b.now += 100;
+  b.s.process(b.now);
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(b.supply.calls[1].kind == FakeRemote::Kind::stop);
+  b.supply.settled = true;
+  b.s.process(b.now);
+  REQUIRE(!b.s.busy());
+  CHECK_EQ(stops_in(b.supply), 2u);  // each once: marked as run
+  CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("0,\"No error\";1\n0,\"No error\"\n"));
+  b.s.consume(b.s.output_len());
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(a_new_line_beyond_the_input_starts_at_the_root) {
+  // In the kept bytes: "STAT OFF" on a line of its own is no output off (a new line starts at the
+  // root; -113 in its turn), even after a line that ended in the OUTP path. Within a line the
+  // path is followed: the STAT OFF after OUTP:STAT ON runs at once.
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive(queries(64) + "OUTP:STAT ON\nSTAT OFF\nOUTP:STAT ON;STAT OFF\n"));
+  REQUIRE(c.spill.size() == 44u);
+  REQUIRE(c.b.supply.calls.size() == 1u);
+  CHECK_EQ(c.offs(), 1u);
+  c.tick();
+  CHECK_EQ(c.b.supply.calls.size(), 1u);
+  c.settle();
+  CHECK_EQ(c.take_output(), answers(64));
+  // In order: ON, (STAT OFF: undefined), ON, OFF.
+  REQUIRE(c.b.supply.calls.size() == 4u);
+  CHECK(*c.b.supply.calls[1].sp.on);
+  CHECK(*c.b.supply.calls[2].sp.on);
+  CHECK(!*c.b.supply.calls[3].sp.on);
+  CHECK_EQ(c.b.error_code(), -113);
+  CHECK_EQ(c.b.error_code(), 0);
+}
+
+TEST(a_relative_off_in_a_line_that_spans_the_input_and_the_kept_bytes_runs_at_once) {
+  // The input ends with "OUTP:ST", the kept bytes hold "AT ON;STAT OFF\n": one line.
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive("VOLT?   \n" + queries(62) + "OUTP:STAT ON;STAT OFF\n"));
+  REQUIRE(c.b.s.input_len() == scpi::kInputMax);
+  REQUIRE(c.spill.size() == 15u);
+  REQUIRE(c.b.supply.calls.size() == 1u);
+  CHECK_EQ(c.offs(), 1u);
+  c.settle();
+  CHECK_EQ(c.take_output(), answers(63));
+  REQUIRE(c.b.supply.calls.size() == 3u);
+  CHECK(*c.b.supply.calls[1].sp.on);
+  CHECK(!*c.b.supply.calls[2].sp.on);
+  CHECK_EQ(c.b.error_code(), 0);
+}
+
+// --- a STOP that ran early keeps its place in the path; the mark cannot be forged --------------
+
+TEST(a_stop_that_ran_early_leaves_the_path_for_the_commands_after_it) {
+  // SYST:STOP runs at once and is marked; in its turn it is not run again but sets the path SYST,
+  // so ERR? is SYST:ERR? and STOP:STAT? is SYST:STOP:STAT?, as without the wait.
+  struct Case {
+    const char* line;
+    const char* out;
+  };
+  for (const Case& t : {Case{"*OPC?;SYST:STOP;ERR?", "1;0,\"No error\"\n"},
+                        Case{"*OPC?;SYST:STOP;STOP:STAT?", "1;0\n"},
+                        Case{"*OPC?;:SYSTEM:STOP 1;ERR?", "1;-108,\"Parameter not allowed; SYSTem:STOP takes no parameter (STOP was given).\"\n"},
+                        Case{"SYST:ERR?;*OPC?;STOP;STOP:STAT?", "0,\"No error\";1;0\n"}}) {
+    Bench b;
+    b.supply.settled = false;
+    b.cmd(t.line);
+    REQUIRE(b.s.busy());
+    CHECK_EQ(stops_in(b.supply), 1u);
+    b.supply.settled = true;
+    b.s.process(b.now);
+    REQUIRE(!b.s.busy());
+    CHECK_EQ(stops_in(b.supply), 1u);  // once
+    CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string(t.out));
+    b.s.consume(b.s.output_len());
+    CHECK_EQ(b.error_code(), 0);
+  }
+}
+
+TEST(a_stop_that_ran_early_beyond_the_input_leaves_the_path_too) {
+  {
+    RawConn c;
+    c.wait();
+    REQUIRE(c.receive(queries(64) + "SYST:STOP;ERR?\n"));
+    CHECK_EQ(c.stops(), 1u);
+    c.settle();
+    CHECK_EQ(c.stops(), 1u);
+    CHECK_EQ(c.take_output(), answers(64) + "0,\"No error\"\n");
+    CHECK_EQ(c.b.error_code(), 0);
+  }
+  {
+    // Split: the input ends with "SYST:ST" (the mark goes there), the kept bytes hold the rest.
+    RawConn c;
+    c.wait();
+    REQUIRE(c.receive("VOLT?   \n" + queries(62) + "SYST:STOP;STOP:STAT?\n"));
+    REQUIRE(c.spill.size() == 14u);
+    CHECK_EQ(c.stops(), 1u);
+    c.settle();
+    CHECK_EQ(c.stops(), 1u);
+    CHECK_EQ(c.take_output(), answers(63) + "0\n");
+    CHECK_EQ(c.b.error_code(), 0);
+  }
+}
+
+TEST(control_bytes_from_a_client_are_refused_and_never_count_as_the_mark) {
+  // A client's 0x01 is no mark of a STOP that ran: the command holding it fails with -102 and
+  // sets no path (ERR? after it is undefined). So does every byte below 0x20 but \t, \r and \n.
+  Bench b;
+  CHECK_EQ(b.cmd("\x01YST:ERR?;ERR?"), std::string());
+  CHECK_EQ(b.error_code(), -102);
+  CHECK_EQ(b.error_code(), -113);
+  CHECK_EQ(b.error_code(), 0);
+  CHECK_EQ(b.cmd(std::string("VOLT 1\x02;*CLS\x1f;OUTP\0 OFF", 22)), std::string());
+  CHECK_EQ(b.error_code(), -102);
+  CHECK_EQ(b.error_code(), -102);
+  CHECK_EQ(b.error_code(), -102);
+  CHECK(b.supply.calls.empty());
+  // A real STOP after a forged mark still runs, once.
+  b.cmd("\x01;:SYST:STOP");
+  CHECK_EQ(stops_in(b.supply), 1u);
+  CHECK_EQ(b.error_code(), -102);
+  CHECK_EQ(b.error_code(), 0);
+  // \t and \r are white space as before.
+  CHECK_EQ(b.cmd("\tVOLT?\r"), std::string("12.000\n"));
+}
+
+TEST(a_forged_mark_beyond_the_input_is_refused_too) {
+  // Kept bytes (the raw socket's RxSpill): "\x01YST:ERR?;STOP" is no STOP that ran plus SYST:STOP;
+  // nothing runs early, and in its turn: -102, then -113 for STOP from the root.
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive(queries(64) + "\x01YST:ERR?;STOP\n"));
+  c.tick();
+  CHECK(c.b.supply.calls.empty());
+  c.settle();
+  CHECK(c.b.supply.calls.empty());
+  CHECK_EQ(c.take_output(), answers(64));
+  CHECK_EQ(c.b.error_code(), -102);
+  CHECK_EQ(c.b.error_code(), -113);
+  CHECK_EQ(c.b.error_code(), 0);
 }

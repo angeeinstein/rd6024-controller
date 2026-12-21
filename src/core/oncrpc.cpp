@@ -399,7 +399,10 @@ size_t Vxi11Core::handle(const uint8_t* msg, size_t len, int64_t now_ms, uint8_t
         w.u32(0);
         return w.ok() ? w.len() : 0;
       }
-      const size_t taken = session_.feed(reinterpret_cast<const char*>(data), data_len);
+      // As the client sent it (control bytes refused), unless urgent_ahead refused them already
+      // and may have marked a STOP that ran (scpi.h, kStopRan).
+      const char* text = reinterpret_cast<const char*>(data);
+      const size_t taken = front_scanned_ ? session_.feed_checked(text, data_len) : session_.feed(text, data_len);
       if (taken == data_len && (flags & kVxiEnd) != 0) session_.end_of_message();
       session_.process(now_ms);
       w.u32(kVxiNoError);
@@ -484,8 +487,12 @@ Vxi11Core::Next Vxi11Core::step(RecordReader& rec, size_t room, int64_t now_ms, 
     case RecordReader::Result::none: return Next::none;
     case RecordReader::Result::message: break;
   }
-  if (ahead_done_ > 0) --ahead_done_;  // the front call was scanned: it leaves the waiting ones
+  // The front call was scanned (its control bytes refused, maybe a STOP marked): it leaves the
+  // waiting ones, and its data goes into the session as it is now.
+  front_scanned_ = ahead_done_ > 0;
+  if (front_scanned_) --ahead_done_;
   len = handle(rec.message(), rec.message_len(), now_ms, out, cap);
+  front_scanned_ = false;
   return Next::reply;
 }
 
@@ -529,6 +536,10 @@ size_t Vxi11Core::urgent_ahead(RecordReader& rec, VxiAheadWork& work, int64_t no
     }
     if (data_len + 1 > cap - text_len) break;  // cannot happen: the reader holds less
     std::memcpy(text + text_len, data, data_len);
+    // A call seen for the first time: its control bytes refused (written back below), so a
+    // client's 0x01 is never taken for the mark of a STOP that ran. Calls scanned before were
+    // refused then and may carry such marks.
+    if (k >= ahead_done_) scpi::refuse_control_bytes(text + text_len, data_len);
     text_len += data_len;
     if (data_len > 0) open = data[data_len - 1] != '\n';
     if ((flags & kVxiEnd) != 0 && open) {
@@ -538,8 +549,9 @@ size_t Vxi11Core::urgent_ahead(RecordReader& rec, VxiAheadWork& work, int64_t no
   }
   session_.run_urgent_ahead(text, text_len, from, now_ms);
   ahead_done_ = count;
-  // A STOP that ran is blanked out in `text`: the same in the waiting calls, so it runs once. The
-  // same walk as above (blanking changes no length, no flag and no '\n').
+  // The refused control bytes and the marks of the STOPs that ran (scpi.h, kStopRan) are in
+  // `text`: the same in the waiting calls, so a STOP runs once. The same walk as above (neither
+  // changes a length, a flag or a '\n').
   size_t pos = 0;
   open = open_at_start;
   for (size_t k = 0; k < count; ++k) {

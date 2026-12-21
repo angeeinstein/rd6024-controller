@@ -701,7 +701,7 @@ TEST(a_held_stop_split_over_writes_or_started_in_the_input_runs_once_whole) {
   w.read();
   CHECK(w.run() == Vxi11Core::Next::none);
   CHECK_EQ(stops(l.supply), 1u);
-  CHECK_EQ(l.session.errors().size(), 0u);  // blanked whole: no "SYST:" left behind
+  CHECK_EQ(l.session.errors().size(), 0u);  // marked whole: no "SYST:" left behind
   // A line not complete yet runs nothing early; its end, once it arrives, runs it.
   w.fill(Wire::kOut);
   w.send(w.write_call(63, "SYST:STOP", 0));
@@ -822,4 +822,54 @@ TEST(a_held_write_after_an_owed_end_starts_a_line_of_its_own) {
   CHECK_NEAR(*l.supply.calls[1].sp.v_set, 1.0, 1e-6);
   CHECK_EQ(offs(l.supply), 2u);
   CHECK_EQ(l.session.errors_total(), 0u);
+}
+
+TEST(held_writes_follow_the_path_rule_for_stop_and_output_off) {
+  // While calls wait for room: STAT OFF after OUTP:STAT ON in the same line is output off, STOP
+  // after SYST:ERR? is SYST:STOP; both run at once. "STAT OFF" in a write of its own starts a new
+  // line at the root: no output off (-113 in its turn), nothing runs early.
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  w.fill(Wire::kOut);
+  w.send(w.write_call(100, "OUTP:STAT ON;STAT OFF"));
+  w.send(w.write_call(101, "SYST:ERR?;STOP"));
+  w.send(w.write_call(102, "STAT OFF"));
+  CHECK(w.run() == Vxi11Core::Next::held);
+  REQUIRE(l.supply.calls.size() == 2u);
+  CHECK_EQ(offs(l.supply), 1u);
+  CHECK_EQ(stops(l.supply), 1u);
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(l.supply.calls.size(), 2u);  // scanned once
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  // In order: ON, OFF again in its place; STOP not again; the lone STAT OFF is undefined.
+  REQUIRE(l.supply.calls.size() == 4u);
+  CHECK(*l.supply.calls[2].sp.on);
+  CHECK(!*l.supply.calls[3].sp.on);
+  CHECK_EQ(stops(l.supply), 1u);
+  CHECK_EQ(l.session.errors().size(), 1u);
+  CHECK_EQ(l.session.errors_total(), 1u);
+}
+
+TEST(a_held_stop_that_ran_early_leaves_the_path_and_a_forged_mark_is_refused) {
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  w.fill(Wire::kOut);
+  w.send(w.write_call(110, "SYST:STOP;STOP:STAT?"));
+  w.send(w.write_call(111, "\x01YST:ERR?;STOP"));  // a client's 0x01: no mark
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(stops(l.supply), 1u);
+  CHECK_EQ(l.supply.calls.size(), 1u);
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK_EQ(stops(l.supply), 1u);
+  // STOP:STAT? answered (SYST:STOP:STAT?); the forged unit -102 and STOP from the root -113.
+  CHECK_EQ(l.session.output_len(), 2u);
+  CHECK_EQ(l.session.errors_total(), 2u);
+  // A write taken at once (no wait): the same.
+  CHECK_EQ(l.write("\x01YST:ERR?;STOP"), 14u);
+  CHECK_EQ(stops(l.supply), 1u);
+  CHECK_EQ(l.session.errors_total(), 4u);
 }

@@ -15,7 +15,11 @@ turns that section into its notes.
   announces SCPI while it is on; `remote_connected`, `remote_disconnected`, `remote_refused` and
   `interfaces_changed` events; `state.remote.clients`.
   VXI-11 answers pipelined calls in order as the client reads them, and `SYST:STOP` in a call
-  still waiting for that runs at once.
+  still waiting for that runs at once. `SYST:STOP`, `OUTP OFF` and `*RST` never wait behind
+  `*OPC?` or `*WAI`, in every spelling the parser takes, the SCPI path rule included
+  (`OUTP:STAT ON;*WAI;STAT OFF` switches off at once), and a STOP run early keeps its place in the
+  path (`*OPC?;SYST:STOP;ERR?` answers). Control bytes (below 0x20, except tab, CR and LF) in a
+  SCPI command fail it with −102.
 - Recording in the firmware: named recordings on the controller's flash, started by hand
   (`/api/recordings/start`) or with a charge (on by default: voltage, current, power and the probe
   every 10 s) or a run (`record`, off by default). A recording goes on after a restart of the

@@ -902,7 +902,8 @@ void rpc_reply(Conn &c, const uint8_t *msg, size_t len, int64_t now) {
 // Feeds received bytes into the client's protocol; returns how many it took (fewer: it is full).
 size_t feed(Conn &c, const uint8_t *data, size_t len, int64_t now) {
     switch (c.kind) {
-        case Kind::scpi_raw: return c.session.feed(reinterpret_cast<const char *>(data), len);
+        // Refused where they arrived (receive below): the kept bytes may carry STOP marks since.
+        case Kind::scpi_raw: return c.session.feed_checked(reinterpret_cast<const char *>(data), len);
         case Kind::vxi_core:
         case Kind::pmap_tcp: return c.rec.feed(data, len);
         case Kind::modbus:
@@ -1180,6 +1181,11 @@ bool service(Ctx &x, Conn &c, int64_t now) {
             pbuf_copy_partial(p, x.rx, static_cast<u16_t>(n), 0);
         }
         pbuf_free(p);
+        if (fits && c.kind == Kind::scpi_raw) {
+            // Before anything scans them: no client byte can be the mark of a STOP that ran
+            // (scpi.h, kStopRan); control bytes fail their command with -102.
+            rdc::scpi::refuse_control_bytes(reinterpret_cast<char *>(x.rx), n);
+        }
         // Into the protocol in chunks, as far as it takes them (running it in between); only what
         // it cannot take now is kept, and only more than that closes the client.
         if (!fits || !c.spill.receive(x.rx, n, sink)) {

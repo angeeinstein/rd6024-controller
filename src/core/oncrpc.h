@@ -163,7 +163,8 @@ class RecordReader {
   // The complete messages that wait in the reader (received, not yet taken by next()), without
   // taking them: how many there are; the k-th of them (0: the one next() returns next),
   // reassembled into buf (false: there is no such message, or it does not fit cap); and writing
-  // buf[0..len) back into it, len being its length (a command blanked out by an urgent scan).
+  // buf[0..len) back into it, len being its length (control bytes refused and a STOP marked by an
+  // urgent scan).
   size_t waiting() const;
   bool peek(size_t k, uint8_t* buf, size_t cap, size_t& len) const;
   void poke(size_t k, const uint8_t* buf, size_t len);
@@ -247,7 +248,7 @@ class Vxi11Core {
   // not mistaken for one that never reads. While calls are held, SYST:STOP, OUTP OFF and *RST in
   // the device_writes waiting in `rec` (all of what the client sent: kRecordKeep) run at once
   // (Session::run_urgent_ahead): STOP never waits for the client to read. The calls themselves
-  // still run in order once there is room (STOP is blanked out where it ran; output off and *RST
+  // still run in order once there is room (STOP is marked where it ran; output off and *RST
   // run again in their place). Call it until it returns none or held, sending each reply.
   Next step(RecordReader& rec, size_t room, int64_t now_ms, uint8_t* out, size_t cap, VxiAheadWork& work,
             size_t& len);
@@ -289,6 +290,7 @@ class Vxi11Core {
   uint8_t read_term_ = 0;
   int64_t read_deadline_ms_ = 0;
   size_t ahead_done_ = 0;  // waiting calls whose urgent commands already ran (from the front)
+  bool front_scanned_ = false;  // step() is handling a call urgent_ahead scanned
 };
 
 }  // namespace rpc
