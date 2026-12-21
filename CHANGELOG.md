@@ -192,6 +192,11 @@ turns that section into its notes.
 - **Request bodies:** every endpoint now refuses JSON nested more than 32 levels deep (400), wants
   the whole body within 10 s (408), and closes the connection after a refused body, so a
   stalled or oversized upload cannot hold the web server.
+- **Help pass:** every help article checked against its screen, the firmware and the numbers in
+  the code, with the wrong statements corrected and the missing controls explained; a new
+  *Getting started* article (status bar, STOP, banners, the admin PIN, stale values) under
+  ⋯ › Help, links between related articles, the format of a program's JSON, and a help button on
+  the dialogs that had none.
 
 ### Fixed
 - `PUT /api/supply/settings` (and a Modbus write of several settings registers) with more than
