@@ -36,6 +36,9 @@ typedef enum {
     PSU_SRC_SYSTEM,    // the firmware itself (watchdogs, boot)
     PSU_SRC_REMOTE,    // an instrument interface (SCPI, Modbus TCP, the RTU bridge): named by
                        // psu_service_remote_name() right before the call ("SCPI 192.168.1.20")
+    PSU_SRC_MQTT,      // a command from MQTT (docs/spec/mqtt-notify.md): one more screen of manual
+                       // control, so the guard sees it as manual, as the web UI; events name it
+                       // "MQTT" ("STOP from MQTT")
 } psu_source_t;
 
 typedef enum {
@@ -211,6 +214,12 @@ int psu_service_ext_read_poll(uint32_t token, uint16_t *regs, size_t max, uint8_
 
 // The number of instrument-interface clients, for "remote": {"clients"} in <state> and /api/status.
 void psu_service_set_remote_clients(int n);
+
+// --- MQTT (docs/spec/mqtt-notify.md) ----------------------------------------------------------------
+
+// For "mqtt": {"enabled", "connected"} in <state> and /api/status (the status bar). Set by the MQTT
+// task when either changes; the ws push then sends the new state.
+void psu_service_set_mqtt(bool enabled, bool connected);
 
 // --- configuration backup (GET/PUT /api/config, "psu" part) --------------------------------------
 

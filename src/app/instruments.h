@@ -34,6 +34,10 @@ cJSON *instruments_json(void);
 // a sentence in err. Saved in NVS and applied at once.
 int instruments_put(const cJSON *body, char *err, size_t err_len);
 
+// The settings for the /api/config backup, as PUT /api/interfaces takes them (no clients, no ports).
+// NULL without memory.
+cJSON *instruments_backup_json(void);
+
 #ifdef __cplusplus
 }
 #endif

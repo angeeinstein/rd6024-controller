@@ -29,6 +29,13 @@
 // | auto      | run          | blob: Blob<AutoMarker> v1 (auto_store.cpp): version, size, CRC-32, then rdc::AutoMarker v1 (core/automation_session.h): version, size, kind, name, start (Unix ms) | a program or constant power owns the output; at boot it is refused and the output switched off | no run was in progress | next |
 // | auto      | auto_off     | blob: Blob<AutoOffSaved> v1 (auto_store.cpp): version, size, CRC-32, then rdc::AutoOffSaved v1 (core/auto_off.h): version, size, state, the conditions, on-since and save time (Unix ms), Ah, Wh, missed ms, the setpoints and last V and I | the armed auto-off watcher, re-armed after a reboot only when the output is still on with the same setpoints (D15) | nothing armed | next |
 // | remote    | cfg          | blob: CfgBlob v1 (instruments.cpp), 56 bytes: version, size, CRC-32, then the modes of SCPI, Modbus TCP and the RTU bridge (0 off, 1 read, 2 control), VXI-11 on (0/1), the allow list (count, prefixes, host-order IPv4 addresses, up to 8) | the instrument interfaces' settings (docs/spec/instruments.md) | every interface off, VXI-11 on, any client | next |
+// | mqtt      | cfg          | blob: CfgBlob v1 (mqtt_service.cpp), 348 bytes: version, size, CRC-32, then MQTT on, discovery on, commands on (0/1 each), a reserved byte, the broker address (132 bytes), the user name (68), the topic root (68, "" = default), the discovery prefix (68, "" = default) | MQTT settings (docs/spec/mqtt-notify.md) | MQTT off, discovery on, commands off | next |
+// | mqtt      | pass         | str, at most 64 bytes | the broker password (secret: never sent by the API or the backup) | no password | next |
+// | mqtt      | ca           | blob, PEM text without the final NUL, at most 6144 bytes | the broker's own CA certificate (secret like the password) | the built-in CA bundle | next |
+// | notify    | cfg          | blob: CfgBlob v1 (notifier.cpp), 528 bytes: version, size, CRC-32, then ntfy on, webhook on (0/1 each), 2 reserved bytes, the ntfy server (192 bytes), the ntfy topic (68), the webhook address (256) | the notification channels | both off, server https://ntfy.sh | next |
+// | notify    | ntfy_token   | str, at most 128 bytes | the ntfy access token (secret) | no token | next |
+// | notify    | wh_secret    | str, at most 128 bytes | the webhook's signing secret (secret) | not signed | next |
+// | notify    | events       | str, notify::Filter::to_text: "+write_failed,-stop", at most 64 entries | the owner's per-event choices (overrides of the defaults) | the defaults | next |
 // | limits    | v_max_mv     | (retired, never reuse) was u32 mV; too coarse                          | -                     | -     |
 // | limits    | i_max_ma     | (retired, never reuse) was u32 mA; too coarse for 0.1 mA models        | -                     | -     |
 // | limits    | v_max_uv     | u32, µV (0 = none)   | user voltage limit                            | the model's rating    | 0.1.0 |
@@ -49,6 +56,9 @@
 //
 // "remote/cfg" is written by PUT /api/interfaces (httpd task) as one blob; one of another version
 // or size, or with a wrong CRC, leaves every interface off.
+// "mqtt/*" and "notify/*" are written by PUT /api/mqtt and PUT /api/notify (httpd task): the
+// secrets first, then the settings blob. A blob of another version or size, or with a wrong CRC,
+// leaves MQTT or the notification channels off.
 // Namespaces reserved for later: "bench".
 
 #include <stdbool.h>
