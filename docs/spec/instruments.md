@@ -111,7 +111,13 @@ before sending the next query.
 not supported). One link at a time for the whole controller (a second `create_link` answers
 error 9, out of resources); the abort channel is not offered (its port is 0, as the
 specification allows). `create_link` answers `maxRecvSize` 512: longer messages come as several
-`device_write`s, the last with the END flag, which ends a line like `\n`. A `device_read` returns
+`device_write`s, the last with the END flag, which ends a line like `\n`. When the END comes
+with the 512-byte input full and no room for that `\n`, the complete lines in the input stay and
+run, and the END is kept for the last line: its `\n` is added once the lines before it have run,
+and it runs in its turn (63 lines of `*CLS` and then `OUTP OFF` in one 512-byte write run all of
+them). Until then that line counts as complete: `SYST:STOP`, `OUTP OFF` and `*RST` in it run at
+once while a `*OPC?` waits (as below), and nothing sent later joins it. Only an input that is all
+one line with no `\n` is dropped with −363 (it is longer than 256 bytes). A `device_read` returns
 one answer line (or `requestSize` bytes, or up to `termChar`), and waits up to its `io_timeout`
 (at most 60 s) for one: for a `*OPC?` to finish, or until it answers error 15 (I/O timeout) when
 nothing was asked. Other calls on the channel are still answered while a read waits (RPC replies

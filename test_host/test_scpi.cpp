@@ -431,6 +431,168 @@ TEST(vxi_end_of_message_ends_a_line) {
   CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("12.000\n"));
 }
 
+namespace {
+
+// Exactly kInputMax bytes: `first` as its own line, "*CLS" lines (8 bytes each, the first one
+// padded to fit), and `last` without a '\n', as a VXI-11 device_write of 512 bytes with END.
+std::string full_input(const std::string& last, const std::string& first = "") {
+  std::string head = first.empty() ? "" : first + "\n";
+  const size_t rest = scpi::kInputMax - head.size() - last.size();
+  CHECK(rest >= 8);
+  std::string s = head + "*CLS" + std::string(3 + rest % 8, ' ') + "\n";
+  for (size_t k = 1; k < rest / 8; ++k) s += "*CLS   \n";
+  s += last;
+  CHECK_EQ(s.size(), scpi::kInputMax);
+  return s;
+}
+
+}  // namespace
+
+TEST(end_on_a_full_input_runs_its_lines_and_then_the_last_one) {
+  // The review's case: 63 lines of "*CLS   " and "OUTP OFF", 512 bytes, with END. The input has
+  // no room for the '\n': the lines stay, and OUTP OFF runs once they have made room.
+  Bench b;
+  b.cmd("BOGUS");  // an error in the queue, for *CLS to clear
+  std::string m;
+  for (int k = 0; k < 63; ++k) m += "*CLS   \n";
+  m += "OUTP OFF";
+  REQUIRE(m.size() == scpi::kInputMax);
+  CHECK_EQ(b.s.feed(m.data(), m.size()), scpi::kInputMax);
+  b.s.end_of_message();
+  b.s.process(b.now);
+  CHECK_EQ(b.s.input_len(), 0u);
+  REQUIRE(b.supply.calls.size() == 1u);
+  CHECK(b.supply.calls[0].kind == FakeRemote::Kind::set_output);
+  CHECK(b.supply.calls[0].sp.on && !*b.supply.calls[0].sp.on);
+  CHECK_EQ(b.s.errors().size(), 0u);  // *CLS ran; no -363
+  CHECK_EQ(b.cmd("*ESR?"), std::string("0\n"));
+}
+
+TEST(end_owed_while_opc_waits_runs_stop_and_output_off_of_the_last_line_at_once) {
+  Bench b;
+  b.supply.settled = false;
+  b.cmd("*OPC?");
+  REQUIRE(b.s.busy());
+  const std::string m = full_input("OUTP OFF;SYST:STOP");
+  CHECK_EQ(b.s.feed(m.data(), m.size()), scpi::kInputMax);
+  b.s.end_of_message();
+  b.s.process(b.now);
+  REQUIRE(b.s.busy());
+  // The last line counts as complete: its OUTP OFF and STOP ran at once.
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(b.supply.calls[0].kind == FakeRemote::Kind::set_output && !*b.supply.calls[0].sp.on);
+  CHECK(b.supply.calls[1].kind == FakeRemote::Kind::stop);
+  b.now += 100;
+  b.s.process(b.now);
+  CHECK_EQ(b.supply.calls.size(), 2u);  // scanned once
+  b.supply.settled = true;
+  b.s.process(b.now);
+  CHECK(!b.s.busy());
+  CHECK_EQ(b.s.input_len(), 0u);
+  // In its place: output off again, STOP not (blanked out).
+  REQUIRE(b.supply.calls.size() == 3u);
+  CHECK(b.supply.calls[2].kind == FakeRemote::Kind::set_output && !*b.supply.calls[2].sp.on);
+  CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("1\n"));
+  b.s.consume(b.s.output_len());
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(end_on_a_full_input_that_is_one_line_drops_it_with_363) {
+  Bench b;
+  const std::string a(scpi::kInputMax, 'A');
+  CHECK_EQ(b.s.feed(a.data(), a.size()), scpi::kInputMax);
+  b.s.end_of_message();
+  b.s.process(b.now);
+  CHECK_EQ(b.s.input_len(), 0u);
+  CHECK_EQ(b.error_code(), -363);
+  CHECK_EQ(b.error_code(), 0);
+  // The rest of a line already being dropped: dropped too, and reported once.
+  const std::string start(300, 'A');
+  b.s.feed(start.data(), start.size());
+  b.s.process(b.now);
+  CHECK_EQ(b.s.feed(a.data(), a.size()), scpi::kInputMax);
+  b.s.end_of_message();
+  b.s.process(b.now);
+  CHECK_EQ(b.cmd("VOLT?"), std::string("12.000\n"));
+  CHECK_EQ(b.error_code(), -363);
+  CHECK_EQ(b.error_code(), 0);
+  CHECK(b.supply.calls.empty());
+}
+
+TEST(end_owed_to_a_last_line_over_256_bytes_drops_it_with_363_and_runs_nothing_of_it) {
+  Bench b;
+  b.supply.settled = false;
+  b.cmd("*OPC?");
+  const std::string last = "OUTP OFF;SYST:STOP" + std::string(300 - 18, ' ');
+  const std::string m = full_input(last, "VOLT?");
+  CHECK_EQ(b.s.feed(m.data(), m.size()), scpi::kInputMax);
+  b.s.end_of_message();
+  b.s.process(b.now);
+  CHECK(b.supply.calls.empty());  // nothing of it early
+  b.supply.settled = true;
+  b.s.process(b.now);
+  CHECK_EQ(b.s.input_len(), 0u);
+  CHECK(b.supply.calls.empty());  // nor in its turn
+  CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("1\n12.000\n"));
+  b.s.consume(b.s.output_len());
+  CHECK_EQ(b.error_code(), -363);
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(bytes_fed_while_end_is_owed_do_not_join_the_last_line) {
+  // The input ends with "OUTP" and END: " OFF" sent after it is a line of its own, so no OUTP OFF
+  // (neither early, as the kept bytes are scanned, nor in its turn).
+  Bench b;
+  b.supply.settled = false;
+  b.cmd("*OPC?");
+  const std::string m = full_input("OUTP");
+  CHECK_EQ(b.s.feed(m.data(), m.size()), scpi::kInputMax);
+  b.s.end_of_message();
+  b.s.process(b.now);
+  std::string kept = " OFF\n";
+  CHECK_EQ(b.s.feed(kept.data(), kept.size()), 0u);
+  b.s.run_urgent_in(&kept[0], kept.size(), b.now);
+  CHECK(b.supply.calls.empty());
+  b.supply.settled = true;
+  b.s.process(b.now);
+  CHECK_EQ(b.s.feed(kept.data(), kept.size()), kept.size());
+  b.s.process(b.now);
+  CHECK_EQ(b.s.input_len(), 0u);
+  CHECK(b.supply.calls.empty());
+  CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("1\n"));
+  b.s.consume(b.s.output_len());
+  CHECK_EQ(b.error_code(), -109);  // "OUTP": missing parameter
+  CHECK_EQ(b.error_code(), -113);  // " OFF": undefined header
+}
+
+TEST(device_clear_and_reset_forget_an_owed_end) {
+  // The owed line ("VOLT 1") is dropped with the input; what comes next is a line of its own.
+  for (int how = 0; how < 2; ++how) {
+    Bench b;
+    b.supply.settled = false;
+    b.cmd("*OPC?");
+    const std::string m = full_input("VOLT 1");
+    b.s.feed(m.data(), m.size());
+    b.s.end_of_message();
+    b.s.process(b.now);
+    if (how == 0) {
+      b.s.device_clear();
+    } else {
+      b.s.reset();
+    }
+    CHECK(!b.s.input_open_line());
+    b.supply.settled = true;
+    const std::string v = "VOLT 2";
+    CHECK_EQ(b.s.feed(v.data(), v.size()), v.size());
+    CHECK(b.s.input_open_line());
+    b.s.end_of_message();
+    b.s.process(b.now);
+    REQUIRE(b.supply.calls.size() == 1u);
+    CHECK_NEAR(*b.supply.calls[0].sp.v_set, 2.0, 1e-6);
+    CHECK_EQ(b.error_code(), 0);
+  }
+}
+
 TEST(device_clear_drops_input_output_and_waits) {
   Bench b;
   b.supply.settled = false;

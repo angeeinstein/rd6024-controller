@@ -759,3 +759,67 @@ TEST(held_calls_of_another_link_or_procedure_run_nothing_early) {
   CHECK(w.run() == Vxi11Core::Next::none);
   CHECK(l.supply.calls.empty());
 }
+
+namespace {
+
+// 63 lines of "*CLS   " and then `last` (8 bytes, no '\n'): 512 bytes, kVxiMaxRecvSize.
+std::string clear_lines_then(const char* last) {
+  std::string m;
+  for (int k = 0; k < 63; ++k) m += "*CLS   \n";
+  m += last;
+  CHECK_EQ(m.size(), static_cast<size_t>(kVxiMaxRecvSize));
+  return m;
+}
+
+size_t offs(const FakeRemote& f) {
+  size_t n = 0;
+  for (const auto& c : f.calls) n += (c.kind == FakeRemote::Kind::set_output && c.sp.on && !*c.sp.on) ? 1u : 0u;
+  return n;
+}
+
+}  // namespace
+
+TEST(a_full_512_byte_write_with_end_runs_every_line_and_its_last) {
+  // The input is full when END comes: its lines stay and the last line ("OUTP OFF") runs once they
+  // have made room. It was all dropped as one overlong line (-363), while the write reported 512.
+  Link l;
+  REQUIRE(l.create());
+  CHECK_EQ(l.write(clear_lines_then("OUTP OFF").c_str()), kVxiMaxRecvSize);
+  CHECK_EQ(l.session.input_len(), 0u);
+  CHECK_EQ(offs(l.supply), 1u);
+  CHECK_EQ(l.supply.calls.size(), 1u);
+  CHECK_EQ(l.session.errors().size(), 0u);
+  CHECK_EQ(l.session.errors_total(), 0u);
+}
+
+TEST(a_held_write_after_an_owed_end_starts_a_line_of_its_own) {
+  // A *OPC? waits; a 512-byte write with END fills the input and its last line ("VOLT 1") is owed
+  // its END. A held write "OUTP OFF" after it is a line of its own: it runs at once (it would be
+  // "VOLT 1OUTP OFF", no urgent command, if it continued that line).
+  Link l;
+  REQUIRE(l.create());
+  Wire w(l);
+  l.supply.settled = false;
+  w.send(w.write_call(90, "*OPC?"));
+  CHECK(w.run() == Vxi11Core::Next::none);
+  REQUIRE(l.session.busy());
+  w.send(w.write_call(91, clear_lines_then("VOLT 1  ").c_str()));
+  CHECK(w.run() == Vxi11Core::Next::none);
+  CHECK_EQ(l.session.input_len(), static_cast<size_t>(kVxiMaxRecvSize));
+  CHECK(!l.session.input_open_line());
+  w.read();
+  w.fill(Wire::kOut);
+  w.send(w.write_call(92, "OUTP OFF"));
+  CHECK(w.run() == Vxi11Core::Next::held);
+  CHECK_EQ(offs(l.supply), 1u);
+  CHECK_EQ(l.supply.calls.size(), 1u);
+  l.supply.settled = true;
+  l.session.process(l.now);
+  w.read();
+  CHECK(w.run() == Vxi11Core::Next::none);
+  // In order: VOLT 1, then output off again in its place.
+  REQUIRE(l.supply.calls.size() == 3u);
+  CHECK_NEAR(*l.supply.calls[1].sp.v_set, 1.0, 1e-6);
+  CHECK_EQ(offs(l.supply), 2u);
+  CHECK_EQ(l.session.errors_total(), 0u);
+}

@@ -458,6 +458,13 @@ ErrorEntry ErrorQueue::pop() {
 Session::Session(RemoteSupply& supply) : supply_(supply) { failures_seen_ = supply_.write_failures(); }
 
 size_t Session::feed(const char* data, size_t len) {
+  if (end_pending_) {
+    // The owed END comes first: nothing joins the line it ended. process() adds it as soon as it
+    // frees room, so the input is full here and nothing is taken (the caller keeps the bytes).
+    if (in_len_ == in_.size()) return 0;
+    in_[in_len_++] = '\n';
+    end_pending_ = false;
+  }
   const size_t room = in_.size() - in_len_;
   const size_t take = len < room ? len : room;
   if (take > 0) {
@@ -473,14 +480,21 @@ size_t Session::feed(const char* data, size_t len) {
 }
 
 void Session::end_of_message() {
+  if (end_pending_) return;  // the line has its END already
   if (in_len_ > 0 && in_[in_len_ - 1] != '\n') {
     if (in_len_ < in_.size()) {
       in_[in_len_++] = '\n';
-    } else {
-      // No room for the end: the input is all one overlong line.
+    } else if (std::memchr(in_.data(), '\n', in_len_) == nullptr) {
+      // No room for the end, and the input is all one line: an overlong one (reported once: it
+      // was already if this is the rest of one being dropped).
       in_len_ = 0;
+      if (!discarding_) error(kInputBufferOverrun, "The command was longer than 256 bytes.");
       discarding_ = false;
-      error(kInputBufferOverrun, "The command was longer than 256 bytes.");
+    } else {
+      // Complete lines, then the start of the last one: they stay. The '\n' is owed to the last
+      // line and added once the lines before it have run (process()); its length is checked then,
+      // as for any line (over kMaxLine: -363, and the urgent scans leave it out meanwhile).
+      end_pending_ = true;
     }
   } else if (in_len_ == 0 && discarding_) {
     discarding_ = false;  // the overlong line ends here
@@ -508,6 +522,7 @@ uint8_t Session::status_byte() const {
 void Session::device_clear() {
   in_len_ = 0;
   discarding_ = false;
+  end_pending_ = false;
   out_len_ = 0;
   line_active_ = false;
   wait_ = Wait::none;
@@ -684,9 +699,10 @@ void Session::run_urgent(int64_t now_ms) {
     urgent_units(line_.data() + line_pos_, line_len_ - line_pos_, now_ms);
   }
   urgent_line_done_ = true;
-  // Complete lines received meanwhile (the input is not consumed while a wait holds it).
+  // Complete lines received meanwhile (the input is not consumed while a wait holds it). With an
+  // END owed, the last line is complete too (urgent_lines takes a last line without '\n').
   size_t last_nl = in_len_;
-  while (last_nl > urgent_in_pos_ && in_[last_nl - 1] != '\n') --last_nl;
+  while (!end_pending_ && last_nl > urgent_in_pos_ && in_[last_nl - 1] != '\n') --last_nl;
   if (last_nl > urgent_in_pos_) {
     // While an overlong line is being dropped, the input starts with its rest.
     urgent_lines(in_.data() + urgent_in_pos_, last_nl - urgent_in_pos_, discarding_ && urgent_in_pos_ == 0, now_ms);
@@ -700,7 +716,8 @@ void Session::run_urgent_in(char* extra, size_t len, int64_t now_ms) {
   if (urgent_extra_pos_ > len) urgent_extra_pos_ = 0;  // not the bytes scanned before: all again
   size_t pos = urgent_extra_pos_;
   if (pos == 0) {
-    // The first line of `extra` continues the input's last one (from after its last '\n').
+    // The first line of `extra` continues the input's last one (from after its last '\n'; with an
+    // END owed to that one, `extra` starts a line of its own: urgent_joined).
     size_t nl = 0;
     while (nl < len && extra[nl] != '\n') ++nl;
     if (nl == len) return;  // not complete yet
@@ -715,7 +732,7 @@ void Session::run_urgent_in(char* extra, size_t len, int64_t now_ms) {
 
 void Session::urgent_joined(char* extra, size_t nl, int64_t now_ms) {
   size_t tail = in_len_;
-  while (tail > 0 && in_[tail - 1] != '\n') --tail;
+  while (!end_pending_ && tail > 0 && in_[tail - 1] != '\n') --tail;  // END owed: no part in the input
   const size_t head = in_len_ - tail;
   const bool dropped = discarding_ && tail == 0;  // the rest of an overlong line
   if (dropped || head + nl > kMaxLine) return;
@@ -810,6 +827,11 @@ void Session::process(int64_t now_ms) {
     }
     std::memmove(in_.data(), in_.data() + take, in_len_ - take);
     in_len_ -= take;
+    if (end_pending_) {
+      // Room now for the END owed to the last line: that line is complete and runs in its turn.
+      in_[in_len_++] = '\n';
+      end_pending_ = false;
+    }
   }
 }
 

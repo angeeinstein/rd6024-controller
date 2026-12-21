@@ -121,7 +121,12 @@ class Session {
   // Adds received bytes. Returns how many were taken: fewer than len when the input is full (the
   // caller keeps the rest and stops reading, so TCP holds the client back).
   size_t feed(const char* data, size_t len);
-  // VXI-11's END: the data so far is a complete line even without '\n'.
+  // VXI-11's END: the data so far is a complete line even without '\n'. When the input is full
+  // and has no room for that '\n': with no '\n' in it at all it is one overlong line (dropped,
+  // -363); otherwise its complete lines stay, and the '\n' is owed to its last line, added once
+  // process() has run the lines before it and freed room. Until then that line counts as complete
+  // (the urgent scans run SYST:STOP, OUTP OFF and *RST in it, by the usual rules) and feed() takes
+  // nothing, so no later byte joins it.
   void end_of_message();
   // Runs every complete line, unless a *OPC? or *WAI waits; checks the waits and reports write
   // failures. Call it after feed() and every 100 ms or so.
@@ -147,8 +152,9 @@ class Session {
   // run quietly now and again in their place. Only lines whose '\n' is at `from` or later run
   // (the caller scanned the text before `from` already).
   void run_urgent_ahead(char* ahead, size_t len, size_t from, int64_t now_ms);
-  // The input ends in the middle of a line (VXI-11's END then adds a '\n', end_of_message()).
-  bool input_open_line() const { return in_len_ > 0 && in_[in_len_ - 1] != '\n'; }
+  // The input ends in the middle of a line (VXI-11's END then adds a '\n', end_of_message()). Not
+  // when an END is owed to that line already: it is complete, the next bytes start a new one.
+  bool input_open_line() const { return in_len_ > 0 && in_[in_len_ - 1] != '\n' && !end_pending_; }
   // Bytes in the input that are not executed yet.
   size_t input_len() const { return in_len_; }
 
@@ -185,7 +191,8 @@ class Session {
   void urgent_lines(char* buf, size_t len, bool skip_first, int64_t now_ms);
   void urgent_units(char* buf, size_t len, int64_t now_ms);
   // The urgent commands of the line that starts after the input's last '\n' and ends in
-  // extra[0..nl) (nl: the position of extra's first '\n').
+  // extra[0..nl) (nl: the position of extra's first '\n'); with an END owed to the input's last
+  // line, extra[0..nl) is a line of its own.
   void urgent_joined(char* extra, size_t nl, int64_t now_ms);
   void exec_unit(const char* text, size_t len, int64_t now_ms);
   void error(int16_t code, const char* detail = nullptr);
@@ -200,6 +207,9 @@ class Session {
   std::array<char, kInputMax> in_{};
   size_t in_len_ = 0;
   bool discarding_ = false;  // a line longer than kMaxLine: drop until its '\n'
+  // END came while the input was full: the input's last line is complete, its '\n' is added as
+  // soon as there is room (end_of_message()). Only while the input is full and holds a '\n'.
+  bool end_pending_ = false;
 
   // The line being executed (kept while a wait holds it).
   std::array<char, kMaxLine + 1> line_{};
