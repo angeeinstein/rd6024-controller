@@ -1654,7 +1654,10 @@ void recorder_task(void *arg) {
             space_at = now;
             measure_space();
         }
-        run_commands();
+        // The readings, the dropped count and the events first, the commands after them: a Stop or
+        // a reboot flush must close a recording that already holds every reading and event
+        // received before it (a stopped or parked session takes no more). A Start simply begins
+        // with the readings after it.
         // The readings: the long history always, the running recording when there is one. The
         // session's writes happen here without the lock.
         Reading r;
@@ -1732,6 +1735,7 @@ void recorder_task(void *arg) {
                 memcpy(li.parts, g_session->info().parts, sizeof(li.parts));
             }
         }
+        run_commands();
         bool ended;
         {
             RecLock lock;

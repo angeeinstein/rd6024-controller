@@ -164,7 +164,9 @@ export function RecordingView({ r, onRename, onDelete, onExport }: { r: Recordin
     const c = chart.current;
     if (!s || !c) return;
     const px = Math.max(300, ref.current?.clientWidth ?? 600) * 1.5;
+    // both against the extent before this refresh grows it: a view at the end follows the new data
     const all = c.start() <= 1000 && c.end() >= s.now() - 1500;
+    const atEnd = c.end() >= s.now() - 1500;
     s.endMs = Math.max(s.endMs, (r.duration_s ?? 0) * 1000);
     if (all) {
       void s.load(null, null, px).then((ok) => {
@@ -173,7 +175,6 @@ export function RecordingView({ r, onRename, onDelete, onExport }: { r: Recordin
         c.goLive();
       });
     } else {
-      const atEnd = c.end() >= s.now() - 1500;
       void s.load(c.start(), c.end(), px).then((ok) => {
         if (!ok) return;
         setMarks(s.markers);
