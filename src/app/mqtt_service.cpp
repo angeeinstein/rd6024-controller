@@ -486,10 +486,7 @@ void destroy_client(Ctx &x) {
     g_ev_connected = false;
     g_ev_disconnected = false;
     unlock();
-    // Whatever was queued belongs to the old connection.
-    Incoming in;
-    while (xQueueReceive(g_in_q, &in, 0) == pdTRUE) {
-    }
+    // Messages still queued are taken on the next tick: a STOP that arrived is never dropped.
 }
 
 bool create_client(Ctx &x) {
@@ -755,15 +752,14 @@ void run_command(const mq::Command &cmd) {
 }
 
 // Takes the incoming messages: Home Assistant's birth, commands. Returns true when one was taken.
+// Also while the connection is down or being replaced: every message that arrived came from the
+// broker on our subscription, and a STOP among them must run (STOP always works).
 bool take_incoming(Ctx &x, int64_t now) {
     bool any = false;
     Incoming in;
     while (xQueueReceive(g_in_q, &in, 0) == pdTRUE) {
         any = true;
-        if (!x.connected) {
-            continue;
-        }
-        if (x.cfg.discovery && !in.retained &&
+        if (x.connected && x.cfg.discovery && !in.retained &&
             ha::is_birth(prefix_of(x.cfg), in.topic, in.topic_len, in.payload, in.len)) {
             // Home Assistant restarted: the configs and the state again. (A retained "online" comes
             // with every subscription and is no restart: the connect already published everything.)
@@ -788,7 +784,7 @@ bool take_incoming(Ctx &x, int64_t now) {
         // the result shows in the next state at once (a major field) or by the rules
     }
     const uint32_t dropped = g_in_dropped.exchange(0);
-    if (dropped > 0 && x.connected) {
+    if (dropped > 0) {
         char text[120];
         snprintf(text, sizeof(text), "%lu MQTT messages arrived faster than they could be handled and were ignored.",
                  static_cast<unsigned long>(dropped));
@@ -972,6 +968,7 @@ void apply_config(Ctx &x, const Config &next, bool ca_changed) {
             drain(x, kDrainMs);
         }
     }
+    take_incoming(x, time_ms_since_boot()); // what came meanwhile, with the settings it came for
     x.cfg = next;
     if (reconnect) {
         destroy_client(x);
@@ -1004,6 +1001,8 @@ void task(void *arg) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms > 0 ? wait_ms : 1));
         int64_t now = time_ms_since_boot();
+        // Commands first (STOP above all), before anything that may wait for the network.
+        bool busy = take_incoming(x, now);
         // A new configuration from PUT /api/mqtt.
         bool have_cfg = false;
         bool ca_changed = false;
@@ -1038,21 +1037,18 @@ void task(void *arg) {
             on_connected(x, now);
         }
         connect_step(x, now);
-        bool busy = false;
         if (x.connected) {
             ui_url(x.ui, sizeof(x.ui));
             psu_service_mqtt_view(x.view);
-            busy = take_incoming(x, now) || busy;
+            busy = take_incoming(x, now) || busy; // a birth or command that came with the connect
             publish_payloads(x, now);
             if (x.cfg.discovery) {
                 discovery_step(x);
                 busy = busy || x.disc_walking;
             }
             busy = publish_events(x, now) || busy;
-        } else {
-            take_incoming(x, now); // drop what came before the loss
-            // Events while away: published after the reconnect (up to 5 min old), or skipped.
         }
+        // Events while away: published after the reconnect (up to 5 min old), or skipped.
         psu_service_set_mqtt(x.cfg.enabled, x.connected);
         wait_ms = busy ? kBusyTickMs : kTickMs;
     }
@@ -1140,7 +1136,7 @@ void describe_change(const Config &a, const Config &b, bool password, bool ca, c
     auto onoff = [](bool v) { return v ? "on" : "off"; };
     char t[180];
     if (a.enabled != b.enabled) {
-        snprintf(t, sizeof(t), "MQTT %s \xE2\x86\x92 %s", onoff(a.enabled), onoff(b.enabled));
+        snprintf(t, sizeof(t), "%s \xE2\x86\x92 %s", onoff(a.enabled), onoff(b.enabled));
         part(t);
     }
     if (strcmp(a.broker, b.broker) != 0) {
@@ -1405,9 +1401,11 @@ int mqtt_put(const cJSON *body, char *err, size_t err_len) {
     if (g_task != nullptr) {
         xTaskNotifyGive(g_task);
     }
-    char text[200];
-    describe_change(before, c, pw_changed, ca_changed, text, sizeof(text));
-    if (text[0] != '\0') {
+    char what[200];
+    describe_change(before, c, pw_changed, ca_changed, what, sizeof(what));
+    if (what[0] != '\0') {
+        char text[220];
+        snprintf(text, sizeof(text), "MQTT: %s.", what); // "MQTT: off → on; commands off → on."
         event(PSU_EV_INFO, "mqtt_changed", text);
     }
     return 200;

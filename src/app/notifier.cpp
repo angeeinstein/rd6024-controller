@@ -738,7 +738,9 @@ int notifier_put(const cJSON *body, char *err, size_t err_len) {
         part("the events to send changed");
     }
     if (text[0] != '\0') {
-        psu_service_event(PSU_EV_INFO, "notify_changed", text);
+        char sentence[220];
+        snprintf(sentence, sizeof(sentence), "Notifications: %s.", text); // "Notifications: ntfy on."
+        psu_service_event(PSU_EV_INFO, "notify_changed", sentence);
     }
     return 200;
 }

@@ -308,13 +308,27 @@ a new one joins them, so the order is kept. The fold message takes a place in th
   psu task, STOP and the web server only add to the queue.
 - Turning a channel off removes its waiting messages (not counted as dropped).
 
-## API (draft)
-- `GET`/`PUT /api/mqtt` (admin for PUT): broker, user, `password_set`, TLS and CA, root,
-  discovery prefix, discovery on/off, commands on/off; plus `status`: connected / connecting /
-  error with a sentence. A root or prefix that breaks the rules: 422 with the core's sentence.
-- `GET`/`PUT /api/notify` (admin): channels with their settings and `*_set` flags, the event list
-  (every known event with `title`, `level`, `default`, `on`), and per channel the counts of
-  `sent`, `waiting`, `dropped` and `folded`; `POST /api/notify/test`, then `GET /api/notify`
-  shows `test` per channel (`none`/`waiting`/`delivered`/`failed`, with `test_error`).
-- `state.mqtt`: `{connected: bool}` for the status bar.
-- New event: `mqtt_command_refused` (warning).
+## API
+The endpoints are in `docs/spec/api.md`, sections "MQTT" and "Notifications": `GET`/`PUT
+/api/mqtt`, `GET`/`PUT /api/notify`, `POST /api/notify/test`, and `"mqtt": {"enabled",
+"connected"}` in `<state>` and `/api/status`.
+
+## Firmware
+- `src/app/mqtt_service.cpp` (the header is `mqtt_service.h`: ESP-IDF's esp-mqtt already has a
+  `mqtt_client.h`): one task, PSRAM stack, owns the esp-mqtt client. esp-mqtt's own task (internal
+  RAM, 6 KB, the TLS handshake) only copies connection events and incoming messages (a queue of 8;
+  a full queue drops the message and counts it as refused). Reconnects are ours (esp-mqtt's auto
+  reconnect is off): 2 s, doubled per failure up to 60 s, at once when the Wi-Fi comes back.
+  QoS 1 messages wait in esp-mqtt's outbox (internal RAM) until the broker acknowledges them, so
+  the discovery walk and event bursts are paced to keep it under 6 KB (limit 16 KB). Events
+  published after a reconnect: those still in the ring and at most 5 min old.
+- `src/app/notifier.cpp`: one sending task, PSRAM stack, esp_http_client with the CA bundle for
+  https, 10 s per try, no redirects. The core's `Notifier` lives in PSRAM under a mutex; the API
+  reads and changes it there, the task sends outside the lock.
+- `src/app/psu_mqtt.h`: the typed snapshot of the psu service for the payloads and discovery.
+- NVS: `mqtt/cfg`, `mqtt/pass`, `mqtt/ca`, `notify/cfg`, `notify/ntfy_token`, `notify/wh_secret`,
+  `notify/events` (`src/app/store.h`).
+- Not done yet: a device name the owner sets (Home Assistant and the messages use
+  "RD6024 (<device id>)"); the removal of the discovery configs when MQTT is switched off while
+  the broker is not reachable (they stay until the next connection with discovery on, or until
+  removed in Home Assistant).
