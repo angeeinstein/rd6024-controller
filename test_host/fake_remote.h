@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "remote.h"
@@ -29,6 +30,11 @@ struct FakeRemote : rdc::RemoteSupply {
   const char* sentence = "";
   bool settled = true;
   uint32_t failures = 0;
+  // The clock write the supply would end up with: the psu service only queues a write, and the
+  // scheduler replaces the values of the newest queued write to the same registers
+  // (poll_scheduler.h), so of clock writes queued back to back only the last one is sent. The
+  // readings (rd.st.clock) do not change by a write: a test moves them on itself.
+  std::optional<rdc::ClockValue> queued_clock;
   int readings_calls = 0;
 
   FakeRemote() { rd.controller_version = "0.1.0"; }
@@ -139,7 +145,9 @@ struct FakeRemote : rdc::RemoteSupply {
   rdc::RemoteResult clock_set(const rdc::ClockValue& c) override {
     add(Kind::clock).clock = c;
     for (uint16_t r = 48; r <= 53; ++r) w(r);
-    return result();
+    const rdc::RemoteResult r = result();
+    if (r.ok()) queued_clock = c;  // coalesced into the newest queued clock write
+    return r;
   }
   bool writes_settled() override { return settled; }
   uint32_t write_failures() override { return failures; }

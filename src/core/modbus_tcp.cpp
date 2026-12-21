@@ -37,6 +37,29 @@ TcpDeframer::Result TcpDeframer::next(TcpFrame& out) {
   }
 }
 
+bool TcpDeframer::take_first(bool (*match)(const uint8_t* pdu, size_t len), TcpFrame& out) {
+  size_t pos = 0;
+  while (len_ - pos >= kMbapHeader) {
+    const uint8_t* f = buf_.data() + pos;
+    const uint16_t length = get_u16(f + 4);
+    if (length < 2 || length > kMaxPdu + 1) return false;
+    const size_t total = 6u + length;
+    if (len_ - pos < total) return false;
+    if (get_u16(f + 2) == 0 && match(f + kMbapHeader, length - 1u)) {
+      out.transaction = get_u16(f);
+      out.protocol = 0;
+      out.unit = f[6];
+      out.pdu.len = length - 1u;
+      std::memcpy(out.pdu.bytes.data(), f + kMbapHeader, out.pdu.len);
+      std::memmove(buf_.data() + pos, buf_.data() + pos + total, len_ - pos - total);
+      len_ -= total;
+      return true;
+    }
+    pos += total;
+  }
+  return false;
+}
+
 size_t build_tcp_frame(uint16_t transaction, uint8_t unit, const Pdu& pdu, uint8_t* out, size_t size) {
   if (pdu.len == 0 || pdu.len > kMaxPdu || size < kMbapHeader + pdu.len) return 0;
   const uint16_t length = static_cast<uint16_t>(pdu.len + 1);

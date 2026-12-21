@@ -29,6 +29,8 @@
 // are refused with -203, except *RST, OUTP OFF and SYST:STOP. Those three never wait: while a
 // *OPC? or *WAI holds the input, they run at once (STOP once; output off and *RST again in their
 // place, quietly the first time). *RST refuses with -221 while a charge or a run owns the output.
+// SYST:DATE and SYST:TIME write the whole clock; the other half comes from this session's last
+// clock write until the readings show it (remote.h, ClockMemo), else from the readings.
 //
 // Pure: no clock reads, no heap, no I/O. Not thread-safe.
 #pragma once
@@ -202,6 +204,7 @@ class Session {
 
   uint32_t failures_seen_ = 0;
   bool unsettled_write_ = false;  // this session wrote, and the writes are not settled yet
+  ClockMemo clock_memo_;          // the last SYST:DATE or SYST:TIME, until the readings show it
 };
 
 }  // namespace scpi

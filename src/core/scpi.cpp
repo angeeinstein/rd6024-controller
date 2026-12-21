@@ -524,6 +524,7 @@ void Session::reset() {
   errq_.clear();
   failures_seen_ = supply_.write_failures();
   unsettled_write_ = false;
+  clock_memo_.forget();
 }
 
 void Session::error(int16_t code, const char* detail) {
@@ -1336,13 +1337,16 @@ void Session::exec_unit(const char* text, size_t len, int64_t now_ms) {
         }
       }
       if (!may_write(false)) return;
-      // The clock is written as a whole: the other half comes from the supply's clock as read.
-      if (!rd.st.clock) {
+      // The clock is written as a whole: the other half as the supply's clock stands now. That is
+      // this session's last clock write while the readings do not show it yet (a DATE and a TIME
+      // on one line must not take the old date back), else the clock as read, advanced by its age
+      // (remote.h, ClockMemo).
+      const std::optional<ClockValue> base = clock_memo_.now(rd.st.clock, rd.clock_age_ms, now_ms);
+      if (!base) {
         error(kHardwareError, "The supply's clock is not known right now, so the rest of it cannot be kept.");
         return;
       }
-      // The other half as the supply's clock stands now: the clock as read, advanced by its age.
-      ClockValue cv = clock_advance(*rd.st.clock, rd.clock_age_ms > 0 ? (rd.clock_age_ms + 500) / 1000 : 0);
+      ClockValue cv = *base;
       if (is_date) {
         cv.year = static_cast<uint16_t>(a);
         cv.month = static_cast<uint16_t>(b);
@@ -1352,7 +1356,9 @@ void Session::exec_unit(const char* text, size_t len, int64_t now_ms) {
         cv.minute = static_cast<uint16_t>(b);
         cv.second = static_cast<uint16_t>(c);
       }
-      wrote(supply_.clock_set(cv));
+      const RemoteResult r = supply_.clock_set(cv);
+      if (r.ok()) clock_memo_.wrote(cv, now_ms);
+      wrote(r);
       return;
     }
     case Id::stop:

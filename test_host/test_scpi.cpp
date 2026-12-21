@@ -289,11 +289,12 @@ TEST(other_writes_map_to_their_requests) {
   CHECK_EQ(b.supply.calls[4].n, 3);
   CHECK(b.supply.calls[5].settings.value[3] && *b.supply.calls[5].settings.value[3] == 0);
   CHECK(b.supply.calls[6].settings.value[6] && *b.supply.calls[6].settings.value[6] == 2);
-  // The clock is written as a whole: the date with the time as read, the time with the date.
+  // The clock is written as a whole: the date with the time as read, the time with the date just
+  // written (the readings do not show it yet).
   CHECK_EQ(b.supply.calls[7].clock.year, 2027);
   CHECK_EQ(b.supply.calls[7].clock.day, 2);
   CHECK_EQ(b.supply.calls[7].clock.hour, 10);
-  CHECK_EQ(b.supply.calls[8].clock.year, 2026);
+  CHECK_EQ(b.supply.calls[8].clock.year, 2027);
   CHECK_EQ(b.supply.calls[8].clock.second, 58);
   CHECK(b.supply.calls[9].kind == FakeRemote::Kind::stop);
   CHECK(b.supply.calls[10].kind == FakeRemote::Kind::stop_release);
@@ -539,4 +540,113 @@ TEST(date_alone_keeps_the_time_as_it_stands_now) {
   CHECK_EQ(b.supply.calls[0].clock.hour, 10);
   CHECK_EQ(b.supply.calls[0].clock.minute, 30);
   CHECK_EQ(b.supply.calls[0].clock.second, 10);
+}
+
+namespace {
+ClockValue clock_of(int y, int mo, int d, int h, int mi, int sec) {
+  ClockValue c;
+  c.year = static_cast<uint16_t>(y);
+  c.month = static_cast<uint16_t>(mo);
+  c.day = static_cast<uint16_t>(d);
+  c.hour = static_cast<uint16_t>(h);
+  c.minute = static_cast<uint16_t>(mi);
+  c.second = static_cast<uint16_t>(sec);
+  return c;
+}
+bool same_clock(const ClockValue& a, const ClockValue& b) {
+  return a.year == b.year && a.month == b.month && a.day == b.day && a.hour == b.hour && a.minute == b.minute &&
+         a.second == b.second;
+}
+}  // namespace
+
+TEST(date_then_time_on_one_line_sets_both) {
+  // The service only queues a write and the readings still show the old clock: the TIME must
+  // build on the DATE just written, not on the readings (which would set the old date back).
+  Bench b;
+  b.supply.rd.clock_age_ms = 0;
+  CHECK_EQ(b.cmd("SYST:DATE 2027,1,2;:SYST:TIME 23,59,58"), std::string(""));
+  CHECK_EQ(b.error_code(), 0);
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(same_clock(b.supply.calls[0].clock, clock_of(2027, 1, 2, 10, 30, 5)));
+  CHECK(same_clock(b.supply.calls[1].clock, clock_of(2027, 1, 2, 23, 59, 58)));
+  // The scheduler coalesces the two into the second: the date must still be in it.
+  REQUIRE(b.supply.queued_clock.has_value());
+  CHECK(same_clock(*b.supply.queued_clock, clock_of(2027, 1, 2, 23, 59, 58)));
+}
+
+TEST(time_then_date_later_keeps_the_written_time_advanced) {
+  Bench b;
+  b.supply.rd.clock_age_ms = 0;
+  b.cmd("SYST:TIME 23,59,58");
+  b.now += 3000;                       // 3 s later; the readings still show 10:30:05, 3 s old
+  b.supply.rd.clock_age_ms = 3000;
+  b.cmd("SYST:DATE 2027,1,2");
+  REQUIRE(b.supply.calls.size() == 2u);
+  // 23:59:58 + 3 s, with the date as given.
+  CHECK(same_clock(b.supply.calls[1].clock, clock_of(2027, 1, 2, 0, 0, 1)));
+  CHECK_EQ(b.error_code(), 0);
+}
+
+TEST(the_readings_count_again_once_they_show_the_write) {
+  Bench b;
+  b.supply.rd.st.clock = clock_of(2026, 12, 21, 23, 59, 58);
+  b.supply.rd.clock_age_ms = 0;
+  b.cmd("SYST:DATE 2027,1,2");  // at 1000: 2027-01-02 23:59:58
+  // A read sent at 1500 (after the write) shows it, within 2 s: the supply went over midnight
+  // 1 s earlier than the controller counts. From then on the readings count: their date.
+  b.now = 2000;
+  b.supply.rd.st.clock = clock_of(2027, 1, 3, 0, 0, 0);
+  b.supply.rd.clock_age_ms = 500;
+  b.cmd("SYST:TIME 1,2,3");
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(same_clock(b.supply.calls[1].clock, clock_of(2027, 1, 3, 1, 2, 3)));
+}
+
+TEST(a_read_sent_after_the_write_with_the_old_clock_does_not_count) {
+  // The read went out after the client's pass began but before the write was on the wire.
+  Bench b;
+  b.supply.rd.clock_age_ms = 0;
+  b.cmd("SYST:DATE 2027,1,2");
+  b.now += 400;
+  b.supply.rd.clock_age_ms = 100;  // read 300 ms after the write, still 2026-12-21
+  b.cmd("SYST:TIME 1,2,3");
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(same_clock(b.supply.calls[1].clock, clock_of(2027, 1, 2, 1, 2, 3)));
+}
+
+TEST(the_written_clock_counts_at_most_10_s) {
+  // The write failed later, or someone else set the clock: after 10 s the readings count again.
+  Bench b;
+  b.supply.rd.clock_age_ms = 0;
+  b.cmd("SYST:DATE 2027,1,2");
+  b.now += ClockMemo::kMaxAgeMs + 1;
+  b.supply.rd.clock_age_ms = 0;
+  b.cmd("SYST:TIME 1,2,3");
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(same_clock(b.supply.calls[1].clock, clock_of(2026, 12, 21, 1, 2, 3)));
+}
+
+TEST(a_refused_clock_write_is_not_kept) {
+  Bench b;
+  b.supply.rd.clock_age_ms = 0;
+  b.supply.outcome = RemoteOutcome::busy;
+  b.cmd("SYST:DATE 2027,1,2");
+  CHECK_EQ(b.error_code(), -221);
+  b.supply.outcome = RemoteOutcome::ok;
+  b.cmd("SYST:TIME 1,2,3");
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(same_clock(b.supply.calls[1].clock, clock_of(2026, 12, 21, 1, 2, 3)));
+}
+
+TEST(a_written_clock_fills_in_while_the_clock_is_not_read) {
+  Bench b;
+  b.supply.rd.clock_age_ms = 0;
+  b.cmd("SYST:DATE 2027,1,2");
+  b.supply.rd.st.clock.reset();  // the clock group is stale now
+  b.supply.rd.clock_age_ms = -1;
+  b.now += 1000;
+  b.cmd("SYST:TIME 1,2,3");
+  CHECK_EQ(b.error_code(), 0);
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK(same_clock(b.supply.calls[1].clock, clock_of(2027, 1, 2, 1, 2, 3)));
 }

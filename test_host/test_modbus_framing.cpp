@@ -2,6 +2,7 @@
 #include <vector>
 
 #include "modbus_rtu.h"
+#include "modbus_stream.h"
 #include "modbus_tcp.h"
 #include "rtu_frame.h"
 #include "testing.h"
@@ -131,4 +132,155 @@ TEST(rtu_answer_has_address_pdu_and_crc) {
   rp.feed(f.data(), f.size());
   CHECK(rp.result() == Result::ok);
   CHECK_EQ(rp.register_at(0), 1200);
+}
+
+// --- the request stream: output off never waits behind a forwarded read --------------------------
+
+namespace {
+
+std::vector<uint8_t> mbap(uint16_t tid, const std::vector<uint8_t>& pdu) {
+  std::vector<uint8_t> f = {static_cast<uint8_t>(tid >> 8), static_cast<uint8_t>(tid), 0, 0,
+                            0, static_cast<uint8_t>(pdu.size() + 1), 1};
+  f.insert(f.end(), pdu.begin(), pdu.end());
+  return f;
+}
+const std::vector<uint8_t> kRead19 = {0x03, 0, 19, 0, 1};  // forwarded: 19 is in no group
+const std::vector<uint8_t> kRead8 = {0x03, 0, 8, 0, 2};
+const std::vector<uint8_t> kVolt = {0x06, 0, 8, 0x01, 0xF4};
+const std::vector<uint8_t> kOff = {0x06, 0, 18, 0, 0};
+const std::vector<uint8_t> kOffMulti = {0x10, 0, 18, 0, 1, 2, 0, 0};
+
+void append(std::vector<uint8_t>& to, const std::vector<uint8_t>& v) { to.insert(to.end(), v.begin(), v.end()); }
+
+// What the firmware does with one pass (instruments.cpp, run_modbus): with a forwarded read on its
+// way, only the requests next() gives run; without one, every request in order. Returns the
+// transactions run, in order.
+std::vector<uint16_t> pass(RequestStream& s, bool forwarding, int64_t now = 0) {
+  std::vector<uint16_t> ran;
+  Request r;
+  while (s.next(forwarding, now, r) == RequestStream::Next::request) {
+    ran.push_back(r.transaction);
+    if (forwarding) CHECK(is_output_off_request(r.pdu.bytes.data(), r.pdu.len));
+  }
+  return ran;
+}
+
+}  // namespace
+
+TEST(output_off_behind_a_forwarded_read_and_four_requests_runs_at_once) {
+  // The review's case: a forwarded read, four ordinary requests, then output off, all in one
+  // segment. The off must not wait for the forward (it did when only 4 requests were held).
+  RequestStream s(RequestStream::Framing::tcp);
+  std::vector<uint8_t> in;
+  append(in, mbap(1, kRead19));
+  append(in, mbap(2, kRead8));
+  append(in, mbap(3, kVolt));
+  append(in, mbap(4, kRead8));
+  append(in, mbap(5, kRead8));
+  append(in, mbap(6, kOff));
+  append(in, mbap(7, kRead8));
+  REQUIRE(s.feed(in.data(), in.size(), 0) == in.size());
+  Request r;
+  REQUIRE(s.next(false, 0, r) == RequestStream::Next::request);  // the read that is forwarded
+  CHECK_EQ(r.transaction, 1);
+  const std::vector<uint16_t> urgent = pass(s, true);
+  REQUIRE(urgent.size() == 1u);
+  CHECK_EQ(urgent[0], 6);
+  CHECK(pass(s, true).empty());  // the others wait
+  // The forward is done: the rest in order, the off not again.
+  const std::vector<uint16_t> rest = pass(s, false);
+  const std::vector<uint16_t> want = {2, 3, 4, 5, 7};
+  CHECK(rest == want);
+  CHECK_EQ(s.buffered(), 0u);
+}
+
+TEST(output_off_is_found_behind_a_kilobyte_of_waiting_requests) {
+  RequestStream s(RequestStream::Framing::tcp);
+  std::vector<uint8_t> in;
+  append(in, mbap(1, kRead19));
+  uint16_t tid = 2;
+  while (in.size() + 2 * 12 + 15 < kRequestKeep + kMaxTcpFrame) append(in, mbap(tid++, kRead8));
+  append(in, mbap(1000, kOffMulti));  // function 16 too
+  REQUIRE(s.feed(in.data(), in.size(), 0) == in.size());
+  Request r;
+  REQUIRE(s.next(false, 0, r) == RequestStream::Next::request);
+  // Arriving split over two segments: not before it is complete, then at once.
+  const std::vector<uint8_t> off = mbap(1001, kOff);
+  CHECK_EQ(s.feed(off.data(), 5, 0), 5u);
+  const std::vector<uint16_t> first = pass(s, true);
+  REQUIRE(first.size() == 1u);
+  CHECK_EQ(first[0], 1000);
+  CHECK_EQ(s.feed(off.data() + 5, off.size() - 5, 0), off.size() - 5);
+  const std::vector<uint16_t> second = pass(s, true);
+  REQUIRE(second.size() == 1u);
+  CHECK_EQ(second[0], 1001);
+  const std::vector<uint16_t> rest = pass(s, false);
+  REQUIRE(rest.size() == static_cast<size_t>(tid - 2));
+  CHECK_EQ(rest.front(), 2);
+  CHECK_EQ(rest.back(), tid - 1);
+}
+
+TEST(the_stream_keeps_a_kilobyte_and_a_frame_then_takes_no_more) {
+  RequestStream s(RequestStream::Framing::tcp);
+  std::vector<uint8_t> big(kRequestKeep + kMaxTcpFrame + 10, 0);
+  CHECK_EQ(s.feed(big.data(), big.size(), 0), kRequestKeep + kMaxTcpFrame);
+}
+
+TEST(only_output_off_bypasses_and_a_bad_frame_stops_the_scan) {
+  RequestStream s(RequestStream::Framing::tcp);
+  std::vector<uint8_t> in;
+  append(in, mbap(2, {0x06, 0, 18, 0, 1}));  // output ON waits
+  append(in, mbap(3, kRead8));
+  const uint8_t bad[] = {0, 9, 0, 0, 0, 1, 1};  // length 1: cannot be framed
+  in.insert(in.end(), bad, bad + sizeof(bad));
+  append(in, mbap(4, kOff));  // behind the bad frame: the connection closes before it
+  s.feed(in.data(), in.size(), 0);
+  CHECK(pass(s, true).empty());
+  Request r;
+  REQUIRE(s.next(false, 0, r) == RequestStream::Next::request);
+  CHECK_EQ(r.transaction, 2);
+  REQUIRE(s.next(false, 0, r) == RequestStream::Next::request);
+  CHECK_EQ(r.transaction, 3);
+  CHECK(s.next(false, 0, r) == RequestStream::Next::bad);
+}
+
+TEST(rtu_output_off_behind_a_forwarded_read_runs_at_once) {
+  RequestStream s(RequestStream::Framing::rtu);
+  std::vector<uint8_t> in;
+  auto add = [&in](const Frame& f) { in.insert(in.end(), f.data(), f.data() + f.size()); };
+  add(build_read(1, 19, 1));
+  for (int k = 0; k < 6; ++k) add(build_read(1, 8, 2));
+  add(build_write_single(2, 18, 0));  // another address: not ours, not run
+  add(build_write_single(1, 18, 0));
+  add(build_read(1, 9, 1));
+  REQUIRE(s.feed(in.data(), in.size(), 0) == in.size());
+  Request r;
+  REQUIRE(s.next(false, 0, r) == RequestStream::Next::request);
+  CHECK_EQ(r.pdu.bytes[2], 19);
+  REQUIRE(s.next(true, 0, r) == RequestStream::Next::request);
+  CHECK_EQ(r.unit, 1);
+  CHECK(is_output_off_request(r.pdu.bytes.data(), r.pdu.len));
+  CHECK(s.next(true, 0, r) == RequestStream::Next::none);
+  int reads = 0;
+  while (s.next(false, 0, r) == RequestStream::Next::request) {
+    CHECK_EQ(r.pdu.bytes[0], 0x03);
+    ++reads;
+  }
+  CHECK_EQ(reads, 7);  // the six and the last; address 2 skipped
+  CHECK_EQ(s.buffered(), 0u);
+}
+
+TEST(rtu_scan_stops_at_a_bad_crc_or_a_frame_the_gap_ends) {
+  RequestStream s(RequestStream::Framing::rtu);
+  Frame broken = build_read(1, 8, 2);
+  broken.bytes[7] ^= 0xFF;
+  const Frame off = build_write_single(1, 18, 0);
+  std::vector<uint8_t> in(broken.data(), broken.data() + broken.size());
+  in.insert(in.end(), off.data(), off.data() + off.size());
+  s.feed(in.data(), in.size(), 0);
+  Request r;
+  // A serial device drops the broken frame with everything after it: so does the scan.
+  CHECK(s.next(true, 0, r) == RequestStream::Next::none);
+  CHECK(s.next(false, 0, r) == RequestStream::Next::none);
+  CHECK_EQ(s.buffered(), 0u);
 }

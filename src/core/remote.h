@@ -153,6 +153,44 @@ ClockValue clock_advance(const ClockValue& c, int64_t seconds);
 // A date of 2000..2099 and a time that exist.
 bool clock_valid(const ClockValue& c);
 
+// The supply's clock as one client last set it, for a date or time written alone (SCPI's
+// SYSTem:DATE and SYSTem:TIME, the Modbus clock registers 48..53 in parts). The clock is written
+// as a whole, so the half not given must come from the clock as it stands now. A write is only
+// queued (the psu task sends it a moment later, and the next clock read after that shows it), so
+// for a while the readings still show the old clock: a time written right after a date would
+// restore the old date from them. So the last write counts, advanced by its age, until the
+// readings show it:
+//  - a clock read sent after the write (read time = now - its age) that is within kMatchS of the
+//    written clock (both taken to now) shows it; from then on the readings count again. A read
+//    sent after the write but before it was on the wire (the moment between the client's pass and
+//    the queue) still shows the old clock, so a later read alone is not enough;
+//  - after kMaxAgeMs the readings count again whatever they show (the write failed, or someone
+//    else set the clock since: the web UI, the front panel).
+class ClockMemo {
+ public:
+  static constexpr int64_t kMaxAgeMs = 10000;
+  static constexpr int64_t kMatchS = 2;
+
+  // A clock write of this client was accepted (queued) at now_ms. A clock that is not a valid date
+  // is not kept (the supply refuses it anyway).
+  void wrote(const ClockValue& c, int64_t now_ms) {
+    if (!clock_valid(c)) return;
+    value_ = c;
+    at_ms_ = now_ms;
+  }
+  void forget() { at_ms_ = -1; }
+  bool active() const { return at_ms_ >= 0; }
+
+  // The supply's clock now: the last write advanced by its age while the readings do not show it
+  // yet (above); else `read` advanced by `read_age_ms` (-1: age not known, taken as 0). nullopt
+  // when neither is known.
+  std::optional<ClockValue> now(const std::optional<ClockValue>& read, int64_t read_age_ms, int64_t now_ms);
+
+ private:
+  ClockValue value_{};
+  int64_t at_ms_ = -1;
+};
+
 // Decodes every current group of the copy into `out` (which starts empty): anything not current
 // stays missing.
 void decode_fresh(const RegisterCopy& copy, int64_t now_ms, SupplyState& out, const Model** model = nullptr);

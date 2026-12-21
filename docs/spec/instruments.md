@@ -64,9 +64,15 @@ here too. The API is in [`api.md`](api.md#instrument-interfaces).
   one PC). When an interface or an address is full, a client silent for over 30 s is closed to make
   room; otherwise the new one is refused. A client silent for 10 min is disconnected, and TCP
   keepalive (after 60 s idle, every 10 s, 3 tries) frees the slot of one that vanished. Received
-  data the protocol cannot take yet (a client sending while its `*OPC?` waits) is kept up to 1 KB
-  per client; more closes the client. A client that closes its side still gets what it is owed
-  (at most 10 s), then the connection closes.
+  data goes into the protocol as far as it can take it, with the protocol running in between, so
+  a TCP segment longer than 1 KB is fine when the protocol can work through it (two VXI-11
+  `device_write`s of 512 bytes that TCP sent as one segment). Only what the protocol cannot take
+  yet (a client sending while its `*OPC?` waits) is kept, up to 1 KB per client; more closes the
+  client. On Modbus TCP and the bridge the requests waiting behind a forwarded read are kept as
+  received, up to 1 KB and the frame being received (all of it scanned for output off, below);
+  more closes the client. Each segment is copied out of the network stack at once, so no Wi-Fi
+  receive buffer is held while a client waits. A client that closes its side still gets what it
+  is owed (at most 10 s), then the connection closes.
 - **Events:** the first connect or disconnect of an address on an interface raises
   `remote_connected` or `remote_disconnected` (info) at once; further ones within a minute are
   counted into one summary a minute ("SCPI: 3 connections and 3 disconnections from 192.168.1.20
@@ -148,7 +154,7 @@ in the queue. `*IDN?` names what is not known yet `unknown`.
 | `SYSTem:ERRor[:NEXT]?`, `SYSTem:ERRor:COUNt?` | the error queue (16 entries; on overflow the last is −350) |
 | `SYSTem:VERSion?` | `1999.0` |
 | `SYSTem:BEEPer[:STATe] <bool>` and `?`, `DISPlay:BRIGhtness <0–5>` and `?` | supply settings |
-| `SYSTem:DATE <y>,<m>,<d>` and `?`, `SYSTem:TIME <h>,<m>,<s>` and `?` | the supply's clock, written as a whole: the other half as the supply's clock stands now (as read, advanced by the age of that reading) |
+| `SYSTem:DATE <y>,<m>,<d>` and `?`, `SYSTem:TIME <h>,<m>,<s>` and `?` | the supply's clock, written as a whole: the other half as the supply's clock stands now. That is this client's last clock write (advanced by its age) while the readings do not show it yet: a write is only queued, so `SYST:DATE 2027,1,2;:SYST:TIME 23,59,58` must not take the old date back from the readings. A clock read sent after the write that is within 2 s of it shows it; from then on, or 10 s after the write at the latest (it failed, or someone else set the clock), the readings count: the clock as read, advanced by the age of that reading |
 | `SYSTem:STOP` | STOP, exactly as the STOP button (latched). With a parameter it stops anyway, then reports −108 |
 | `SYSTem:STOP:STATe?` | 1 while STOP is latched |
 | `SYSTem:STOP:RELease` | release the latch (the output stays off), as `POST /api/stop/release` |
@@ -207,12 +213,18 @@ over the network.
   measurement register between 8 and 18) answers 0x02, so a write is never applied in part.
   The registers before the completing one (48–52, a preset's first three) are kept for that
   connection for 10 s and answered as written. A clock part that was not written is taken from
-  the copy's clock advanced by the copy's age; a preset part from the copy, unless that preset was
-  written and not read back yet (its copy may be old); else the write answers 0x0B.
+  the connection's last clock write (advanced by its age) while the copy does not show it yet,
+  as for SCPI (a time written right after a whole clock keeps the new date), else from the copy's
+  clock advanced by the copy's age; a preset part from the copy, unless that preset was written
+  and not read back yet (its copy may be old); else the write answers 0x0B.
 - **Output off never waits:** while a request waits for a forwarded read, later requests of the
-  same client are held in order (up to 4), except a write of 0 to register 18, which runs and is
-  answered at once. Values are scaled with the model from the copy's
-  identity (register 0; register 20 on range models); without a current identity, 0x0B.
+  same client wait in order, except a write of 0 to register 18 (function 6, or 16 with that one
+  register), which runs and is answered at once. Everything the client sent is scanned for such
+  requests, however many requests wait before one (up to 1 KB of them, above); the others keep
+  their order and run once the forwarded read is answered. The scan stops at a frame that cannot
+  be framed (Modbus TCP: the connection closes there anyway). Values are scaled with the model
+  from the copy's identity (register 0; register 20 on range models); without a current
+  identity, 0x0B.
 - **A write is answered once it is accepted** (queued for the supply), as the supply itself
   answers before the value applies; a write that fails later shows in the events (`write_failed`).
 - **Exceptions for refusals:** `read` mode → 0x01 (illegal function), except register 18 = 0
@@ -237,7 +249,10 @@ A frame with a bad CRC is dropped, as on a serial line. Frames are delimited by 
 function implies (functions 1–6: 8 bytes; 15 and 16: 9 plus the byte count) or, for any other
 function, by the inter-frame gap (3.5 characters at 9,600 baud ≈ 4 ms); a frame cut short by the
 gap is dropped. Only address 1 is answered; a broadcast (address 0) and other addresses get no
-answer and change nothing.
+answer and change nothing. The scan for output off behind a forwarded read (above) covers frames
+whose length the function gives; it stops at a frame with a bad CRC (a serial device drops it
+with everything after it) and at one that only the gap ends (everything up to the gap belongs
+to it).
 
 **The UDP portmapper** answers anyone in the allow list with at most 28 bytes per request of at
 least 40 (no amplification). As with every UDP portmapper, a forged source address can direct one
@@ -280,7 +295,9 @@ when the supply is on the bench:
 | `src/core/remote.{h,cpp}` | What the interfaces share: the modes, `RemoteSupply` (the supply as typed requests; there is no register write, so 55–62 and 256 cannot be reached), the register copy and its freshness rules. |
 | `src/core/scpi.{h,cpp}` | The SCPI parser, the command table, the error queue and the 488.2 status registers. Portable; it calls an interface the firmware implements, so the host tests use a fake supply. |
 | `src/core/modbus_view.{h,cpp}` | The register view: which range is served from the copy, which is forwarded, which write maps to which request, the exception for each refusal. Portable, host-tested. |
-| `src/core/modbus_tcp.{h,cpp}`, `src/core/rtu_frame.{h,cpp}` | MBAP and RTU framing (the RTU CRC is the one in `modbus_rtu`). |
+| `src/core/modbus_tcp.{h,cpp}`, `src/core/rtu_frame.{h,cpp}` | MBAP and RTU framing (the RTU CRC is the one in `modbus_rtu`), and the scan that takes an output off from anywhere in what was received. |
+| `src/core/modbus_stream.{h,cpp}` | The requests of one Modbus TCP or bridge client in the order they may run: all in order, or while a forwarded read is on its way only output off. Host-tested. |
+| `src/core/rx_spill.{h,cpp}` | Received bytes into a protocol in chunks, running it in between; the rest kept up to 1 KB. Host-tested. |
 | `src/core/oncrpc.{h,cpp}` | ONC RPC / XDR for the portmapper and the VXI-11 core channel. |
 | `src/core/netmask.{h,cpp}` | The allowed-clients list (addresses and CIDR networks). |
 | `src/app/instruments.{h,cpp}` | The TCP/UDP servers (one task), the clients, mDNS, the settings, the link to the psu service as source `remote`. ESP-IDF 5.2 allows at most 16 BSD sockets and the web server keeps 10, so the task uses lwIP netconns (not counted against that limit) with an event callback that wakes it: the design of one `select` loop without socket descriptors. Its 12 KB stack (as httpd's: a write runs the same service calls) is in PSRAM (it never writes flash); the high-water mark is logged when the first client leaves. Clients live in PSRAM only (refused when there is none). |

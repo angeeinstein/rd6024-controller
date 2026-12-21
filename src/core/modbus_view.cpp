@@ -71,6 +71,7 @@ WriteTarget write_target(uint16_t r) {
 void RegisterView::reset() {
   clock_ms_.fill(-1);
   preset_ms_.fill(-1);
+  clock_memo_.forget();
 }
 
 RegisterView::Step RegisterView::fail(uint8_t fn, uint8_t code, Pdu& out) {
@@ -298,9 +299,12 @@ RegisterView::Step RegisterView::write(uint8_t fn, uint16_t start, const uint16_
       const GroupId group = is_clock ? GroupId::clock : GroupId::presets;
       uint16_t v[6] = {};
       if (is_clock) {
-        // A part not written comes from the supply's clock as it stands now: the copy advanced by
-        // its age (a copy a second old would otherwise set the clock a second back).
-        std::optional<ClockValue> now_clock;
+        // A part not written comes from the supply's clock as it stands now: this connection's
+        // last clock write while the copy does not show it yet (a time written right after a
+        // whole clock must not take the old date back; remote.h, ClockMemo), else the copy
+        // advanced by its age (a copy a second old would otherwise set the clock a second back).
+        std::optional<ClockValue> read;
+        int64_t age = -1;
         if (copy_fresh(copy, GroupId::clock, now_ms)) {
           ClockValue c;
           c.year = copy.regs[48];
@@ -309,8 +313,10 @@ RegisterView::Step RegisterView::write(uint8_t fn, uint16_t start, const uint16_
           c.hour = copy.regs[51];
           c.minute = copy.regs[52];
           c.second = copy.regs[53];
-          now_clock = clock_advance(c, (now_ms - copy.read_ms[static_cast<size_t>(GroupId::clock)] + 500) / 1000);
+          read = c;
+          age = now_ms - copy.read_ms[static_cast<size_t>(GroupId::clock)];
         }
+        const std::optional<ClockValue> now_clock = clock_memo_.now(read, age, now_ms);
         for (uint16_t r = base; r <= last; ++r) {
           if (staged(r, now_ms, v[r - base])) continue;
           if (!now_clock) return fail(fn, kExTargetFailed, out);
@@ -347,6 +353,7 @@ RegisterView::Step RegisterView::write(uint8_t fn, uint16_t start, const uint16_
           return fail(fn, kExIllegalValue, out);
         }
         result = supply.clock_set(c);
+        if (result.ok()) clock_memo_.wrote(c, now_ms);
       } else {
         const Model* model = copy_model(copy, now_ms);
         if (model == nullptr) return fail(fn, kExTargetFailed, out);

@@ -101,6 +101,46 @@ ClockValue clock_advance(const ClockValue& c, int64_t seconds) {
 }
 
 namespace {
+
+// Days since 2000-01-01 (the clock's years are 2000..2099; clock_advance may reach 2100).
+int64_t clock_days(const ClockValue& c) {
+  int64_t d = 0;
+  for (int y = 2000; y < c.year; ++y) d += ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) ? 366 : 365;
+  for (int m = 1; m < c.month; ++m) d += month_days(c.year, m);
+  return d + c.day - 1;
+}
+
+int64_t clock_seconds(const ClockValue& c) {
+  return clock_days(c) * 86400 + c.hour * 3600LL + c.minute * 60LL + c.second;
+}
+
+int64_t age_seconds(int64_t ms) { return ms > 0 ? (ms + 500) / 1000 : 0; }
+
+}  // namespace
+
+std::optional<ClockValue> ClockMemo::now(const std::optional<ClockValue>& read, int64_t read_age_ms,
+                                         int64_t now_ms) {
+  std::optional<ClockValue> from_read;
+  if (read) from_read = clock_advance(*read, age_seconds(read_age_ms));
+  if (at_ms_ < 0) return from_read;
+  if (now_ms - at_ms_ > kMaxAgeMs) {
+    at_ms_ = -1;
+    return from_read;
+  }
+  const ClockValue mine = clock_advance(value_, age_seconds(now_ms - at_ms_));
+  const bool read_after = read && read_age_ms >= 0 && now_ms - read_age_ms > at_ms_;
+  if (read_after && clock_valid(*read)) {
+    int64_t apart = clock_seconds(*from_read) - clock_seconds(mine);
+    if (apart < 0) apart = -apart;
+    if (apart <= kMatchS) {
+      at_ms_ = -1;  // the readings show the write
+      return from_read;
+    }
+  }
+  return mine;
+}
+
+namespace {
 constexpr size_t gi(GroupId g) { return static_cast<size_t>(g); }
 }  // namespace
 

@@ -30,7 +30,9 @@
 // of several registers is checked as a whole first and must stay within one request (one row
 // above, one preset); a range that spans two requests answers 0x02, so a write is never applied
 // in part. Registers before the completing one (48..52, a preset's first three) are kept for this
-// connection for 10 s. A missing clock part comes from the copy's clock advanced by the copy's age;
+// connection for 10 s. A missing clock part comes from this connection's last clock write while
+// the copy does not show it yet (remote.h, ClockMemo), else from the copy's clock advanced by the
+// copy's age;
 // a missing preset part from the copy, unless that preset was written and not read back yet; if
 // there is none, the write answers 0x0B.
 //
@@ -66,6 +68,10 @@ struct Pdu {
   std::array<uint8_t, kMaxPdu> bytes{};
   size_t len = 0;
 };
+// Received request bytes a deframer keeps beyond the frame being received (TCP and RTU): requests
+// waiting behind a forwarded read (instruments.md, "Output off never waits").
+constexpr size_t kRequestKeep = 1024;
+
 // An exception answer to function `fn`.
 void exception_pdu(uint8_t fn, uint8_t code, Pdu& out);
 
@@ -129,6 +135,8 @@ class RegisterView {
   std::array<int64_t, 6> clock_ms_{};
   std::array<uint16_t, 36> preset_val_{};
   std::array<int64_t, 36> preset_ms_{};
+  // The last clock this connection wrote, until the copy shows it (the parts not written).
+  ClockMemo clock_memo_;
 };
 
 }  // namespace modbus

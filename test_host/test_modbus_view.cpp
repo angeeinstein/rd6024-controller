@@ -206,9 +206,58 @@ TEST(kept_parts_expire_and_a_stale_copy_cannot_fill_them) {
   CHECK_EQ(b.ex(write1(53, 0)), 0);
   REQUIRE(b.supply.calls.size() == 1u);
   CHECK_EQ(b.supply.calls[0].clock.year, 2026);  // the old part expired: the copy's year
+  // That write fills in the parts for 10 s (ClockMemo); after that, a stale copy cannot.
+  b.now += ClockMemo::kMaxAgeMs + 1;
   b.copy.read_ms[static_cast<size_t>(GroupId::clock)] = -1;
   CHECK_EQ(b.ex(write1(53, 0)), kExTargetFailed);
   CHECK_EQ(b.supply.calls.size(), 1u);
+}
+
+TEST(a_time_written_after_a_whole_clock_keeps_its_date) {
+  // The whole clock is only queued; the copy still shows the old one. The time written next must
+  // build on the clock just written, or it would set the old date back (and the scheduler,
+  // coalescing the two writes into the second, would lose the date).
+  Bench b;
+  CHECK_EQ(b.ex(writen(48, {2027, 1, 2, 23, 59, 58})), 0);
+  b.now += 1000;
+  CHECK_EQ(b.ex(writen(51, {1, 2, 3})), 0);
+  REQUIRE(b.supply.calls.size() == 2u);
+  const ClockValue& c = b.supply.calls[1].clock;
+  CHECK_EQ(c.year, 2027);
+  CHECK_EQ(c.month, 1);
+  CHECK_EQ(c.day, 2);
+  CHECK_EQ(c.hour, 1);
+  CHECK_EQ(c.second, 3);
+  REQUIRE(b.supply.queued_clock.has_value());
+  CHECK_EQ(b.supply.queued_clock->year, 2027);
+  CHECK_EQ(b.supply.queued_clock->day, 2);
+  // A date alone 2 s later keeps the time just written, advanced: 01:02:05.
+  b.now += 2000;
+  CHECK_EQ(b.ex(writen(48, {2028, 3, 4})), 0);
+  CHECK_EQ(b.ex(write1(53, 5)), 0);  // completes the clock; 51 and 52 from the last write
+  REQUIRE(b.supply.calls.size() == 3u);
+  CHECK_EQ(b.supply.calls[2].clock.year, 2028);
+  CHECK_EQ(b.supply.calls[2].clock.hour, 1);
+  CHECK_EQ(b.supply.calls[2].clock.minute, 2);
+  CHECK_EQ(b.supply.calls[2].clock.second, 5);
+}
+
+TEST(the_copy_counts_again_once_it_shows_the_written_clock) {
+  Bench b;
+  CHECK_EQ(b.ex(writen(48, {2027, 1, 2, 23, 59, 58})), 0);
+  // A clock read sent 500 ms after the write shows it (within 2 s: the supply's clock went over
+  // midnight 1 s earlier than the controller counts). From then on the copy counts: its date.
+  b.now += 1000;
+  b.copy.regs[48] = 2027;
+  b.copy.regs[49] = 1;
+  b.copy.regs[50] = 3;
+  b.copy.regs[51] = 0;
+  b.copy.regs[52] = 0;
+  b.copy.regs[53] = 0;
+  b.copy.read_ms[static_cast<size_t>(GroupId::clock)] = b.now - 500;
+  CHECK_EQ(b.ex(writen(51, {1, 2, 3})), 0);
+  REQUIRE(b.supply.calls.size() == 2u);
+  CHECK_EQ(b.supply.calls[1].clock.day, 3);
 }
 
 TEST(a_preset_is_written_as_a_whole_at_its_fourth_register) {

@@ -42,11 +42,15 @@ class TcpDeframer {
   size_t feed(const uint8_t* data, size_t len);
   // The next complete frame. Frames whose protocol id is not 0 are skipped (not Modbus).
   Result next(TcpFrame& out);
+  // Takes the first complete Modbus frame whose PDU matches, wherever it is in the buffer; the
+  // frames before it stay, in order. The scan stops at the first frame that is not complete or
+  // cannot be framed (next() reports that one in its turn). False when none matches.
+  bool take_first(bool (*match)(const uint8_t* pdu, size_t len), TcpFrame& out);
   size_t buffered() const { return len_; }
   void clear() { len_ = 0; }
 
  private:
-  std::array<uint8_t, 2 * kMaxTcpFrame> buf_{};
+  std::array<uint8_t, kRequestKeep + kMaxTcpFrame> buf_{};
   size_t len_ = 0;
 };
 

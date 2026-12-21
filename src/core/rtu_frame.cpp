@@ -57,6 +57,25 @@ RtuDeframer::Result RtuDeframer::next(Frame& out, int64_t now_ms) {
   return Result::frame;
 }
 
+bool RtuDeframer::take_first(uint8_t address, bool (*match)(const uint8_t* pdu, size_t len), Frame& out) {
+  size_t pos = 0;
+  while (pos < len_) {
+    const uint8_t* f = buf_.data() + pos;
+    const size_t want = rtu_request_length(f, len_ - pos);
+    if (want == 0 || want == kRtuLengthByGap || len_ - pos < want) return false;
+    if (want < 4 || want > kMaxFrame || !crc_ok(f, want)) return false;
+    if (f[0] == address && match(f + 1, want - 3)) {
+      out = Frame();
+      for (size_t k = 0; k < want; ++k) out.push(f[k]);
+      std::memmove(buf_.data() + pos, buf_.data() + pos + want, len_ - pos - want);
+      len_ -= want;
+      return true;
+    }
+    pos += want;
+  }
+  return false;
+}
+
 Frame build_rtu_answer(uint8_t address, const Pdu& pdu) {
   Frame f;
   f.push(address);

@@ -35,6 +35,11 @@ class RtuDeframer {
   // Adds bytes received at now_ms; returns how many were taken.
   size_t feed(const uint8_t* data, size_t len, int64_t now_ms);
   Result next(Frame& out, int64_t now_ms);
+  // Takes the first frame for `address` whose PDU matches, wherever it is in the buffer; the frames
+  // before it stay, in order. Only frames whose length the function gives are scanned: the scan
+  // stops at a frame that is not complete, has a bad CRC (next() drops it with everything after
+  // it) or ends only at the gap (everything up to the gap is that frame). False when none matches.
+  bool take_first(uint8_t address, bool (*match)(const uint8_t* pdu, size_t len), Frame& out);
   // The time when next() can decide about the bytes buffered now by the gap (-1: nothing waits
   // for the gap).
   int64_t gap_due_ms() const;
@@ -42,7 +47,7 @@ class RtuDeframer {
   void clear() { len_ = 0; }
 
  private:
-  std::array<uint8_t, 2 * kMaxFrame> buf_{};
+  std::array<uint8_t, kRequestKeep + kMaxFrame> buf_{};
   size_t len_ = 0;
   int64_t last_rx_ms_ = 0;
   int64_t gap_ms_;

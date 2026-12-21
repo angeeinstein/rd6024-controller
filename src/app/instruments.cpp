@@ -31,13 +31,13 @@
 #include "lwip/tcpip.h"
 #include "mdns.h"
 #include "mem.h"
-#include "modbus_tcp.h"
+#include "modbus_stream.h"
 #include "modbus_view.h"
 #include "netmask.h"
 #include "oncrpc.h"
 #include "psu_service.h"
 #include "remote.h"
-#include "rtu_frame.h"
+#include "rx_spill.h"
 #include "scpi.h"
 #include "store.h"
 #include "timeutil.h"
@@ -91,8 +91,13 @@ constexpr uint8_t kKeepCnt = 3;
 constexpr uint32_t kTaskStack = 12288;
 constexpr UBaseType_t kTaskPriority = 5; // as httpd: below the psu task (10)
 
-constexpr size_t kSpill = 1024; // received bytes the protocol cannot take yet; more closes the client
-constexpr size_t kHeld = 4;     // Modbus requests read while a forwarded read is on its way
+// Received bytes the protocol cannot take yet (a *OPC? waits) are kept up to RxSpill::kCapacity
+// (1 KB) per client; more closes the client. Modbus TCP and the bridge keep none here: their
+// requests wait in the request stream itself (kRequestKeep, 1 KB and a frame), where every byte is
+// scanned for output off (modbus_stream.h); more closes the client.
+// A received segment is copied out at once into the task's rx buffer, which holds the largest one
+// lwIP can hand over: a client cannot send more than the receive window before it is read.
+constexpr size_t kRxBuf = TCP_WND;
 constexpr size_t kOutBuf = 1400; // bytes waiting to be sent per client (a VXI-11 read of 1 KB fits)
 
 // --- configuration (NVS remote/cfg) -------------------------------------------------------------
@@ -381,15 +386,14 @@ class Adapter : public rdc::RemoteSupply {
 
 rdc::rpc::VxiLinks g_links; // instr task only
 
-// A Modbus request read while a forwarded read of the same client was on its way.
-struct Held {
-    uint16_t tid;
-    uint8_t unit;
-    rdc::modbus::Pdu pdu;
-};
+bool is_modbus(Kind k) {
+    return k == Kind::modbus || k == Kind::rtu;
+}
 
 struct Conn {
-    explicit Conn(Kind k) : kind(k), session(adapter), vxi(session, g_links) {}
+    explicit Conn(Kind k)
+        : kind(k), spill(is_modbus(k) ? 0 : rdc::RxSpill::kCapacity), session(adapter), vxi(session, g_links),
+          mb(k == Kind::rtu ? rdc::modbus::RequestStream::Framing::rtu : rdc::modbus::RequestStream::Framing::tcp) {}
     ~Conn() = default;
 
     Kind kind;
@@ -405,8 +409,7 @@ struct Conn {
     char why[48] = "";
     // Received bytes the protocol could not take yet: every pbuf is copied out at once, so no
     // Wi-Fi receive buffer is held while a client waits (*OPC?, a forwarded read).
-    uint8_t spill[kSpill];
-    size_t spill_len = 0;
+    rdc::RxSpill spill;
     uint8_t out[kOutBuf];
     size_t out_len = 0;
 
@@ -414,19 +417,16 @@ struct Conn {
     rdc::scpi::Session session;
     rdc::rpc::Vxi11Core vxi;
     rdc::rpc::RecordReader rec;
-    rdc::modbus::TcpDeframer tcp;
-    rdc::modbus::RtuDeframer rtu;
+    rdc::modbus::RequestStream mb; // Modbus TCP or the bridge, by kind
     rdc::modbus::RegisterView view;
 
-    // A forwarded read on its way (Modbus TCP, the RTU bridge). Later requests wait in `held`,
-    // except an output off, which runs at once.
+    // A forwarded read on its way (Modbus TCP, the RTU bridge). Later requests wait in `mb`, except
+    // an output off, which runs at once.
     enum class Fwd : uint8_t { none, submit, running } fwd = Fwd::none;
     int64_t fwd_deadline_ms = 0;
     uint16_t fwd_tid = 0;
     uint8_t fwd_unit = 0;
     uint32_t fwd_token = 0;
-    Held held[kHeld];
-    size_t held_len = 0;
 };
 
 struct Listener {
@@ -493,6 +493,7 @@ struct Ctx {
     uint32_t next_tag = 1;
     bool stack_logged = false;
     uint8_t scratch[rdc::rpc::kVxiMaxReply + 8];
+    uint8_t rx[kRxBuf]; // one received segment, copied out of lwIP (service)
 };
 Ctx *g_ctx = nullptr;
 
@@ -739,7 +740,7 @@ void keepalive_on(void *arg) {
 
 // A client that blocks a slot: idle longer than kEvictIdleMs and not waiting for anything.
 bool evictable(const Conn &c, int64_t now) {
-    return now - c.last_rx_ms > kEvictIdleMs && c.fwd == Conn::Fwd::none && c.held_len == 0 && !c.session.busy() &&
+    return now - c.last_rx_ms > kEvictIdleMs && c.fwd == Conn::Fwd::none && c.mb.buffered() == 0 && !c.session.busy() &&
            !c.vxi.waiting() && c.out_len == 0;
 }
 
@@ -887,22 +888,10 @@ size_t feed(Conn &c, const uint8_t *data, size_t len, int64_t now) {
         case Kind::scpi_raw: return c.session.feed(reinterpret_cast<const char *>(data), len);
         case Kind::vxi_core:
         case Kind::pmap_tcp: return c.rec.feed(data, len);
-        case Kind::modbus: return c.tcp.feed(data, len);
-        case Kind::rtu: return c.rtu.feed(data, len, now);
+        case Kind::modbus:
+        case Kind::rtu: return c.mb.feed(data, len, now);
     }
     return len;
-}
-
-// Moves what the protocol takes from the spill buffer into it.
-void drain_spill(Conn &c, int64_t now) {
-    if (c.spill_len == 0) {
-        return;
-    }
-    const size_t took = feed(c, c.spill, c.spill_len, now);
-    if (took > 0) {
-        memmove(c.spill, c.spill + took, c.spill_len - took);
-        c.spill_len -= took;
-    }
 }
 
 rdc::RegisterCopy copy_now() {
@@ -988,76 +977,27 @@ void forward_step(Conn &c, int64_t now) {
     send_pdu(c, c.fwd_tid, c.fwd_unit, out);
 }
 
-// The next Modbus request of a Modbus TCP or RTU client: false when there is none (yet).
-bool next_modbus(Conn &c, int64_t now, Held &h) {
-    if (c.kind == Kind::modbus) {
-        rdc::modbus::TcpFrame f;
-        const auto r = c.tcp.next(f);
-        if (r == rdc::modbus::TcpDeframer::Result::bad) {
-            snprintf(c.why, sizeof(c.why), "it sent something that is not Modbus TCP");
-            c.closing = true;
-            return false;
-        }
-        if (r == rdc::modbus::TcpDeframer::Result::none) {
-            return false;
-        }
-        h.tid = f.transaction;
-        h.unit = f.unit;
-        h.pdu = f.pdu;
-        return true;
-    }
-    for (;;) {
-        rdc::modbus::Frame f;
-        const auto r = c.rtu.next(f, now);
-        if (r == rdc::modbus::RtuDeframer::Result::none) {
-            return false;
-        }
-        if (r == rdc::modbus::RtuDeframer::Result::dropped) {
-            continue; // a bad CRC or a cut frame: no answer, as on a serial line
-        }
-        // The controller is the device at address 1; broadcasts (0) and other addresses get no
-        // answer and change nothing.
-        if (f[0] != 1 || f.size() < 4) {
-            continue;
-        }
-        h.tid = 0;
-        h.unit = 1;
-        h.pdu.len = f.size() - 3;
-        memcpy(h.pdu.bytes.data(), f.data() + 1, h.pdu.len);
-        return true;
-    }
-}
-
+// The requests of a Modbus TCP or RTU client, as far as they can run now. While a forwarded read
+// is on its way, only output-off requests run (at once, from anywhere in what was received: the
+// request stream scans all of it); the others wait in order for the forward's answer.
 bool run_modbus(Ctx &x, Conn &c, int64_t now) {
+    using Next = rdc::modbus::RequestStream::Next;
     for (;;) {
         if (c.fwd != Conn::Fwd::none) {
             forward_step(c, now);
         }
-        if (c.fwd != Conn::Fwd::none) {
-            // While the forwarded read waits: an output off runs at once (it never waits), anything
-            // else is held in order, up to kHeld requests.
-            while (c.held_len < kHeld && !c.closing) {
-                Held h;
-                if (!next_modbus(c, now, h)) {
-                    break;
-                }
-                if (rdc::modbus::is_output_off_request(h.pdu.bytes.data(), h.pdu.len)) {
-                    modbus_request(x, c, h.tid, h.unit, h.pdu.bytes.data(), h.pdu.len, now);
-                } else {
-                    c.held[c.held_len++] = h;
-                }
-            }
-            return true;
+        const bool forwarding = c.fwd != Conn::Fwd::none;
+        rdc::modbus::Request r;
+        const Next n = c.mb.next(forwarding, now, r);
+        if (n == Next::bad) {
+            snprintf(c.why, sizeof(c.why), "it sent something that is not Modbus TCP");
+            c.closing = true;
+            return false;
         }
-        Held h;
-        if (c.held_len > 0) {
-            h = c.held[0];
-            memmove(&c.held[0], &c.held[1], (c.held_len - 1) * sizeof(Held));
-            c.held_len--;
-        } else if (!next_modbus(c, now, h)) {
-            return c.kind == Kind::rtu && c.rtu.gap_due_ms() >= 0;
+        if (n == Next::none) {
+            return forwarding || c.mb.gap_due_ms() >= 0;
         }
-        modbus_request(x, c, h.tid, h.unit, h.pdu.bytes.data(), h.pdu.len, now);
+        modbus_request(x, c, r.transaction, r.unit, r.pdu.bytes.data(), r.pdu.len, now);
         if (c.closing) {
             return false;
         }
@@ -1133,12 +1073,33 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
 
 // Reads everything that has arrived (copying each pbuf out at once) and runs the protocol. Returns
 // true when it waits for time.
+// The client's protocol as the spill feeds it: take what fits, run to make room (and send what the
+// run answered, so a long segment does not fill the send buffer first).
+class Sink : public rdc::ByteSink {
+ public:
+    Sink(Ctx &x, Conn &c, int64_t now) : x_(x), c_(c), now_(now) {}
+    size_t take(const uint8_t *data, size_t len) override {
+        return c_.closing ? 0 : feed(c_, data, len, now_);
+    }
+    bool run() override {
+        run_protocol(x_, c_, now_);
+        flush(c_);
+        return !c_.closing;
+    }
+
+ private:
+    Ctx &x_;
+    Conn &c_;
+    int64_t now_;
+};
+
 bool service(Ctx &x, Conn &c, int64_t now) {
     bool waiting = false;
+    Sink sink(x, c, now);
     while (!c.closing) {
-        drain_spill(c, now);
+        c.spill.drain(sink);
         waiting = run_protocol(x, c, now);
-        drain_spill(c, now); // running may have made room
+        c.spill.drain(sink); // running may have made room
         flush(c);
         if (c.closing || c.rx_closed) {
             break;
@@ -1162,18 +1123,23 @@ bool service(Ctx &x, Conn &c, int64_t now) {
             break;
         }
         c.last_rx_ms = now;
-        if (p->tot_len > sizeof(c.spill) - c.spill_len) {
-            pbuf_free(p);
+        // Copied out and freed at once: no receive buffer is held while the protocol runs or waits.
+        const size_t n = p->tot_len;
+        const bool fits = n <= sizeof(x.rx); // always: at most the receive window arrives unread
+        if (fits) {
+            pbuf_copy_partial(p, x.rx, static_cast<u16_t>(n), 0);
+        }
+        pbuf_free(p);
+        // Into the protocol in chunks, as far as it takes them (running it in between); only what
+        // it cannot take now is kept, and only more than that closes the client.
+        if (!fits || !c.spill.receive(x.rx, n, sink)) {
             snprintf(c.why, sizeof(c.why), "it sent more than it could be answered");
             c.closing = true;
             break;
         }
-        pbuf_copy_partial(p, c.spill + c.spill_len, p->tot_len, 0);
-        c.spill_len += p->tot_len;
-        pbuf_free(p);
     }
     if (c.rx_closed && !c.closing) {
-        const bool owed = waiting || c.out_len > 0 || c.spill_len > 0;
+        const bool owed = waiting || c.out_len > 0 || c.spill.size() > 0;
         if (!owed || now - c.rx_closed_ms > kHalfCloseMs) {
             c.closing = true;
         }

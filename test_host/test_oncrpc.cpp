@@ -5,6 +5,7 @@
 
 #include "fake_remote.h"
 #include "oncrpc.h"
+#include "rx_spill.h"
 #include "testing.h"
 
 using namespace rdc;
@@ -381,4 +382,71 @@ TEST(vxi11_stop_is_not_held_behind_a_waiting_read) {
   l.supply.settled = true;
   l.session.process(l.now);
   CHECK_EQ(l.read_reply(l.core.poll(l.now, l.out, sizeof(l.out)), &err, &reason), std::string("1\n"));
+}
+
+namespace {
+
+// The VXI-11 connection as the firmware feeds it (instruments.cpp): record marking, then the core.
+struct VxiSink : ByteSink {
+  Link& l;
+  RecordReader rec;
+  std::vector<uint32_t> written;  // the sizes device_write answered
+  explicit VxiSink(Link& link) : l(link) {}
+  size_t take(const uint8_t* data, size_t len) override { return rec.feed(data, len); }
+  bool run() override {
+    for (;;) {
+      const auto r = rec.next();
+      if (r != RecordReader::Result::message) return r != RecordReader::Result::bad;
+      const size_t n = l.core.handle(rec.message(), rec.message_len(), l.now, l.out, sizeof(l.out));
+      Reply rp;
+      if (parse_reply(l.out, n, rp)) {
+        uint32_t err = 99, size = 0;
+        rp.rest.u32(err);
+        rp.rest.u32(size);
+        CHECK_EQ(err, 0u);
+        written.push_back(size);
+      }
+    }
+  }
+};
+
+void add_record(std::vector<uint8_t>& stream, const std::vector<uint8_t>& msg) {
+  uint8_t mark[4];
+  record_mark(static_cast<uint32_t>(msg.size()), mark);
+  stream.insert(stream.end(), mark, mark + 4);
+  stream.insert(stream.end(), msg.begin(), msg.end());
+}
+
+// Two lines of 256 bytes: "VOLT <v>;*CLS;*CLS..." each.
+std::vector<uint8_t> two_lines(const char* volt) {
+  std::string line = std::string("VOLT ") + volt;
+  while (line.size() < 255) line += ";*CLS";
+  line += "\n";
+  CHECK_EQ(line.size(), 256u);
+  const std::string both = line + line;
+  return std::vector<uint8_t>(both.begin(), both.end());
+}
+
+}  // namespace
+
+TEST(two_device_writes_coalesced_beyond_a_kilobyte_are_taken_in_chunks) {
+  // Two device_writes of 512 data bytes each (kVxiMaxRecvSize), coalesced by TCP into one segment
+  // larger than the spill: the protocol can take them one after the other, so nothing is kept
+  // and the client is not closed (it was, when a segment had to fit the spill as a whole).
+  Link l;
+  REQUIRE(l.create());
+  std::vector<uint8_t> stream;
+  add_record(stream, call(20, kVxi11CoreProg, 1, 11, {l.lid, 1000, 0, kVxiEnd}, two_lines("5.125"), true));
+  add_record(stream, call(21, kVxi11CoreProg, 1, 11, {l.lid, 1000, 0, kVxiEnd}, two_lines("6.125"), true));
+  REQUIRE(stream.size() > RxSpill::kCapacity);
+  VxiSink sink(l);
+  RxSpill spill;
+  CHECK(spill.receive(stream.data(), stream.size(), sink));
+  CHECK_EQ(spill.size(), 0u);
+  sink.run();
+  const std::vector<uint32_t> want = {512, 512};
+  CHECK(sink.written == want);
+  REQUIRE(l.supply.calls.size() == 4u);
+  CHECK_NEAR(*l.supply.calls[0].sp.v_set, 5.125, 1e-6);
+  CHECK_NEAR(*l.supply.calls[3].sp.v_set, 6.125, 1e-6);
 }
