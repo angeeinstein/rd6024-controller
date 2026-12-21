@@ -14,6 +14,7 @@
 //   8. Wi-Fi               AP always on, saved networks, mDNS, SNTP
 //   9. web server          UI, REST API, /ws
 //   9b. instruments        SCPI, VXI-11, Modbus TCP, the RTU bridge (all off unless switched on)
+//   9c. MQTT, notifications the broker and Home Assistant, ntfy and webhooks (off unless set up)
 //  10. ota_mark_valid()    LAST: reaching it is the "this firmware works" signal for rollback.
 // Every step from 2 on warns and continues when its hardware is missing (no supply, no LED, no
 // Wi-Fi): a missing peripheral must never look like a bad update and roll a good image back.
@@ -31,6 +32,8 @@
 #include "app/instruments.h"
 #include "app/led.h"
 #include "app/mem.h"
+#include "app/mqtt_service.h"
+#include "app/notifier.h"
 #include "app/ota.h"
 #include "app/program_lib.h"
 #include "app/recorder.h"
@@ -189,6 +192,17 @@ extern "C" void app_main(void) {
         printf("main: instrument interfaces not started -- continuing without them\n");
     }
     health_mark("instruments");
+
+    // 9c. MQTT (connects only when switched on in Settings › MQTT) and notifications (sends only
+    //     through a channel switched on in Settings › Notifications).
+    if (!mqtt_start()) {
+        printf("main: MQTT not started -- continuing without it\n");
+    }
+    health_mark("mqtt");
+    if (!notifier_start()) {
+        printf("main: notifications not started -- continuing without them\n");
+    }
+    health_mark("notify");
 
     char text[96];
     snprintf(text, sizeof(text), "Controller started (v%s, reset reason: %s, boot %lu).",

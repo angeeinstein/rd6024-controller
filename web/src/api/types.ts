@@ -76,6 +76,14 @@ export interface Status {
   auto_off?: AutoOff | null;
   /** clients connected through the instrument interfaces (absent from firmware without them) */
   remote?: RemoteCount | null;
+  /** MQTT on and connected (absent from firmware without MQTT) */
+  mqtt?: MqttState | null;
+}
+
+/** MQTT for the status bar: switched on, and connected to the broker. */
+export interface MqttState {
+  enabled: boolean;
+  connected: boolean;
 }
 
 /** The number of clients connected through SCPI, Modbus TCP and the RTU bridge: something else
@@ -128,6 +136,8 @@ export interface SupplyState {
   auto_off?: AutoOff | null;
   /** clients of the instrument interfaces (absent from firmware without them) */
   remote?: RemoteCount | null;
+  /** MQTT on and connected (absent from firmware without MQTT) */
+  mqtt?: MqttState | null;
 }
 
 export type ChannelName =
@@ -1031,3 +1041,95 @@ export interface Interfaces {
 
 /** Connections come and go with every script run: they are in the events list, not toasts. */
 export const REMOTE_QUIET_EVENTS: readonly string[] = ['remote_connected', 'remote_disconnected'];
+
+// ------------------------------------------------------------------ MQTT
+/** off: MQTT is off; waiting: for the Wi-Fi; connecting; connected; error: the last try failed
+    (text says why and when it tries again). */
+export type MqttConnState = 'off' | 'waiting' | 'connecting' | 'connected' | 'error';
+
+/** GET /api/mqtt: the settings (no secrets) and the connection. */
+export interface Mqtt {
+  enabled: boolean;
+  /** "mqtt://host[:port]" or "mqtts://host[:port]"; "" when not set */
+  broker: string;
+  user: string;
+  password_set: boolean;
+  /** the broker's own CA certificate is set (else the built-in CA bundle is used for mqtts) */
+  ca_set: boolean;
+  /** the topic root in force */
+  root: string;
+  root_default: string;
+  /** the Home Assistant discovery prefix in force */
+  prefix: string;
+  discovery: boolean;
+  commands: boolean;
+  client_id: string;
+  device_id: string;
+  status: { state: MqttConnState; text: string; since_ms: number | null };
+  counts: { published: number; commands: number; refused: number; connects: number };
+}
+
+/** PUT /api/mqtt: any part. A password or certificate of "" removes it; leaving it out keeps it.
+    A root or prefix of "" goes back to the default. */
+export interface MqttConfig {
+  enabled?: boolean;
+  broker?: string;
+  user?: string;
+  password?: string;
+  ca?: string;
+  root?: string;
+  prefix?: string;
+  discovery?: boolean;
+  commands?: boolean;
+}
+
+// ------------------------------------------------------------------ notifications
+export type NotifyTestState = 'none' | 'waiting' | 'delivered' | 'failed';
+
+/** A channel's counts since the controller started, and its test. */
+export interface NotifyCounts {
+  sent: number;
+  /** in the queue now */
+  waiting: number;
+  /** given up (10 min of failures) or pushed out of a full queue */
+  dropped: number;
+  /** events folded into an "N more events" message by the rate limit (6 a minute) */
+  folded: number;
+  test: NotifyTestState;
+  test_error: string | null;
+  /** the last failed try, null after a delivery */
+  last_error: string | null;
+}
+
+export interface NotifyEvent {
+  name: string;
+  title: string;
+  level: EventLevel;
+  /** sent unless the owner chose otherwise */
+  default: boolean;
+  /** sent now */
+  on: boolean;
+}
+
+/** GET /api/notify. */
+export interface Notify {
+  /** topic: null without admin (anyone who knows a topic on ntfy.sh can read it); topic_set says
+      whether one is set */
+  ntfy: { on: boolean; server: string; topic: string | null; topic_set: boolean; token_set: boolean } & NotifyCounts;
+  /** url: null without admin (a Home Assistant webhook id is its only key); url_set says whether
+      one is set */
+  webhook: { on: boolean; url: string | null; url_set: boolean; secret_set: boolean } & NotifyCounts;
+  /** the MQTT event topic carries every event while MQTT is on */
+  mqtt: { enabled: boolean; connected: boolean; topic: string };
+  events: NotifyEvent[];
+  /** the name the messages carry: "RD6024 (1a2b3c)" */
+  device: string;
+}
+
+/** PUT /api/notify: any part. A token or secret of "" removes it; leaving it out keeps it.
+    events: true or false per event name; null goes back to the default. */
+export interface NotifyConfig {
+  ntfy?: { on?: boolean; server?: string; topic?: string; token?: string };
+  webhook?: { on?: boolean; url?: string; secret?: string };
+  events?: Record<string, boolean | null>;
+}

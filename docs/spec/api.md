@@ -74,6 +74,8 @@ successful answer (VibraShock). It is small and complete enough to draw the stat
 | `owner` | `manual`, `charger`, `sequence`, `remote` (benchlink) |
 | `charge` | see "Battery charging": the running session, or `null` |
 | `run`, `auto_off` | see "Automation": the running program or constant power, or `null`; the auto-off watcher |
+| `remote` | see "Instrument interfaces": `{"clients": 1}` |
+| `mqtt` | see "MQTT": `{"enabled": bool, "connected": bool}` |
 | `sd` | `null` when no card, else `{"free_mb": 1234, "total_mb": 30000}` |
 
 ## Live data: WebSocket `/ws`
@@ -166,7 +168,8 @@ click over WS and REST), raises no second event; the answer is still 200.
 - Five wrong PINs in a row give 429 and a lockout of 30 s, doubling with every further round up
   to 15 min; a correct PIN resets it. Changing the PIN ends every other admin session. The PIN
   is 4–12 digits. The unlock answer also carries `default_pin: bool`.
-- Admin is needed for: limits, Wi-Fi changes, OTA, configuration restore, reboot, the debug
+- Admin is needed for: limits, Wi-Fi changes, OTA, configuration restore, reboot, MQTT and
+  notification settings and the notification test, the debug
   bridge, and the simulator switch. Reading never needs it.
 
 ## Battery charging (PLAN 6, `docs/spec/charging.md`)
@@ -667,6 +670,139 @@ Writes from an interface raise the same events as from the web UI, with the sour
 `<state>` and `/api/status` carry `"remote": {"clients": 1}`, the number of connected interface
 clients, so the UI can show that something else may change the setpoints.
 
+## MQTT (PLAN 5, 8.2, `docs/spec/mqtt-notify.md`)
+
+The state, the charge, the run, the recording and every event to a broker, Home Assistant
+discovery, and commands from the broker (off by default). Off until switched on; every change
+needs admin.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/mqtt` | | `{"mqtt": <mqtt>}` |
+| `PUT /api/mqtt` | partial `<mqtt config>` | 200 `{"mqtt"}`; 401 without admin; 422 with a sentence; 409 while the MQTT task is not running; 500 when NVS could not store it (nothing changed) |
+
+`<mqtt config>` (every key optional):
+```json
+{"enabled": true, "broker": "mqtt://192.168.1.10", "user": "homeassistant", "password": "...",
+ "ca": "-----BEGIN CERTIFICATE-----...", "root": "", "prefix": "", "discovery": true,
+ "commands": false}
+```
+- `broker`: `mqtt://host[:port]` (plain, 1883) or `mqtts://host[:port]` (TLS, 8883); a name, an
+  IPv4 address or an IPv6 address in brackets; at most 128 characters; no user name, password or
+  path in it (`mqtt::parse_broker`). `""` is allowed while MQTT is off.
+- `user`, `password`: at most 64 bytes each, no control characters. `password` and `ca` are
+  **never sent back**: left out keeps them, `""` removes them.
+- `ca`: the broker's own CA certificate as PEM, at most 6144 characters, read with mbedTLS. Without
+  one, `mqtts://` checks the broker against the built-in CA bundle.
+- `root`, `prefix`: the topic root and the Home Assistant discovery prefix, each checked by
+  `mqtt::check_root` (at most 64 characters of visible ASCII, no `+` or `#`, no leading or
+  trailing `/`, no `//`, not starting with `$`). `""` is the default (`rd6024/<device id>`,
+  `homeassistant`). They must differ.
+- 422 sentences (the same in the mock), for example: `Enter the broker's address first, such as
+  mqtt://192.168.1.10.` (switched on without a usable broker), `The broker address must start with
+  mqtt:// (plain) or mqtts:// (TLS), such as mqtt://192.168.1.10.`, `The topic root must not
+  contain + or #: they are wildcards.`, `Unknown field "x".`, `"enabled" must be true or false.`,
+  `"broker" must be text.`
+
+`<mqtt>`:
+```json
+{"enabled": true, "broker": "mqtt://192.168.1.10", "user": "homeassistant",
+ "password_set": true, "ca_set": false,
+ "root": "rd6024/1a2b3c", "root_default": "rd6024/1a2b3c", "prefix": "homeassistant",
+ "discovery": true, "commands": false, "client_id": "rd6024-1a2b3c", "device_id": "1a2b3c",
+ "status": {"state": "connected", "text": "Connected to the MQTT broker 192.168.1.10:1883 as rd6024-1a2b3c; topics under rd6024/1a2b3c/.",
+            "since_ms": 81234},
+ "counts": {"published": 1234, "commands": 2, "refused": 1, "connects": 1}}
+```
+- `root` and `prefix` are the ones in force (the default when none was set).
+- `status.state`: `off`; `waiting` (for the Wi-Fi: the broker is reached through it);
+  `connecting`; `connected` (`since_ms`: since when, ms since boot); `error` (the last try failed:
+  `text` says why in plain words, such as "The broker refused the user name or the password.",
+  and when it tries again: after 2 s, doubled per failure up to 60 s).
+- `counts`: since boot. `published`: messages handed to the client; `commands`: accepted;
+  `refused`: refused by the parser (and messages dropped because they came faster than they could
+  be handled); `connects`: successful connections.
+
+`<state>` and `/api/status` carry `"mqtt": {"enabled": bool, "connected": bool}` for the status
+bar.
+
+The topics, the payloads, the discovery and the command rules are in
+`docs/spec/mqtt-notify.md`. Commands run through the same calls as `POST /api/output`,
+`POST /api/stop` and `POST /api/stop/release`; events name the source "MQTT" ("STOP from MQTT").
+
+**Events:** `mqtt_connected` (info), `mqtt_disconnected` (warning: a connection was lost, with the
+reason), `mqtt_failed` (warning: the first failed attempt after a start or a change; then quiet
+until a connection succeeds), `mqtt_changed` (info: what changed, e.g. "MQTT: off → on; commands
+off → on.", never a secret), `mqtt_command_refused` (warning: the parser's sentence, also for a
+command that waited over 2 s; at most one per command topic every 10 s and one every 2 s in all;
+the next one says how many were refused in between), `mqtt_retained` (warning: a retained
+`set/output OFF` or `set/stop` ran at the connect; it repeats at every connect until an empty
+retained message clears it), `mqtt_subscribe_failed` (warning: the broker refused the
+subscription to `<root>/set/+`, so commands and STOP over MQTT cannot arrive; `status.text` says
+so too).
+
+Home Assistant: the readings and the commands that act on them are available only while the
+supply link is `ok` (a second availability entry on `<root>/state`), so stale values show as
+unavailable (`docs/spec/mqtt-notify.md`).
+
+## Notifications (PLAN 5, `docs/spec/mqtt-notify.md` "Notifications")
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/notify` | | `{"notify": <notify>}` |
+| `PUT /api/notify` | partial `<notify config>` | 200 `{"notify"}`; 401 without admin; 422 with a sentence; 409 while notifications are not running; 500 when NVS could not store it |
+| `POST /api/notify/test` | | admin; 200 `{"notify"}` with `test: "waiting"` on every channel that is on; 409 "Switch on ntfy or the webhook first: a test goes through every channel that is on." |
+
+`<notify config>` (every key optional):
+```json
+{"ntfy": {"on": true, "server": "https://ntfy.sh", "topic": "rd6024-k3v9...", "token": "tk_..."},
+ "webhook": {"on": true, "url": "http://homeassistant.local:8123/api/webhook/rd6024", "secret": "..."},
+ "events": {"stop": false, "write_failed": true, "link_lost": null}}
+```
+- A channel that is **on** must pass the core's check (`notify::check_ntfy`,
+  `notify::check_webhook`), with its sentence; an off channel keeps what was typed (within the
+  lengths: server 190, topic 64, token 128, url 255, secret 128). A `server` of `""` is
+  `https://ntfy.sh`. The `server` is sent back without admin, so it may never hold a user name or
+  password: an `@` in it is refused with 422 whether the channel is on or off
+  (`notify::check_ntfy_server_private`); the access token is for that.
+- `token` and `secret` are never sent back: left out keeps them, `""` removes them.
+- `events`: per known event `true` (send), `false` (do not), or `null` (the default). A choice
+  equal to the default is stored as the default. At most 64 events can differ from the defaults.
+  422 for a name the controller does not know.
+
+`<notify>`:
+```json
+{"ntfy": {"on": true, "server": "https://ntfy.sh", "topic": "rd6024-k3v9...", "topic_set": true,
+          "token_set": false,
+          "sent": 12, "waiting": 0, "dropped": 0, "folded": 3,
+          "test": "delivered", "test_error": null, "last_error": null},
+ "webhook": {"on": false, "url": "", "url_set": false, "secret_set": false, "sent": 0, "waiting": 0, "dropped": 0,
+             "folded": 0, "test": "none", "test_error": null, "last_error": null},
+ "mqtt": {"enabled": true, "connected": true, "topic": "rd6024/1a2b3c/event"},
+ "events": [{"name": "charge_done", "title": "Charge done", "level": "info", "default": true, "on": true}, ...],
+ "device": "RD6024 (1a2b3c)"}
+```
+- `topic` and `url` work like passwords (anyone who knows a topic on ntfy.sh can read it; a Home
+  Assistant webhook id is its only key): without admin they are `null`, and `topic_set` /
+  `url_set` say whether one is set. The answers to `PUT` and `POST .../test` (admin) carry them.
+- Counts since boot: `sent` (delivered), `waiting` (in the queue), `dropped` (given up after
+  10 min of failures, pushed out of a full queue, or events the controller's event ring dropped
+  before they could be read), `folded` (events folded into an "N more
+  events" message by the rate limit of 6 a minute).
+- `test`: `none`, `waiting`, `delivered`, `failed`; `test_error`: the HTTP client's sentence
+  ("ntfy.sh refused it (HTTP 403): check the access token or the secret.", "No connection to
+  ntfy.sh (no network, an unknown name, or nothing answers there).", or "It could not be sent
+  within 30 s (no network?)."). `last_error`: the last failed try, `null` after a delivery. Its sentence names only the receiver's host and port (never a user name, password, path or query of the address), because it is readable without admin.
+- `events`: every event the firmware knows (`notify::known_event`), in its order; `on` is what is
+  sent now (the default rule and the owner's choice).
+- `mqtt`: the `<root>/event` topic carries every event unfiltered while MQTT is on; the list does
+  not apply to it.
+
+**Events:** `notify_changed` (info: what changed, e.g. "Notifications: ntfy on; the events to
+send changed.", never a token or a secret). A failed delivery raises no event (it would notify
+about itself); it shows in `last_error` and the counts, and the next delivered message says how
+many were dropped.
+
 ## Wi-Fi (VibraShock's Wi-Fi manager)
 
 | Method and path | What |
@@ -691,8 +827,8 @@ clients, so the UI can show that something else may change the setpoints.
 | `POST /api/time` | `{"unix_ms"}`: the browser's clock, used only while NTP has not synced |
 | `GET /api/health` | `{"reset_reason", "boot_count", "last_crash": {"task", "pc", "backtrace"} \| null, "heap": {...}, "tasks": [...], "boot_stages_ms": {...}}` |
 | `POST /api/system/reboot` | admin |
-| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}}` |
-| `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim |
+| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "notify": <notify config without token and secret; events: every known event with its effective choice, so a restore brings back exactly this selection; without admin also without the ntfy topic, the webhook address and their "on">}` |
+| `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim, then `interfaces`, `mqtt` and `notify` as their own PUTs would (each optional; the first refusal stops the restore with its status and sentence). Secrets that are not in the backup stay as they are on this controller. |
 | `GET /api/events?limit=100` | `[<event>...]`, newest first |
 | `POST /api/sim` | `{"enabled": bool, "model"?: "RD6024", "load_ohms"?: 10}`, admin; switches to the simulated supply at runtime. 409 while the real output is on or unknown, or writes are still queued. In simulator mode STOP is still sent to a real supply on the UART as well. |
 

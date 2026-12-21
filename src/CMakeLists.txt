@@ -39,6 +39,7 @@ idf_component_register(
         json            # cJSON: request bodies and API answers
         lwip
         mbedtls         # CA bundle for TLS, SHA-256 for the admin PIN
+        mqtt            # esp-mqtt: the MQTT client (app/mqtt_service.cpp)
         nvs_flash
         spi_flash       # flash size for /api/info
         wpa_supplicant  # WPA2/WPA3-Enterprise (esp_eap_client.h); only a PRIV_REQUIRES of esp_wifi

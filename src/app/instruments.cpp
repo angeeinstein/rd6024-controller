@@ -1606,6 +1606,30 @@ cJSON *instruments_json(void) {
     return o;
 }
 
+cJSON *instruments_backup_json(void) {
+    Config c;
+    if (g_mtx != nullptr) {
+        lock();
+        c = g_cfg_pending ? g_cfg_new : g_cfg;
+        unlock();
+    }
+    cJSON *o = cJSON_CreateObject();
+    if (o == nullptr) {
+        return nullptr;
+    }
+    cJSON *scpi = cJSON_AddObjectToObject(o, "scpi");
+    cJSON_AddStringToObject(scpi, "mode", rdc::remote_mode_name(c.scpi));
+    cJSON_AddBoolToObject(scpi, "vxi11", c.vxi11);
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(o, "modbus_tcp"), "mode", rdc::remote_mode_name(c.modbus));
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(o, "rtu_bridge"), "mode", rdc::remote_mode_name(c.rtu));
+    cJSON *allow = cJSON_AddArrayToObject(o, "allow");
+    for (size_t k = 0; k < c.allow.size(); k++) {
+        char e[24];
+        cJSON_AddItemToArray(allow, cJSON_CreateString(rdc::format_net_entry(c.allow.at(k), e, sizeof(e))));
+    }
+    return o;
+}
+
 int instruments_put(const cJSON *body, char *err, size_t err_len) {
     if (!g_started || g_mtx == nullptr) {
         snprintf(err, err_len, "The instrument interfaces are not running (see the boot log).");

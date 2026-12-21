@@ -36,6 +36,9 @@ typedef enum {
     PSU_SRC_SYSTEM,    // the firmware itself (watchdogs, boot)
     PSU_SRC_REMOTE,    // an instrument interface (SCPI, Modbus TCP, the RTU bridge): named by
                        // psu_service_remote_name() right before the call ("SCPI 192.168.1.20")
+    PSU_SRC_MQTT,      // a command from MQTT (docs/spec/mqtt-notify.md): one more screen of manual
+                       // control, so the guard sees it as manual, as the web UI; events name it
+                       // "MQTT" ("STOP from MQTT")
 } psu_source_t;
 
 typedef enum {
@@ -109,6 +112,10 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
 // (CLAUDE.md), also in Local mode and without a supply link (it then latches and is sent as soon
 // as the supply answers). Must return within microseconds: called from the button task.
 void psu_service_stop(psu_source_t src);
+// How many STOPs were asked for since boot (any source; lock-free). A command queued elsewhere (MQTT)
+// takes it on arrival: when it differs at run time, a STOP came in between and the command must not
+// undo it (core/mqtt_commands.h, check_stop_order).
+uint32_t psu_service_stop_seq(void);
 
 // POST /api/stop/release: clears the latch; the output stays off. 200, or 409 with err.
 int psu_service_stop_release(psu_source_t src, char *err, size_t err_len);
@@ -211,6 +218,12 @@ int psu_service_ext_read_poll(uint32_t token, uint16_t *regs, size_t max, uint8_
 
 // The number of instrument-interface clients, for "remote": {"clients"} in <state> and /api/status.
 void psu_service_set_remote_clients(int n);
+
+// --- MQTT (docs/spec/mqtt-notify.md) ----------------------------------------------------------------
+
+// For "mqtt": {"enabled", "connected"} in <state> and /api/status (the status bar). Set by the MQTT
+// task when either changes; the ws push then sends the new state.
+void psu_service_set_mqtt(bool enabled, bool connected);
 
 // --- configuration backup (GET/PUT /api/config, "psu" part) --------------------------------------
 

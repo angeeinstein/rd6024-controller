@@ -31,6 +31,7 @@ import type { Program, Profile, RunCheck } from '../src/api/types';
 import { CHARGE_RECORD, dur as recDur, longHistory, MockRecorder, REC_CHANNEL_TABLE, RUN_RECORD, STEPS_S, synthMinute, type Ctx, type MinuteBucket } from './recorder.ts';
 import { CSV_DEFAULTS, csvProblem, type CsvOptions } from './rec.ts';
 import { MockInterfaces } from './interfaces.ts';
+import { MockMqtt, MockNotify } from './mqtt.ts';
 import {
   buildProgram,
   type Caps,
@@ -293,6 +294,9 @@ export class MockDevice {
   private autoOffWaitMs = 0;
   /** SCPI, Modbus TCP and the RTU bridge: the settings and fake clients (interfaces.ts) */
   ifc = new MockInterfaces();
+  /** MQTT and notifications: the settings, a pretend connection, counts and tests (mqtt.ts) */
+  mqtt = new MockMqtt();
+  notify = new MockNotify();
 
   // controller
   private events: DevEvent[] = [];
@@ -403,6 +407,8 @@ export class MockDevice {
     this.events.push(e);
     if (this.events.length > 200) this.events.shift();
     this.pending.push({ type: 'event', event: e });
+    // a notification for the events the owner wants (mqtt.ts)
+    this.notify.onEvent(name, level, e.t_ms);
     // a recording keeps every event as a marker
     this.recorder.event(level, name, text, this.recCtx());
     return e;
@@ -417,6 +423,14 @@ export class MockDevice {
   private flushIfcEvents(): void {
     const evs = this.ifc.events;
     this.ifc.events = [];
+    for (const e of evs) this.event(e.level, e.name, e.text);
+  }
+
+  /** MQTT's and the notifications' events (connected, settings changed, commands refused). */
+  private flushMqttEvents(): void {
+    const evs = [...this.mqtt.events, ...this.notify.events];
+    this.mqtt.events = [];
+    this.notify.events = [];
     for (const e of evs) this.event(e.level, e.name, e.text);
   }
 
@@ -465,6 +479,7 @@ export class MockDevice {
       auto_off: this.autoOff.toAutoOff(this.tMs()),
       recording: this.recorder.state(this.recCtx()),
       remote: { clients: this.ifc.count() },
+      mqtt: { enabled: this.mqtt.enabled, connected: this.mqtt.connected() },
     };
   }
 
@@ -500,6 +515,7 @@ export class MockDevice {
       auto_off: s.auto_off ?? null,
       recording: s.recording ?? null,
       remote: s.remote ?? null,
+      mqtt: s.mqtt ?? null,
     };
   }
 
@@ -541,6 +557,9 @@ export class MockDevice {
     const dt = Math.min(2, (t - this.lastTick) / 1000);
     this.lastTick = t;
     this.simulate(dt);
+    this.mqtt.tick(this.tMs());
+    this.notify.tick(this.tMs());
+    this.flushMqttEvents();
     const tm = this.tMs();
     const ch: Record<string, (number | null)[]> = {};
     for (const c of CHANNELS) ch[c.name] = [];
@@ -1358,6 +1377,11 @@ export class MockDevice {
     return ok({ state: this.state() });
   }
 
+  /** GET /api/notify: the MQTT event topic carries every event while MQTT is on. */
+  private notifyView(admin: boolean) {
+    return this.notify.view({ enabled: this.mqtt.enabled, connected: this.mqtt.connected(), topic: `${this.mqtt.rootInUse()}/event` }, admin);
+  }
+
   // ------------------------------------------------------------------ admin
   private adminOf(cookie: string | undefined): boolean {
     const m = /(?:^|;\s*)rd_admin=([^;]+)/.exec(cookie ?? '');
@@ -1567,6 +1591,27 @@ export class MockDevice {
         this.flushIfcEvents();
         return problem ? err(422, problem) : ok({ interfaces: this.ifc.view() });
       }
+      case 'GET /api/mqtt':
+        return ok({ mqtt: this.mqtt.view() });
+      case 'PUT /api/mqtt': {
+        if (!admin) return needAdmin();
+        const problem = this.mqtt.put(req.body, this.tMs());
+        this.flushMqttEvents();
+        return problem ? err(422, problem) : ok({ mqtt: this.mqtt.view() });
+      }
+      case 'GET /api/notify':
+        return ok({ notify: this.notifyView(admin) });
+      case 'PUT /api/notify': {
+        if (!admin) return needAdmin();
+        const problem = this.notify.put(req.body);
+        this.flushMqttEvents();
+        return problem ? err(422, problem) : ok({ notify: this.notifyView(true) });
+      }
+      case 'POST /api/notify/test': {
+        if (!admin) return needAdmin();
+        const problem = this.notify.test(this.tMs());
+        return problem ? err(409, problem) : ok({ notify: this.notifyView(true) });
+      }
       case 'POST /api/_mock': {
         // test hooks of the mock only (not in the spec)
         if (typeof b.refuse_ota === 'boolean') this.refuseOta = b.refuse_ota;
@@ -1616,6 +1661,22 @@ export class MockDevice {
           this.flushIfcEvents();
         }
         if (typeof b.remote_errors === 'number' && b.remote_errors >= 0) this.ifc.errors = b.remote_errors;
+        // MQTT and notifications: the broker refuses (a sentence) or not (null); a channel fails;
+        // a message arrives; everything back to off
+        if (b.mqtt_fail === null || typeof b.mqtt_fail === 'string') this.mqtt.fail = b.mqtt_fail;
+        if (b.notify_fail === null || (b.notify_fail && typeof b.notify_fail === 'object')) this.notify.fail = (b.notify_fail ?? {}) as Partial<Record<'ntfy' | 'webhook', string>>;
+        if (b.mqtt_reset === true) {
+          this.mqtt = new MockMqtt();
+          this.notify = new MockNotify();
+        }
+        if (b.mqtt_message && typeof b.mqtt_message === 'object') {
+          const mm = b.mqtt_message as { topic?: unknown; payload?: unknown; retained?: unknown };
+          const c = this.mqtt.message(String(mm.topic ?? ''), String(mm.payload ?? ''), mm.retained === true);
+          if (c?.stop) this.stop('MQTT');
+          else if (c?.release) this.route({ ...req, method: 'POST', path: '/api/stop/release', body: {} });
+          else if (c) this.setOutput(c.output !== undefined ? { on: c.output } : c.v_set !== undefined ? { v_set: c.v_set } : { i_set: c.i_set });
+          this.flushMqttEvents();
+        }
         if (b.remote_clients !== undefined) {
           const problem = this.ifc.setClients(b.remote_clients, this.utc(), this.tMs());
           this.flushIfcEvents();

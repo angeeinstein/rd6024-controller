@@ -59,6 +59,7 @@
 #include "poll_scheduler.h"
 #include "psu_charge.h"
 #include "psu_events.h"
+#include "psu_mqtt.h"
 #include "psu_run.h"
 #include "recorder.h"
 #include "rd_models.h"
@@ -177,6 +178,8 @@ std::atomic<bool> g_stop_req{false};
 // saved program: a run start still waiting for its fresh reading (psu_run_check) does not start
 // when it changed meanwhile. Lock-free, so STOP stays lock-free.
 std::atomic<uint32_t> g_run_gen{0};
+// Every STOP asked for, any source (psu_service_stop_seq): commands queued before it do not run after it.
+std::atomic<uint32_t> g_stop_seq{0};
 // The start of a saved program on its way (psu_run_begin_pending), under g_mtx: one at a time.
 char g_run_pending_id[kProgramIdSize] = "";
 uint32_t g_run_pending_token = 0;
@@ -398,6 +401,8 @@ rdc::EventLevel to_level(psu_event_level_t l) {
 char g_remote_name[48] = "an instrument interface";
 std::atomic<uint32_t> g_write_failures{0};
 std::atomic<int> g_remote_clients{0};
+// state.mqtt: bit 0 enabled, bit 1 connected (psu_service_set_mqtt).
+std::atomic<uint8_t> g_mqtt_bits{0};
 // The writer of the current PSU_SRC_REMOTE call: its writes carry this tag in the scheduler, so a
 // failure is reported to that client alone. Only for calls from that task (under g_mtx).
 uint32_t g_writer_tag = 0;
@@ -444,6 +449,7 @@ const char *source_phrase(int src) {
         case PSU_SRC_BUTTON: return "the button";
         case PSU_SRC_BENCHLINK: return "benchlink";
         case PSU_SRC_SYSTEM: return "the controller";
+        case PSU_SRC_MQTT: return "MQTT";
         default: return "the web interface";
     }
 }
@@ -1547,6 +1553,7 @@ class ServicePort final : public rdc::ChargePort {
     bool stop_write_pending() override { return g_svc->sched.stop_pending(); }
     void latch_stop() override {
         // As the STOP button (applied at once: this runs under g_mtx).
+        g_stop_seq.fetch_add(1);
         g_stop_src.store(PSU_SRC_SYSTEM);
         g_stop_req.store(true);
         apply_pending_stop_locked();
@@ -1955,6 +1962,7 @@ class RunPort final : public rdc::AutoPort {
     bool stop_write_pending() override { return g_svc->sched.stop_pending(); }
     void latch_stop() override {
         // As the STOP button (applied at once: this runs under g_mtx).
+        g_stop_seq.fetch_add(1);
         g_stop_src.store(PSU_SRC_SYSTEM);
         g_stop_req.store(true);
         apply_pending_stop_locked();
@@ -2553,6 +2561,10 @@ void status_members(cJSON *o, const Snap &s) {
     }
     cJSON *remote = cJSON_AddObjectToObject(o, "remote");
     cJSON_AddNumberToObject(remote, "clients", g_remote_clients.load());
+    const uint8_t mq = g_mqtt_bits.load();
+    cJSON *mqtt = cJSON_AddObjectToObject(o, "mqtt");
+    cJSON_AddBoolToObject(mqtt, "enabled", (mq & 1) != 0);
+    cJSON_AddBoolToObject(mqtt, "connected", (mq & 2) != 0);
     if (s.rec.active) {
         cJSON *r = cJSON_AddObjectToObject(o, "recording");
         cJSON_AddStringToObject(r, "id", s.rec.id);
@@ -3261,8 +3273,13 @@ int psu_service_set_output(psu_source_t src, const char *body, char *resp, size_
     return 200;
 }
 
+uint32_t psu_service_stop_seq(void) {
+    return g_stop_seq.load();
+}
+
 void psu_service_stop(psu_source_t src) {
     // Lock-free: never blocks the button or the httpd task. Applied at the next lock.
+    g_stop_seq.fetch_add(1); // commands queued before it (MQTT) do not run after it
     g_run_gen.fetch_add(1); // a run start still waiting does not start
     g_stop_src.store(src);
     g_stop_req.store(true);
@@ -4382,6 +4399,15 @@ void psu_service_set_remote_clients(int n) {
     g_svc->state_seq++; // the ws push sends the new state
 }
 
+void psu_service_set_mqtt(bool enabled, bool connected) {
+    const uint8_t bits = static_cast<uint8_t>((enabled ? 1 : 0) | (connected ? 2 : 0));
+    if (g_mqtt_bits.exchange(bits) == bits || g_svc == nullptr) {
+        return;
+    }
+    Lock lock;
+    g_svc->state_seq++; // the ws push sends the new state
+}
+
 void psu_service_event(psu_event_level_t level, const char *name, const char *text) {
     xSemaphoreTake(main_mtx(), portMAX_DELAY);
     add_event_locked(to_level(level), name, text);
@@ -5214,4 +5240,144 @@ size_t psu_service_events_since(uint32_t after_id, rdc::Event *out, size_t max, 
     }
     xSemaphoreGive(main_mtx());
     return n;
+}
+
+// ================================================================================================
+// The typed view for MQTT (psu_mqtt.h)
+
+void psu_service_mqtt_view(PsuMqttView &out) {
+    out.state = rdc::mqtt::State{};
+    out.charge = rdc::mqtt::Charge{};
+    out.run = rdc::mqtt::Run{};
+    out.recording = rdc::mqtt::Recording{};
+    out.model[0] = '\0';
+    out.supply_fw[0] = '\0';
+    out.v_step = 0.01f;
+    out.i_step = 0.001f;
+    if (g_svc == nullptr) {
+        out.state.stop_latched = g_stop_req.load();
+        return;
+    }
+    // The views are a few KB each: PSRAM, as for GET /api/charge and /api/run.
+    ext_ptr<ChargeView> cv = ext_new<ChargeView>();
+    ext_ptr<RunView> rv = ext_new<RunView>();
+    bool chg_owns = false;
+    {
+        Lock lock;
+        const Service &s = *g_svc;
+        const rdc::Limits limits = s.guard.limits();
+        out.state = rdc::mqtt::state_from(s.state, s.sched.link(now_ms()), s.guard.owner(),
+                                          s.guard.stop_latched() || g_stop_req.load(), s.guard.local(),
+                                          s.guard.hardware_known() ? &limits : nullptr);
+        if (s.model != nullptr) {
+            snprintf(out.model, sizeof(out.model), "%s", s.model->name);
+            out.v_step = v_step_locked();
+            out.i_step = i_step_locked();
+        }
+        if (s.state.firmware_raw) {
+            rdc::format_firmware(*s.state.firmware_raw, out.supply_fw, sizeof(out.supply_fw));
+        }
+        // The running charge, or the last one since boot (as GET /api/charge).
+        if (cv && s.chg != nullptr && s.chg->session.any() &&
+            s.chg->session.mode() != rdc::ChargeSession::Mode::resume_pending) {
+            charge_view_locked(*cv);
+            chg_owns = s.chg->session.owns_output();
+        }
+        // The running run, or the last one since boot (as GET /api/run).
+        if (rv && s.run != nullptr && s.run->session.any() &&
+            s.run->session.mode() != rdc::AutomationSession::Mode::refuse_pending) {
+            run_view_locked(*rv);
+        }
+    }
+    if (cv && cv->present) {
+        const rdc::ChargeStatus &st = cv->st;
+        const bool running = st.outcome == rdc::ChargeOutcome::running;
+        rdc::mqtt::Charge &c = out.charge;
+        snprintf(out.chg_battery, sizeof(out.chg_battery), "%s", cv->meta.battery_name);
+        snprintf(out.chg_profile, sizeof(out.chg_profile), "%s", cv->profile_name);
+        snprintf(out.chg_text, sizeof(out.chg_text), "%s", st.text);
+        c.present = true;
+        c.active = chg_owns;
+        c.outcome = rdc::outcome_key(st.outcome);
+        c.phase = rdc::phase_key(st.phase); // as GET /api/charge
+        c.phase_name = rdc::phase_name(st.phase, cv->method);
+        c.battery = out.chg_battery;
+        c.profile = out.chg_profile;
+        if (!running && st.done != rdc::DoneReason::none) {
+            c.reason = rdc::done_reason_name(st.done);
+        } else if (!running && st.abort != rdc::AbortReason::none) {
+            c.reason = rdc::abort_reason_name(st.abort);
+        }
+        c.text = out.chg_text;
+        if (st.soc && std::isfinite(*st.soc)) {
+            c.soc = st.soc;
+        }
+        // An ended session: v, i, temp and the time left are null (the output is off), as in the API.
+        auto finite = [](const std::optional<float> &v) { return v && std::isfinite(*v) ? v : std::nullopt; };
+        if (running) {
+            c.v = finite(cv->v);
+            c.i = finite(cv->i);
+            c.temp = finite(st.temp_c);
+            if (st.remaining_ms) {
+                c.remaining_ms = *st.remaining_ms;
+            }
+        }
+        c.ah = st.ah;
+        c.wh = st.wh;
+        c.elapsed_ms = st.elapsed_ms;
+    }
+    if (rv && rv->present) {
+        const rdc::AutoStatus &st = rv->st;
+        const bool power = rv->kind == rdc::AutoKind::power;
+        const bool ended = rv->mode == rdc::AutomationSession::Mode::idle;
+        rdc::mqtt::Run &r = out.run;
+        snprintf(out.run_name, sizeof(out.run_name), "%s", rv->name);
+        snprintf(out.run_text, sizeof(out.run_text), "%s", st.text);
+        r.present = true;
+        r.active = !ended;
+        r.id = rv->id;
+        r.kind = power ? "power" : "program";
+        r.name = out.run_name;
+        r.outcome = run_outcome_key(*rv);
+        if (st.outcome != rdc::AutoOutcome::running && st.end != rdc::AutoEnd::none) {
+            r.end = rdc::auto_end_key(st.end);
+        }
+        r.text = out.run_text;
+        if (!power && rv->have_step) {
+            r.step = static_cast<int>(st.step) + 1; // counted from 1, as messages are
+            r.steps = static_cast<int>(st.step_count);
+            r.step_kind = rdc::step_kind_key(rv->step_kind);
+        }
+        if (power) {
+            r.target_w = rv->target_w;
+        }
+        auto finite = [](const std::optional<float> &v) { return v && std::isfinite(*v) ? v : std::nullopt; };
+        r.v_set = finite(st.v_cmd);
+        r.i_set = finite(st.i_cmd);
+        if (!ended) {
+            r.v = finite(rv->v);
+            r.i = finite(rv->i);
+            r.p = finite(rv->p);
+        }
+        r.ah = st.ah;
+        r.wh = st.wh;
+        r.elapsed_ms = st.elapsed_ms;
+    }
+    recorder_status_t rec{};
+    recorder_status(&rec); // a lock-free copy
+    if (rec.active) {
+        snprintf(out.rec_id, sizeof(out.rec_id), "%s", rec.id);
+        snprintf(out.rec_name, sizeof(out.rec_name), "%s", rec.name);
+        rdc::mqtt::Recording &r = out.recording;
+        r.active = true;
+        r.id = out.rec_id;
+        r.name = out.rec_name;
+        r.source = rec.source == 1 ? "charge" : rec.source == 2 ? "run" : "manual";
+        r.elapsed_s = rec.elapsed_s;
+        r.bytes = rec.bytes;
+        if (rec.left_s >= 0) {
+            r.left_s = rec.left_s;
+        }
+        r.step_s = static_cast<float>(rec.step_s);
+    }
 }

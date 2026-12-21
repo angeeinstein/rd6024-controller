@@ -37,6 +37,9 @@ extern const httpd_uri_t API_REC_ROUTES[API_REC_ROUTE_COUNT];
 // Instrument interfaces: GET/PUT /api/interfaces (api_instruments.cpp).
 #define API_INSTRUMENTS_ROUTE_COUNT 2
 extern const httpd_uri_t API_INSTRUMENTS_ROUTES[API_INSTRUMENTS_ROUTE_COUNT];
+// MQTT and notifications: GET/PUT /api/mqtt, GET/PUT /api/notify, POST /api/notify/test (api_mqtt.cpp).
+#define API_MQTT_ROUTE_COUNT 5
+extern const httpd_uri_t API_MQTT_ROUTES[API_MQTT_ROUTE_COUNT];
 
 // The recording API's workers (control, downloads): started at boot.
 bool api_rec_start(void);
