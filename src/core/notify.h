@@ -143,6 +143,8 @@ enum class Outcome : uint8_t {
   retry,        // failed; tried again later (next_due_ms)
   dropped,      // failed, and the next try would be more than 10 min after it was queued
   test_failed,  // a test is tried once
+  stale,        // the job is no longer in the queue (its channel was turned off meanwhile): the
+                // result means nothing; no error is recorded for it
 };
 enum class TestState : uint8_t { none, waiting, delivered, failed };
 const char* test_state_name(TestState s);  // "none", "waiting", "delivered", "failed"
@@ -186,6 +188,9 @@ class Queue {
   void expire(int64_t now_ms);
   // A channel was turned off: its waiting messages go (not counted as dropped).
   void cancel(Channel c);
+  // `n` events never reached the queue for this channel (the firmware's event ring moved on before
+  // they were read): counted as dropped, and the next delivered message says so.
+  void lost(Channel c, uint32_t n);
   // When take() may next return a job (now if one is due); INT64_MAX when nothing waits.
   int64_t next_due_ms(int64_t now_ms) const;
 

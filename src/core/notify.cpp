@@ -106,6 +106,8 @@ constexpr KnownEvent kEvents[] = {
     {"mqtt_failed", W, false, "MQTT broker not reachable", nullptr},
     {"mqtt_changed", I, false, "MQTT settings changed", nullptr},
     {"mqtt_command_refused", W, false, "MQTT command refused", nullptr},
+    {"mqtt_retained", W, false, "Retained MQTT command", nullptr},
+    {"mqtt_subscribe_failed", W, false, "MQTT commands not subscribed", nullptr},
     {"notify_changed", I, false, "Notification settings changed", nullptr},
 };
 
@@ -592,9 +594,9 @@ bool Queue::take(int64_t now_ms, Job& job) {
 
 Outcome Queue::done(int64_t now_ms, const Job& job, bool ok) {
   const size_t c = static_cast<size_t>(job.channel);
-  if (job.slot >= kCapacity || c >= kChannels) return Outcome::dropped;
+  if (job.slot >= kCapacity || c >= kChannels) return Outcome::stale;
   Entry& e = entries_[job.slot];
-  if (!e.used || e.seq != job.seq || !e.ch[c].in_flight) return Outcome::dropped;  // stale job
+  if (!e.used || e.seq != job.seq || !e.ch[c].in_flight) return Outcome::stale;
   Try& t = e.ch[c];
   t.in_flight = false;
   Outcome out;
@@ -625,6 +627,13 @@ Outcome Queue::done(int64_t now_ms, const Job& job, bool ok) {
   }
   release_if_done(e);
   return out;
+}
+
+void Queue::lost(Channel ch, uint32_t n) {
+  const size_t c = static_cast<size_t>(ch);
+  if (c >= kChannels || n == 0) return;
+  dropped_[c] += n;
+  unreported_[c] += n;
 }
 
 void Queue::cancel(Channel ch) {

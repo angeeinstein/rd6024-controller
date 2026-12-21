@@ -168,6 +168,17 @@ CommandResult parse_command(const char* root, const char* topic, size_t topic_le
   return refuse("Unknown MQTT command.");
 }
 
+CommandResult check_age(const CommandResult& r, int64_t age_ms) {
+  if (!r.ok() || age_ms <= kCommandMaxAgeMs) return r;
+  const CommandKind k = r.command.kind;
+  if (k == CommandKind::output_off || k == CommandKind::stop) return r;
+  CommandResult out = refuse("Ignored a late ", command_name(k),
+                             " command: it waited more than 2 s to run, so it may no longer be "
+                             "meant. Send it again.");
+  out.command = r.command;
+  return out;
+}
+
 Setpoints to_setpoints(const Command& c) {
   Setpoints s;
   switch (c.kind) {

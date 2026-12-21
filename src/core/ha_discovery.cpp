@@ -177,6 +177,40 @@ bool wanted(Entity e, const Options& o) {
   return false;
 }
 
+bool link_gated(Entity e) {
+  switch (e) {
+    case Entity::v:
+    case Entity::i:
+    case Entity::p:
+    case Entity::v_set:
+    case Entity::i_set:
+    case Entity::v_in:
+    case Entity::temp_int:
+    case Entity::temp_ext:
+    case Entity::ah:
+    case Entity::wh:
+    case Entity::output_on:
+    case Entity::cc:
+    case Entity::protection:
+    case Entity::output:
+    case Entity::v_set_cmd:
+    case Entity::i_set_cmd: return true;
+    default: return false;
+  }
+}
+
+Plan plan(Entity e, const Device& d, const Options& o, char* out, size_t size) {
+  Plan p;
+  if (out != nullptr && size > 0) out[0] = '\0';
+  if (!wanted(e, o)) {
+    p.action = Action::remove;
+    return p;
+  }
+  p.len = config_payload(e, d, o, out, size);
+  p.action = p.len > 0 ? Action::publish : Action::skip;
+  return p;
+}
+
 bool default_device_name(const char* device_id, char* out, size_t size) {
   if (out == nullptr || size == 0) return false;
   out[0] = '\0';
@@ -286,7 +320,22 @@ size_t config_payload(Entity e, const Device& d, const Options& o, char* out, si
   }
   if (df.icon != nullptr) w.str("icon", df.icon);
   if (df.diagnostic) w.str("entity_category", "diagnostic");
-  w.str("availability_topic", avail_topic);
+  if (link_gated(e)) {
+    // Available while the controller is online AND the supply answers: a stale reading (link
+    // stale, lost, local or none) shows as unavailable, not as a current value.
+    char state_t[mqtt::kTopicBuf];
+    if (!mqtt::topic(o.root, Topic::state, state_t, sizeof state_t)) return 0;
+    w.begin_array("availability");
+    w.begin_object().str("topic", avail_topic).end();
+    w.begin_object()
+        .str("topic", state_t)
+        .str("value_template", "{{ 'online' if value_json.link == 'ok' else 'offline' }}")
+        .end();
+    w.end();
+    w.str("availability_mode", "all");
+  } else {
+    w.str("availability_topic", avail_topic);
+  }
 
   w.begin_object("device");
   w.begin_array("identifiers").str(nullptr, node).end();

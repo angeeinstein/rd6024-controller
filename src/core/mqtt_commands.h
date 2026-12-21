@@ -64,6 +64,14 @@ constexpr size_t kCommandPayloadMax = 24;
 CommandResult parse_command(const char* root, const char* topic, size_t topic_len,
                             const void* payload, size_t len, bool retained, bool commands_on);
 
+// A command that waited too long before it could run (the firmware's queue, a busy task) is not
+// run late: output ON, v_set, i_set and stop_release older than kCommandMaxAgeMs are refused with
+// a sentence. output OFF and STOP always run, however old (they only make the supply safer).
+// `age_ms` is the time from arrival to now. An accepted result that is not too old, and every
+// other result, comes back unchanged.
+constexpr int64_t kCommandMaxAgeMs = 2000;
+CommandResult check_age(const CommandResult& r, int64_t age_ms);
+
 // The guard request for output on/off, v_set and i_set; stop and stop_release give an empty one
 // (they are Guard::stop() and release_stop(), not setpoints).
 Setpoints to_setpoints(const Command& c);

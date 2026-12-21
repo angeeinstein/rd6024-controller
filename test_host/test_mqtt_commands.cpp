@@ -168,3 +168,30 @@ TEST(an_accepted_set_passes_the_guard_as_the_web_ui_does) {
   r = cmd("rd6024/1a2b3c/set/v_set", "12");
   CHECK(g.check(Source::manual, to_setpoints(r.command), current).ok());
 }
+
+TEST(late_commands_are_refused_except_off_and_stop) {
+  const char* root = "rd6024/1a2b3c";
+  auto parse = [&](const char* t, const char* p) {
+    return parse_command(root, t, std::strlen(t), p, std::strlen(p), false, true);
+  };
+  const CommandResult on = parse("rd6024/1a2b3c/set/output", "ON");
+  REQUIRE(on.ok());
+  CHECK(check_age(on, 0).ok());
+  CHECK(check_age(on, kCommandMaxAgeMs).ok());
+  const CommandResult late = check_age(on, kCommandMaxAgeMs + 1);
+  CHECK(late.status == CommandStatus::refused);
+  CHECK_EQ(std::string(late.text()),
+           std::string("Ignored a late output ON command: it waited more than 2 s to run, so it may "
+                       "no longer be meant. Send it again."));
+  CHECK(check_age(parse("rd6024/1a2b3c/set/v_set", "12"), 5000).status == CommandStatus::refused);
+  CHECK(check_age(parse("rd6024/1a2b3c/set/i_set", "1"), 5000).status == CommandStatus::refused);
+  CHECK(check_age(parse("rd6024/1a2b3c/set/stop_release", "PRESS"), 5000).status ==
+        CommandStatus::refused);
+  // the safe ones run however late
+  CHECK(check_age(parse("rd6024/1a2b3c/set/output", "OFF"), 60000).ok());
+  CHECK(check_age(parse("rd6024/1a2b3c/set/stop", ""), 60000).ok());
+  // a refusal or not-ours stays as it is
+  const CommandResult bad = parse("rd6024/1a2b3c/set/v_set", "x");
+  CHECK_EQ(std::string(check_age(bad, 60000).text()), std::string(bad.text()));
+  CHECK(check_age(parse("other/x", "1"), 60000).status == CommandStatus::not_ours);
+}

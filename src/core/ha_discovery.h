@@ -97,6 +97,14 @@ struct Options {
 //  - the V set and I set numbers: with commands on and the limits known.
 bool wanted(Entity e, const Options& o);
 
+// Is the entity a reading of the supply (a measurement, a setpoint, the output, the mode, the
+// protection, and the commands that act on them)? Then it is available only while the supply link
+// is ok: its config has a second availability entry on <root>/state ("online" while
+// value_json.link == 'ok') and availability_mode "all", so a stale value never looks current. Not
+// gated: the link itself (link, link_ok), STOP latched (the controller's own state), the charge,
+// the run, the recording, and the STOP and release buttons (STOP always works).
+bool link_gated(Entity e);
+
 // "<prefix>/<component>/rd6024_<device id>/<object>/config". False when it does not fit or the
 // device id is not valid.
 bool config_topic(Entity e, const Device& d, const Options& o, char* out, size_t size);
@@ -104,6 +112,18 @@ bool config_topic(Entity e, const Device& d, const Options& o, char* out, size_t
 // The config JSON. Returns the length, or 0 when it could not be built (no root, a bad device id,
 // or it did not fit).
 size_t config_payload(Entity e, const Device& d, const Options& o, char* out, size_t size);
+
+// What to publish for one entity, decided in one place so a removal can never carry a payload:
+//   publish: `len` bytes of config in out;
+//   remove:  an empty retained message (data nullptr, length 0); out holds "";
+//   skip:    the config could not be built (no root, a bad id, it did not fit): publish nothing,
+//            which leaves the broker's last config as it was.
+enum class Action : uint8_t { publish, remove, skip };
+struct Plan {
+  Action action = Action::skip;
+  size_t len = 0;
+};
+Plan plan(Entity e, const Device& d, const Options& o, char* out, size_t size);
 
 // A digest of everything the configs depend on: when it changes, publish them all again.
 uint32_t discovery_digest(const Device& d, const Options& o);

@@ -343,14 +343,32 @@ TEST(cancel_and_stale_jobs) {
   REQUIRE(q.take(0, j));
   const Channel c = j.channel;
   q.cancel(c);  // the channel was switched off meanwhile
-  CHECK_EQ(q.done(1, j, true), Outcome::dropped);  // stale: ignored
+  CHECK_EQ(q.done(1, j, false), Outcome::stale);  // ignored: no retry, no error to record
+  CHECK_EQ(q.done(1, j, true), Outcome::stale);
   CHECK_EQ(q.counts(c).sent, 0u);
   CHECK_EQ(q.counts(c).dropped, 0u);  // a cancel is not a drop
   CHECK_EQ(q.counts(c).waiting, 0u);
   CHECK_EQ(q.used(), 1u);  // still waiting for the other channel
   Job bad;
   bad.slot = 200;
-  CHECK_EQ(q.done(1, bad, true), Outcome::dropped);
+  CHECK_EQ(q.done(1, bad, true), Outcome::stale);
+}
+
+TEST(events_lost_before_the_queue_are_counted_and_reported) {
+  Queue q;
+  q.lost(Channel::ntfy, 3);
+  q.lost(Channel::ntfy, 0);
+  CHECK_EQ(q.counts(Channel::ntfy).dropped, 3u);
+  CHECK_EQ(q.unreported_drops(Channel::ntfy), 3u);
+  CHECK_EQ(q.counts(Channel::webhook).dropped, 0u);
+  // the next message on that channel carries the count, and a delivery clears it
+  q.push(0, msg(), bit(Channel::ntfy));
+  Job j;
+  REQUIRE(q.take(0, j));
+  CHECK_EQ(j.dropped_before, 3u);
+  CHECK_EQ(q.done(1, j, true), Outcome::delivered);
+  CHECK_EQ(q.unreported_drops(Channel::ntfy), 0u);
+  CHECK_EQ(q.counts(Channel::ntfy).dropped, 3u);
 }
 
 TEST(test_messages_go_first_once) {

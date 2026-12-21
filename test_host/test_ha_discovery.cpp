@@ -99,7 +99,10 @@ TEST(sensor_payload_exact) {
            "{\"name\":\"Output voltage\",\"unique_id\":\"rd6024_1a2b3c_v\","
            "\"state_topic\":\"rd6024/1a2b3c/state\",\"value_template\":\"{{ value_json.v }}\","
            "\"device_class\":\"voltage\",\"state_class\":\"measurement\",\"unit_of_measurement\":\"V\","
-           "\"suggested_display_precision\":2,\"availability_topic\":\"rd6024/1a2b3c/status\","
+           "\"suggested_display_precision\":2,"
+           "\"availability\":[{\"topic\":\"rd6024/1a2b3c/status\"},{\"topic\":\"rd6024/1a2b3c/state\","
+           "\"value_template\":\"{{ 'online' if value_json.link == 'ok' else 'offline' }}\"}],"
+           "\"availability_mode\":\"all\","
            "\"device\":{\"identifiers\":[\"rd6024_1a2b3c\"],\"name\":\"RD6024 (1A2B3C)\","
            "\"manufacturer\":\"Riden\",\"model\":\"RD6024\",\"sw_version\":\"0.1.0\",\"hw_version\":\"1.36\","
            "\"configuration_url\":\"http://192.168.1.50/\"},"
@@ -117,7 +120,10 @@ TEST(number_switch_and_button_payloads_exact) {
            "\"command_topic\":\"rd6024/1a2b3c/set/v_set\",\"qos\":1,"
            "\"state_topic\":\"rd6024/1a2b3c/state\",\"value_template\":\"{{ value_json.v_set }}\","
            "\"device_class\":\"voltage\",\"unit_of_measurement\":\"V\",\"min\":0,\"max\":60,"
-           "\"step\":0.01,\"mode\":\"box\",\"availability_topic\":\"rd6024/1a2b3c/status\","
+           "\"step\":0.01,\"mode\":\"box\","
+           "\"availability\":[{\"topic\":\"rd6024/1a2b3c/status\"},{\"topic\":\"rd6024/1a2b3c/state\","
+           "\"value_template\":\"{{ 'online' if value_json.link == 'ok' else 'offline' }}\"}],"
+           "\"availability_mode\":\"all\","
            "\"device\":{\"identifiers\":[\"rd6024_1a2b3c\"],\"name\":\"RD6024 (1a2b3c)\","
            "\"manufacturer\":\"Riden\",\"model\":\"RD60xx\"},"
            "\"origin\":{\"name\":\"rd6024-controller\","
@@ -128,7 +134,10 @@ TEST(number_switch_and_button_payloads_exact) {
            "\"command_topic\":\"rd6024/1a2b3c/set/output\",\"qos\":1,"
            "\"state_topic\":\"rd6024/1a2b3c/state\",\"value_template\":\"{% if value_json.on is none %}"
            "None{% elif value_json.on %}ON{% else %}OFF{% endif %}\",\"device_class\":\"switch\","
-           "\"payload_on\":\"ON\",\"payload_off\":\"OFF\",\"availability_topic\":\"rd6024/1a2b3c/status\","
+           "\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
+           "\"availability\":[{\"topic\":\"rd6024/1a2b3c/status\"},{\"topic\":\"rd6024/1a2b3c/state\","
+           "\"value_template\":\"{{ 'online' if value_json.link == 'ok' else 'offline' }}\"}],"
+           "\"availability_mode\":\"all\","
            "\"device\":{\"identifiers\":[\"rd6024_1a2b3c\"],\"name\":\"RD6024 (1a2b3c)\","
            "\"manufacturer\":\"Riden\",\"model\":\"RD60xx\"},"
            "\"origin\":{\"name\":\"rd6024-controller\","
@@ -155,7 +164,24 @@ TEST(every_payload_parses_and_has_the_common_keys) {
     REQUIRE(p.ok);
     CHECK_EQ(p.str("name"), std::string(info.name));
     CHECK_EQ(p.str("unique_id"), std::string("rd6024_1a2b3c_") + info.object);
-    CHECK_EQ(p.str("availability_topic"), std::string("rd6024/1a2b3c/status"));
+    if (link_gated(e)) {
+      // the controller online AND the supply link ok
+      CHECK(!p.has("availability_topic"));
+      CHECK_EQ(p.str("availability_mode"), std::string("all"));
+      const int av = p.doc.find(0, "availability");
+      REQUIRE(av >= 0 && p.doc.type(av) == JsonType::array);
+      const int a0 = p.doc.first(av);
+      REQUIRE(a0 >= 0);
+      CHECK_EQ(p.str(a0, "topic"), std::string("rd6024/1a2b3c/status"));
+      const int a1 = p.doc.next(a0, av);
+      REQUIRE(a1 >= 0);
+      CHECK_EQ(p.str(a1, "topic"), std::string("rd6024/1a2b3c/state"));
+      CHECK_EQ(p.str(a1, "value_template"),
+               std::string("{{ 'online' if value_json.link == 'ok' else 'offline' }}"));
+    } else {
+      CHECK_EQ(p.str("availability_topic"), std::string("rd6024/1a2b3c/status"));
+      CHECK(!p.has("availability"));
+    }
     const int dev = p.doc.find(0, "device");
     REQUIRE(dev >= 0);
     const int ids = p.doc.find(dev, "identifiers");
@@ -379,4 +405,48 @@ TEST(birth_message) {
   CHECK_EQ(name, "RD6024 (1a2b3c)");
   CHECK(!default_device_name("a b", name, sizeof name));
   CHECK_EQ(component_name(Component::switch_), "switch");
+}
+
+TEST(which_entities_wait_for_the_supply_link) {
+  // readings and the commands that act on them: unavailable while the link is not ok
+  for (Entity e : {Entity::v, Entity::i, Entity::p, Entity::v_set, Entity::i_set, Entity::v_in,
+                   Entity::temp_int, Entity::temp_ext, Entity::ah, Entity::wh, Entity::output_on,
+                   Entity::cc, Entity::protection, Entity::output, Entity::v_set_cmd,
+                   Entity::i_set_cmd}) {
+    CHECK(link_gated(e));
+  }
+  // the link itself, the controller's own state, the summaries and STOP stay available
+  for (Entity e : {Entity::link, Entity::link_ok, Entity::stop_latched, Entity::charge_phase,
+                   Entity::charge_soc, Entity::charge_remaining, Entity::run_step, Entity::charging,
+                   Entity::recording, Entity::stop, Entity::stop_release}) {
+    CHECK(!link_gated(e));
+  }
+}
+
+TEST(plan_never_publishes_a_payload_for_a_removal) {
+  char buf[kConfigMax];
+  const Device d = device();
+  // commands off: the switch, the numbers and the release are removed with an empty message
+  for (Entity e : {Entity::output, Entity::v_set_cmd, Entity::i_set_cmd, Entity::stop_release}) {
+    std::memset(buf, 'x', sizeof buf);  // what a previous config left in the buffer
+    buf[sizeof buf - 1] = '\0';
+    const Plan p = plan(e, d, options(false), buf, sizeof buf);
+    CHECK(p.action == Action::remove);
+    CHECK_EQ(p.len, 0u);
+    CHECK_EQ(buf, "");
+  }
+  // wanted and built: published with its length
+  Plan p = plan(Entity::stop, d, options(false), buf, sizeof buf);
+  CHECK(p.action == Action::publish);
+  CHECK_EQ(p.len, std::strlen(buf));
+  CHECK(p.len > 0);
+  // wanted but not built (no root, no room): nothing at all, never an empty (removing) message
+  Options none = options(true);
+  none.root = nullptr;
+  p = plan(Entity::v, d, none, buf, sizeof buf);
+  CHECK(p.action == Action::skip);
+  char tiny[64];
+  p = plan(Entity::v, d, options(true), tiny, sizeof tiny);
+  CHECK(p.action == Action::skip);
+  CHECK_EQ(p.len, 0u);
 }
