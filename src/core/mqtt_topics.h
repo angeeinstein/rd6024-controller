@@ -20,6 +20,7 @@
 // Pure: no heap, no I/O.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -66,5 +67,28 @@ bool check_root(const char* root, char* err, size_t err_size, const char* what =
 
 // "<root>/<suffix>" into out. False (and an empty string) when it does not fit.
 bool topic(const char* root, Topic t, char* out, size_t size);
+
+// ---- The broker ------------------------------------------------------------------------------
+// The broker address the owner types: "mqtt://host[:port]" (plain, port 1883 by default) or
+// "mqtts://host[:port]" (TLS, 8883), a trailing "/" allowed. The host is a name or an IPv4
+// address (letters, digits, '.', '-', '_') or an IPv6 address in brackets ("[fd00::1]"). No user
+// name or password in the address (they have their own fields), no path, at most kBrokerMax bytes.
+constexpr size_t kBrokerMax = 128;
+constexpr size_t kBrokerHostMax = 100;
+struct Broker {
+  bool tls = false;
+  std::array<char, kBrokerHostMax + 1> host{};  // without the brackets of an IPv6 address
+  uint16_t port = 0;                            // 1883 or 8883 when the address has none
+};
+// False and a sentence in err when the address cannot work ("The broker address must start with
+// mqtt:// ...").
+bool parse_broker(const char* url, Broker& out, char* err, size_t err_size);
+
+// The user name and the password: at most kUserMax / kPasswordMax bytes, no control characters
+// (both may be empty: no login). False and a sentence otherwise.
+constexpr size_t kUserMax = 64;
+constexpr size_t kPasswordMax = 64;
+bool check_user(const char* user, char* err, size_t err_size);
+bool check_password(const char* password, char* err, size_t err_size);
 
 }  // namespace rdc::mqtt

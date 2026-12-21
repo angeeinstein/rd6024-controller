@@ -131,4 +131,147 @@ bool topic(const char* root, Topic t, char* out, size_t size) {
   return true;
 }
 
+namespace {
+
+void say1(char* err, size_t size, const char* text) {
+  if (err == nullptr || size == 0) return;
+  TextBuf t(err, size);
+  t.s(text);
+}
+
+bool host_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+         c == '-' || c == '_';
+}
+
+bool ipv6_char(char c) {
+  return (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= '0' && c <= '9') || c == ':' ||
+         c == '.';
+}
+
+bool no_controls(const char* s, size_t max) {
+  size_t n = 0;
+  for (; s[n] != '\0'; ++n) {
+    if (n >= max) return false;
+    const unsigned char c = static_cast<unsigned char>(s[n]);
+    if (c < 0x20 || c == 0x7F) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool parse_broker(const char* url, Broker& out, char* err, size_t err_size) {
+  out = Broker{};
+  if (err != nullptr && err_size > 0) err[0] = '\0';
+  if (url == nullptr || url[0] == '\0') {
+    say1(err, err_size, "The broker address is missing, such as mqtt://192.168.1.10.");
+    return false;
+  }
+  const size_t len = std::strlen(url);
+  if (len > kBrokerMax) {
+    say1(err, err_size, "The broker address is longer than 128 characters.");
+    return false;
+  }
+  const char* p = nullptr;
+  if (std::strncmp(url, "mqtt://", 7) == 0) {
+    p = url + 7;
+  } else if (std::strncmp(url, "mqtts://", 8) == 0) {
+    p = url + 8;
+    out.tls = true;
+  } else {
+    say1(err, err_size,
+         "The broker address must start with mqtt:// (plain) or mqtts:// (TLS), such as "
+         "mqtt://192.168.1.10.");
+    return false;
+  }
+  if (std::strchr(p, '@') != nullptr) {
+    say1(err, err_size,
+         "Put the user name and the password in their own fields, not in the broker address.");
+    return false;
+  }
+  // The host: up to ':' or '/', or an IPv6 address in brackets.
+  const char* h = p;
+  const char* h_end = nullptr;
+  const char* rest = nullptr;
+  if (*p == '[') {
+    h = p + 1;
+    const char* close = std::strchr(h, ']');
+    if (close == nullptr || close == h) {
+      say1(err, err_size, "An IPv6 address in the broker address must be in brackets, such as mqtt://[fd00::1].");
+      return false;
+    }
+    for (const char* c = h; c < close; ++c) {
+      if (!ipv6_char(*c)) {
+        say1(err, err_size, "An IPv6 address in the broker address must be in brackets, such as mqtt://[fd00::1].");
+        return false;
+      }
+    }
+    h_end = close;
+    rest = close + 1;
+  } else {
+    const char* c = p;
+    while (*c != '\0' && *c != ':' && *c != '/') ++c;
+    h_end = c;
+    rest = c;
+    if (h_end == h) {
+      say1(err, err_size, "The broker address needs a host name or an IP address after the //.");
+      return false;
+    }
+    for (const char* k = h; k < h_end; ++k) {
+      if (!host_char(*k)) {
+        say1(err, err_size,
+             "The broker's host name may only have letters, digits, dots, - and _ (no spaces).");
+        return false;
+      }
+    }
+  }
+  const size_t hn = static_cast<size_t>(h_end - h);
+  if (hn > kBrokerHostMax) {
+    say1(err, err_size, "The broker's host name is longer than 100 characters.");
+    return false;
+  }
+  std::memcpy(out.host.data(), h, hn);
+  out.host[hn] = '\0';
+  out.port = out.tls ? 8883 : 1883;
+  if (*rest == ':') {
+    ++rest;
+    uint32_t port = 0;
+    size_t digits = 0;
+    while (*rest >= '0' && *rest <= '9') {
+      if (digits == 0 && *rest == '0') digits = 6;  // no leading zero: refused below
+      port = port * 10 + static_cast<uint32_t>(*rest - '0');
+      ++rest;
+      if (++digits > 5) break;
+    }
+    if (digits == 0 || digits > 5 || port == 0 || port > 65535 || (*rest != '\0' && *rest != '/')) {
+      out = Broker{};
+      say1(err, err_size, "The broker port must be a number from 1 to 65535, such as mqtt://192.168.1.10:1883.");
+      return false;
+    }
+    out.port = static_cast<uint16_t>(port);
+  }
+  if (*rest == '/') ++rest;
+  if (*rest != '\0') {
+    out = Broker{};
+    say1(err, err_size, "The broker address must end after the host name and the port: no path.");
+    return false;
+  }
+  return true;
+}
+
+bool check_user(const char* user, char* err, size_t err_size) {
+  if (err != nullptr && err_size > 0) err[0] = '\0';
+  if (user == nullptr || no_controls(user, kUserMax)) return true;
+  say1(err, err_size, "The MQTT user name may have at most 64 characters and no control characters.");
+  return false;
+}
+
+bool check_password(const char* password, char* err, size_t err_size) {
+  if (err != nullptr && err_size > 0) err[0] = '\0';
+  if (password == nullptr || no_controls(password, kPasswordMax)) return true;
+  say1(err, err_size, "The MQTT password may have at most 64 characters and no control characters.");
+  return false;
+}
+
 }  // namespace rdc::mqtt

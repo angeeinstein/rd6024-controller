@@ -88,7 +88,25 @@ constexpr KnownEvent kEvents[] = {
     {"button_stuck", A, false, "Button stuck", nullptr},
     {"programs_damaged", W, false, "Program library damaged", nullptr},
     {"batteries_damaged", W, false, "Battery library damaged", nullptr},
+    {"boot", I, false, "Controller started", nullptr},
+    {"default_credentials", W, false, "Default PIN or password", nullptr},
+    {"fs_failed", W, false, "File system not mounted", nullptr},
+    {"time_synced", I, false, "Clock set", nullptr},
+    {"wifi_connected", I, false, "Wi-Fi connected", nullptr},
+    {"wifi_disconnected", W, false, "Wi-Fi disconnected", nullptr},
+    {"wifi_failed", A, false, "Wi-Fi failed", nullptr},
+    // instrument interfaces
+    {"interfaces_changed", I, false, "Interfaces changed", nullptr},
+    {"remote_connected", I, false, "Interface client connected", nullptr},
+    {"remote_disconnected", I, false, "Interface client disconnected", nullptr},
+    {"remote_refused", W, false, "Interface client refused", nullptr},
+    // MQTT and notifications
+    {"mqtt_connected", I, false, "MQTT connected", nullptr},
+    {"mqtt_disconnected", W, false, "MQTT connection lost", nullptr},
+    {"mqtt_failed", W, false, "MQTT broker not reachable", nullptr},
+    {"mqtt_changed", I, false, "MQTT settings changed", nullptr},
     {"mqtt_command_refused", W, false, "MQTT command refused", nullptr},
+    {"notify_changed", I, false, "Notification settings changed", nullptr},
 };
 
 const char* level_tag(EventLevel l) {

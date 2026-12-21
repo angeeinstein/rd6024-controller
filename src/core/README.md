@@ -77,7 +77,7 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `netmask` | The allowed-clients list: IPv4 addresses and CIDR networks, at most 8 |
 | `json_writer` | Builds JSON in a caller's buffer (no heap): escaping, U+FFFD for bad UTF-8, rounded numbers, null for missing values |
 | `sha256` | SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104), for the webhook signature |
-| `mqtt_topics` | The MQTT topic tree, the default root and client id, the root rules |
+| `mqtt_topics` | The MQTT topic tree, the default root and client id, the root rules, the broker address, user name and password rules |
 | `mqtt_payloads` | The MQTT payloads (state, charge, run, recording, event) and when each is due (`PublishTimer`) |
 | `mqtt_commands` | An incoming `set/...` message as a typed request or a refusal with a sentence |
 | `ha_discovery` | Home Assistant discovery: every entity's config topic and payload, what is published, the digest |
