@@ -11,6 +11,7 @@ import { sendStop } from '../store/live';
 import { navigate, useRoute } from '../store/route';
 import { setTheme, useTheme } from '../store/theme';
 import { lockAdmin, unlockAdmin } from './dialogs';
+import { openHelp } from './HelpButton';
 import { Modal } from './Modal';
 import { openOverlay, toast } from './overlay-store';
 import { defaultsInUse, useSecurity } from './security';
@@ -372,6 +373,9 @@ function QuickMenu() {
           <button role="menuitem" onClick={item(() => navigate({ tab: 'settings', page: 'device' }))}>
             <Icon name="chip" /> Device and firmware
           </button>
+          <button role="menuitem" onClick={item(() => openHelp('overview'))} data-testid="menu-help">
+            <Icon name="help" /> Help: getting started
+          </button>
           <div className="mdiv" />
           <button role="menuitem" onClick={item(() => location.reload())}>
             <Icon name="refresh" /> Reload the page
@@ -404,7 +408,7 @@ function EventsSheet({ close }: { close: () => void }) {
   for (const e of [...(older ?? []), ...events]) all.set(e.id, e);
   const list = [...all.values()].sort((a, b) => b.id - a.id);
   return (
-    <Modal title="Recent events" close={close} wide testId="events-sheet">
+    <Modal title="Recent events" close={close} wide help="overview" testId="events-sheet">
       {list.length ? list.map((e) => <EventRow key={e.id} e={e} />) : <p className="muted">No events yet.</p>}
     </Modal>
   );

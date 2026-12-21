@@ -266,6 +266,7 @@ function AddDialog({ close, preset, saved }: { close: Close; preset?: ScanResult
       title="Add a network"
       close={close}
       form
+      help="settings-wifi"
       testId="wifi-add-dialog"
       footer={
         <>
