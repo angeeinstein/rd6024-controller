@@ -1,0 +1,4 @@
+# TinyUSB for the S3's native USB as a CDC-ACM serial port. Pinned on purpose.
+dependencies:
+  idf: ">=5.2.1"
+  espressif/esp_tinyusb: "==1.4.4"

@@ -24,8 +24,8 @@ the same script also runs over Wi-Fi.
 - **Python 3.9 or newer** and pyserial: `py -m pip install pyserial` (Windows) or
   `pip install pyserial`.
 - A **micro USB cable**. The supply has a CH340 USB-serial chip; Windows may need its driver.
-- For part B: a **USB-TTL adapter with 3.3 V logic** (CP2102, CH340, FT232 …), some jumper wires,
-  and a multimeter.
+- For part B: a **USB-TTL adapter with 3.3 V logic** (CP2102, CH340, FT232 …), **or the ESP32-S3
+  board with the bridge firmware** (below), some jumper wires, and a multimeter.
 - **Nothing connected to the supply's output** for the whole phase, except in the optional
   battery check.
 
@@ -151,6 +151,38 @@ If you can, also note how much current the 5 V pin may supply (a regulator marki
 connector helps). The ESP32-S3 with Wi-Fi draws peaks of 300–500 mA.
 
 **A TX line idling at 5 V would need a level shifter for the ESP32.**
+
+### The ESP32-S3 as the adapter (if you have no USB-TTL adapter)
+
+`tools/esp32_bridge` is a small firmware that makes the ESP32-S3 board a USB-TTL adapter. The
+board's native **USB** port becomes a serial port on the PC (in Device Manager: "USB Serial
+Device (COMx)"). Everything the PC sends goes out on GPIO17, everything that arrives on GPIO18
+comes back, at the baud rate the PC opens the port with. `rd_probe.py` works through it unchanged.
+It uses the same pins as the controller firmware, so the wiring can stay.
+
+Flash it once, over the board's **UART** port, so the native USB port stays free for the bridge
+(PowerShell, in the project folder):
+
+```powershell
+cd tools\esp32_bridge
+pio run -t upload --upload-port COM7
+```
+
+`COM7` is the UART port's number in Device Manager. Then plug a second cable into the board's
+**USB** port: that is the port for `rd_probe.py` (`--port COM8`, the new "USB Serial Device").
+The board's log on the UART port (115200 baud) shows the baud rate the PC set and how many bytes
+went each way, which helps when nothing answers.
+
+Wiring for B2 and B3: **GPIO17 to the supply's RX, GPIO18 to the supply's TX, GND to GND**. For B4
+(listen only): **GPIO18 and GND only**.
+
+**First do B1 and measure the supply's TX pin.** The ESP32-S3's pins take at most 3.3 V: a TX that
+idles at 5 V would damage it and needs a level shifter first. **Never connect the board's 5 V or
+3.3 V pin to the supply.**
+
+The bridge adds about 1 ms of USB delay to each answer, so `speed` through it reads a little
+slower than the supply really is; the controller firmware talks to the UART directly and does not
+have that delay.
 
 ### B2. TTL mode
 
