@@ -2106,7 +2106,8 @@ input[aria-invalid='true'] {
   display: inline-flex;
   align-items: center;
 }
-.banner.recbar .lr-main {
+.banner.recbar .lr-main,
+.banner.remotebar .lr-main {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2115,9 +2116,12 @@ input[aria-invalid='true'] {
   margin: 0 0 8px;
 }
 
-/* a recording's chip, line and figures while not current: greyed, as stale values */
+/* a recording's or the remote clients' chip and line, and figures, while not current: greyed,
+   as stale values */
 .pill.rec.stale,
 .banner.recbar.stale,
+.pill.remote.stale,
+.banner.remotebar.stale,
 .ao-stale .rec-figures b {
   opacity: 0.5;
   filter: grayscale(1);

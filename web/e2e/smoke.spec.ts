@@ -87,7 +87,7 @@ for (const theme of THEMES) {
       await shot(page, `${size.name}-${theme}-files`);
 
       await tab(page, 'settings').click();
-      for (const p of ['supply', 'limits', 'wifi', 'device', 'appearance']) {
+      for (const p of ['supply', 'limits', 'wifi', 'interfaces', 'device', 'appearance']) {
         if (size.name === 'phone') {
           await page.goto('/settings');
           await page.getByTestId(`snav-${p}`).click();

@@ -638,3 +638,25 @@ TEST(refresh_reads_one_group_ahead_of_the_rotation) {
     t.s.on_result(tx, Result::ok, t.now);
   }
 }
+
+TEST(a_writes_tag_comes_back_with_it_through_retries_and_coalescing) {
+  Started t;
+  t.run(1000);
+  const uint16_t v = 100;
+  t.s.queue_write(8, &v, 1, 7);
+  PollTx tx = next_write(t);
+  CHECK_EQ(tx.tag, 7u);
+  CHECK_EQ(t.s.on_result(tx, Result::timeout, t.now), TxOutcome::retry);
+  tx = next_write(t);
+  CHECK_EQ(tx.tag, 7u);  // the retry still names its writer
+  t.s.on_result(tx, Result::ok, t.now);
+  const uint16_t a = 1, b = 2;
+  t.s.queue_write(9, &a, 1, 3);
+  t.s.queue_write(9, &b, 1, 4);  // coalesced: the newest values, the newest writer
+  tx = next_write(t);
+  CHECK_EQ(tx.values[0], 2);
+  CHECK_EQ(tx.tag, 4u);
+  t.s.on_result(tx, Result::ok, t.now);
+  t.s.queue_write(18, 0);  // no tag
+  CHECK_EQ(next_write(t).tag, 0u);
+}

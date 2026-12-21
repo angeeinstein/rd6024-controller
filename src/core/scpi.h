@@ -1,0 +1,208 @@
+// SCPI for the instrument interfaces (docs/spec/instruments.md "SCPI"): the parser, the command
+// table, the error queue and the IEEE 488.2 status registers, for one client.
+//
+//   rdc::scpi::Session s(supply);        // supply: a RemoteSupply (the firmware, or a fake)
+//   s.set_mode(RemoteMode::control);
+//   s.feed(bytes, n);                    // as they arrive (raw socket), or a VXI-11 device_write
+//   s.end_of_message();                  // VXI-11 only: the END flag ends a line too
+//   s.process(now_ms);                   // runs complete lines; call it again while busy()
+//   send(s.output(), s.output_len()); s.consume(s.output_len());
+//
+// Parsing (SCPI-99 / IEEE 488.2, as far as these commands need it):
+//  - A line (program message) ends at '\n'; a '\r' before it is ignored. At most kMaxLine bytes;
+//    a longer line is dropped with -363.
+//  - Several commands on a line are separated by ';'. A header without a leading ':' after a ';'
+//    is first tried below the path of the previous command ("SOUR:VOLT 5;CURR 1" sets
+//    SOUR:CURR), then from the root ("VOLT:PROT 50;CURR 2" sets CURR): lenient, so scripts that
+//    never learned the path rule work too. Common commands (*...) do not change the path.
+//  - Keywords in short or long form, any case; optional nodes may be left out; a numeric suffix 1
+//    is accepted on every keyword ("OUTP1", "SOUR1:VOLT").
+//  - Numbers with the suffixes V, MV, A, MA, W, MW (MA is milliampere here), and MIN, MAX, DEF.
+//    Booleans: ON, OFF, or a number (rounded; not 0 = ON).
+//  - The answers of all queries on a line come as one line, separated by ';', ended by '\n'.
+//
+// Missing or stale readings answer 9.91E+37 (SCPI's "not a number"), never 0 and never the last
+// value. A query whose answer is not a number (OUTP:MODE?, SYST:DATE?, *IDN? before the supply
+// answered) fails instead: no answer, -240 in the error queue.
+//
+// Writes go through the RemoteSupply's typed requests only (the guard decides). In read mode they
+// are refused with -203, except *RST, OUTP OFF and SYST:STOP. Those three never wait: while a
+// *OPC? or *WAI holds the input, they run at once (STOP once; output off and *RST again in their
+// place, quietly the first time). *RST refuses with -221 while a charge or a run owns the output.
+//
+// Pure: no clock reads, no heap, no I/O. Not thread-safe.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+#include "remote.h"
+
+namespace rdc {
+namespace scpi {
+
+constexpr size_t kMaxLine = 256;          // bytes per line, without the '\n'
+constexpr size_t kInputMax = 512;         // bytes waiting to be executed
+constexpr size_t kOutputMax = 1024;       // answer bytes waiting to be sent or read
+constexpr size_t kErrorQueueSize = 16;    // the last one becomes -350 on overflow
+constexpr size_t kErrorTextLen = 128;     // per entry: "<description>; <the controller's sentence>"
+constexpr int64_t kOpcTimeoutMs = 10000;  // *OPC?, *WAI: wait at most this long for the writes
+constexpr const char* kNotANumber = "9.91E+37";
+
+// Error codes (SCPI-99 chapter 21) used here.
+enum Code : int16_t {
+  kNoError = 0,
+  kSyntaxError = -102,
+  kDataTypeError = -104,
+  kParameterNotAllowed = -108,
+  kMissingParameter = -109,
+  kUndefinedHeader = -113,
+  kInvalidSuffix = -131,
+  kCommandProtected = -203,
+  kSettingsConflict = -221,
+  kDataOutOfRange = -222,
+  kIllegalParameterValue = -224,
+  kHardwareError = -240,
+  kQueueOverflow = -350,
+  kInputBufferOverrun = -363,
+  kQueryInterrupted = -410,
+};
+// The standard description ("Data out of range").
+const char* code_description(int16_t code);
+
+// IEEE 488.2 Standard Event Status Register bits.
+enum EsrBit : uint8_t {
+  kEsrOpc = 0x01,  // operation complete (*OPC)
+  kEsrQye = 0x04,  // query error (-400 .. -499)
+  kEsrDde = 0x08,  // device-dependent error (-300 .. -399)
+  kEsrExe = 0x10,  // execution error (-200 .. -299)
+  kEsrCme = 0x20,  // command error (-100 .. -199)
+  kEsrPon = 0x80,  // power on (set when the session starts)
+};
+// Status byte bits.
+enum StbBit : uint8_t {
+  kStbEav = 0x04,  // error queue not empty
+  kStbMav = 0x10,  // message available (output waiting)
+  kStbEsb = 0x20,  // ESR & ESE != 0
+  kStbRqs = 0x40,  // (STB & SRE) != 0, the summary bit
+};
+
+struct ErrorEntry {
+  int16_t code = 0;
+  std::array<char, kErrorTextLen> text{};  // without the quotes
+};
+
+class ErrorQueue {
+ public:
+  // Adds an error. When the queue is full, the newest entry is replaced by -350 (SCPI-99 21.8.2).
+  void push(int16_t code, const char* detail);
+  // The oldest error; {0, "No error"} when empty.
+  ErrorEntry pop();
+  size_t size() const { return count_; }
+  void clear() { count_ = 0; }
+
+ private:
+  std::array<ErrorEntry, kErrorQueueSize> q_{};
+  size_t head_ = 0;
+  size_t count_ = 0;
+};
+
+class Session {
+ public:
+  explicit Session(RemoteSupply& supply);
+
+  void set_mode(RemoteMode m) { mode_ = m; }
+  RemoteMode mode() const { return mode_; }
+
+  // Adds received bytes. Returns how many were taken: fewer than len when the input is full (the
+  // caller keeps the rest and stops reading, so TCP holds the client back).
+  size_t feed(const char* data, size_t len);
+  // VXI-11's END: the data so far is a complete line even without '\n'.
+  void end_of_message();
+  // Runs every complete line, unless a *OPC? or *WAI waits; checks the waits and reports write
+  // failures. Call it after feed() and every 100 ms or so.
+  void process(int64_t now_ms);
+  // True while a *OPC? or *WAI waits for the writes before it.
+  bool busy() const { return wait_ != Wait::none; }
+  // Bytes in the input that are not executed yet.
+  size_t input_len() const { return in_len_; }
+
+  const char* output() const { return out_.data(); }
+  size_t output_len() const { return out_len_; }
+  void consume(size_t n);
+
+  // VXI-11: the last line had a query and every query on it failed (nothing in the output for it).
+  // Cleared by the next line, and by clear_failed_query().
+  bool failed_query() const { return failed_query_; }
+  void clear_failed_query() { failed_query_ = false; }
+
+  // *STB? as it would answer now (MAV from the output).
+  uint8_t status_byte() const;
+  // VXI-11 device_clear: drops the input, the output and a wait; the status registers stay.
+  void device_clear();
+  // A new client (a new VXI-11 link): everything as after construction, the mode stays.
+  void reset();
+
+  // Errors since the session started (for the API's "errors").
+  uint32_t errors_total() const { return errors_total_; }
+  const ErrorQueue& errors() const { return errq_; }
+
+ private:
+  enum class Wait : uint8_t { none, opc_query, wai };
+
+  void run_line(int64_t now_ms);
+  // While a wait holds the input: runs SYST:STOP, OUTP OFF and *RST of the waiting line and of
+  // the complete lines received since, at once (instruments.md: they never wait).
+  void run_urgent(int64_t now_ms);
+  void urgent_units(char* buf, size_t len, int64_t now_ms);
+  void exec_unit(const char* text, size_t len, int64_t now_ms);
+  void error(int16_t code, const char* detail = nullptr);
+  void answer(const char* text);
+  void finish_line();
+  void check_failures();
+  void wrote(const RemoteResult& r);
+
+  RemoteSupply& supply_;
+  RemoteMode mode_ = RemoteMode::off;
+
+  std::array<char, kInputMax> in_{};
+  size_t in_len_ = 0;
+  bool discarding_ = false;  // a line longer than kMaxLine: drop until its '\n'
+
+  // The line being executed (kept while a wait holds it).
+  std::array<char, kMaxLine + 1> line_{};
+  size_t line_len_ = 0;
+  size_t line_pos_ = 0;
+  bool line_active_ = false;
+  // The current path: the mnemonics before the last one of the previous header.
+  std::array<char, 64> path_{};
+  // The answers of the line so far.
+  std::array<char, kOutputMax> resp_{};
+  size_t resp_len_ = 0;
+  bool resp_any_ = false;
+  bool line_had_query_ = false;
+  bool failed_query_ = false;
+
+  std::array<char, kOutputMax> out_{};
+  size_t out_len_ = 0;
+
+  Wait wait_ = Wait::none;
+  int64_t wait_deadline_ms_ = 0;
+  bool urgent_line_done_ = false;  // the waiting line's rest was scanned
+  size_t urgent_in_pos_ = 0;       // the input up to here was scanned
+  bool quiet_ = false;
+  bool opc_armed_ = false;  // *OPC: set ESR bit 0 once the writes are settled
+
+  uint8_t esr_ = kEsrPon;
+  uint8_t ese_ = 0;
+  uint8_t sre_ = 0;
+  ErrorQueue errq_;
+  uint32_t errors_total_ = 0;
+
+  uint32_t failures_seen_ = 0;
+  bool unsettled_write_ = false;  // this session wrote, and the writes are not settled yet
+};
+
+}  // namespace scpi
+}  // namespace rdc

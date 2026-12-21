@@ -62,7 +62,7 @@ int64_t PollScheduler::status_period_ms() const {
 // Writes and STOP
 // ------------------------------------------------------------------------------------------
 
-QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, size_t count) {
+QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, size_t count, uint32_t tag) {
   if (values == nullptr || count == 0 || count > kMaxWriteRegs) return QueueResult::refused;
   if (touches_never_write(start, count)) return QueueResult::refused;
   if (local_) return QueueResult::refused;
@@ -71,6 +71,7 @@ QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, s
     if (tail.start == start && tail.count == count) {
       for (size_t k = 0; k < count; ++k) tail.values[k] = values[k];
       tail.attempts = 0;
+      tail.tag = tag;  // the newest writer's values go out: its failure, if it fails
       return QueueResult::coalesced;
     }
   }
@@ -80,6 +81,7 @@ QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, s
   Entry& e = at(size_);
   e.start = start;
   e.count = static_cast<uint16_t>(count);
+  e.tag = tag;
   for (size_t k = 0; k < count; ++k) e.values[k] = values[k];
   e.attempts = 0;
   ++size_;
@@ -206,6 +208,7 @@ PollTx PollScheduler::next(int64_t now_ms) {
     tx.count = in_flight_entry_.count;
     tx.values = in_flight_entry_.values;
     tx.seq = in_flight_seq_;
+    tx.tag = in_flight_entry_.tag;
     return tx;
   }
 

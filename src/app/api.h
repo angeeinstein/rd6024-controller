@@ -34,6 +34,10 @@ extern const httpd_uri_t API_RUN_ROUTES[API_RUN_ROUTE_COUNT];
 // Recording: the recordings, their data, CSV, markers and parts, the long history (api_rec.cpp).
 #define API_REC_ROUTE_COUNT 8
 extern const httpd_uri_t API_REC_ROUTES[API_REC_ROUTE_COUNT];
+// Instrument interfaces: GET/PUT /api/interfaces (api_instruments.cpp).
+#define API_INSTRUMENTS_ROUTE_COUNT 2
+extern const httpd_uri_t API_INSTRUMENTS_ROUTES[API_INSTRUMENTS_ROUTE_COUNT];
+
 // The recording API's workers (control, downloads): started at boot.
 bool api_rec_start(void);
 

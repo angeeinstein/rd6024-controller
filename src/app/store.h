@@ -28,6 +28,7 @@
 // | charger   | session      | blob: StoredBlob v1 (charge_store.cpp): version, size, CRC-32, then rdc::SessionState (core/charger.h) and rdc::SessionMeta v1 (core/charge_session.h), each with its own version and size | the charge session for the resume after a reboot: the engine state, wall time of the save (Unix ms), battery id and name, the request's options, the summary tracker, M0 OVP/OCP before the session | no session to resume | next |
 // | auto      | run          | blob: Blob<AutoMarker> v1 (auto_store.cpp): version, size, CRC-32, then rdc::AutoMarker v1 (core/automation_session.h): version, size, kind, name, start (Unix ms) | a program or constant power owns the output; at boot it is refused and the output switched off | no run was in progress | next |
 // | auto      | auto_off     | blob: Blob<AutoOffSaved> v1 (auto_store.cpp): version, size, CRC-32, then rdc::AutoOffSaved v1 (core/auto_off.h): version, size, state, the conditions, on-since and save time (Unix ms), Ah, Wh, missed ms, the setpoints and last V and I | the armed auto-off watcher, re-armed after a reboot only when the output is still on with the same setpoints (D15) | nothing armed | next |
+// | remote    | cfg          | blob: CfgBlob v1 (instruments.cpp), 56 bytes: version, size, CRC-32, then the modes of SCPI, Modbus TCP and the RTU bridge (0 off, 1 read, 2 control), VXI-11 on (0/1), the allow list (count, prefixes, host-order IPv4 addresses, up to 8) | the instrument interfaces' settings (docs/spec/instruments.md) | every interface off, VXI-11 on, any client | next |
 // | limits    | v_max_mv     | (retired, never reuse) was u32 mV; too coarse                          | -                     | -     |
 // | limits    | i_max_ma     | (retired, never reuse) was u32 mA; too coarse for 0.1 mA models        | -                     | -     |
 // | limits    | v_max_uv     | u32, µV (0 = none)   | user voltage limit                            | the model's rating    | 0.1.0 |
@@ -46,6 +47,8 @@
 // while a fired auto-off's off is unconfirmed (a reboot then switches the output off again), and
 // erased when it is disarmed or its off is confirmed.
 //
+// "remote/cfg" is written by PUT /api/interfaces (httpd task) as one blob; one of another version
+// or size, or with a wrong CRC, leaves every interface off.
 // Namespaces reserved for later: "bench".
 
 #include <stdbool.h>

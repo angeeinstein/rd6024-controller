@@ -33,6 +33,8 @@ const PATHS = {
   play: 'M7 4l13 8-13 8z',
   fullscreen: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   check: 'M5 12l5 5 9-10',
+  plug: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
   up: 'M12 19V5M6 11l6-6 6 6',
   down: 'M12 5v14M6 13l6 6 6-6',
 } as const;

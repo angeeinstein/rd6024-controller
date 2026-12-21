@@ -6,6 +6,14 @@ turns that section into its notes.
 ## [Unreleased]
 
 ### Added
+- Instrument interfaces (phase 6, `docs/spec/instruments.md`), all off until switched on with the
+  admin PIN (`GET`/`PUT /api/interfaces`): SCPI over a raw socket (port 5025) and VXI-11
+  (portmapper 111, core channel 9009) for PyVISA, lxi-tools and LabVIEW; Modbus TCP (502) with the
+  Riden register map; an RTU bridge (8899) for programs that only know a serial port. Each can be
+  read only or in control; an allow list limits the clients. Every write goes through the same
+  guard as the web UI, and the calibration and system registers can never be written. mDNS
+  announces SCPI while it is on; `remote_connected`, `remote_disconnected`, `remote_refused` and
+  `interfaces_changed` events; `state.remote.clients`.
 - Recording in the firmware: named recordings on the controller's flash, started by hand
   (`/api/recordings/start`) or with a charge (on by default: voltage, current, power and the probe
   every 10 s) or a run (`record`, off by default). A recording goes on after a restart of the

@@ -13,6 +13,7 @@
 //   7. admin               PIN
 //   8. Wi-Fi               AP always on, saved networks, mDNS, SNTP
 //   9. web server          UI, REST API, /ws
+//   9b. instruments        SCPI, VXI-11, Modbus TCP, the RTU bridge (all off unless switched on)
 //  10. ota_mark_valid()    LAST: reaching it is the "this firmware works" signal for rollback.
 // Every step from 2 on warns and continues when its hardware is missing (no supply, no LED, no
 // Wi-Fi): a missing peripheral must never look like a bad update and roll a good image back.
@@ -27,6 +28,7 @@
 #include "app/device_id.h"
 #include "app/fs.h"
 #include "app/health.h"
+#include "app/instruments.h"
 #include "app/led.h"
 #include "app/mem.h"
 #include "app/ota.h"
@@ -181,6 +183,12 @@ extern "C" void app_main(void) {
         printf("main: web server failed to start -- continuing\n");
     }
     health_mark("web");
+
+    // 9b. Instrument interfaces: they open only the ports switched on in Settings › Interfaces.
+    if (!instruments_start()) {
+        printf("main: instrument interfaces not started -- continuing without them\n");
+    }
+    health_mark("instruments");
 
     char text[96];
     snprintf(text, sizeof(text), "Controller started (v%s, reset reason: %s, boot %lu).",

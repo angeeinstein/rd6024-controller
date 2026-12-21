@@ -68,6 +68,7 @@ struct PollTx {
   uint16_t count = 0;               // registers to read or write
   std::array<uint16_t, kMaxWriteRegs> values{};  // for writes and STOP (STOP: register 18 = 0)
   uint32_t seq = 0;                 // identifies a write for on_result()
+  uint32_t tag = 0;                 // the writer's tag from queue_write() (0: none)
 
   bool none() const { return kind == PollKind::none; }
   // Writes of one register use function 6, longer ones function 16.
@@ -109,7 +110,9 @@ class PollScheduler {
   void set_status_hz(float hz);
   const SchedulerConfig& config() const { return config_; }
 
-  QueueResult queue_write(uint16_t start, const uint16_t* values, size_t count);
+  // `tag` names the writer (the firmware: an instrument-interface client), so a failure can be
+  // reported to it alone; it comes back in the write's PollTx. A coalesced write takes the newest tag.
+  QueueResult queue_write(uint16_t start, const uint16_t* values, size_t count, uint32_t tag = 0);
   QueueResult queue_write(uint16_t reg, uint16_t value) { return queue_write(reg, &value, 1); }
   // STOP: output off ahead of everything else. Drops every queued write (they belong to what
   // STOP aborts). Works in every state.
@@ -164,6 +167,7 @@ class PollScheduler {
     uint16_t count = 0;
     std::array<uint16_t, kMaxWriteRegs> values{};
     uint8_t attempts = 0;
+    uint32_t tag = 0;
   };
 
   Entry& at(size_t k) { return queue_[(head_ + k) % kWriteQueueSize]; }
