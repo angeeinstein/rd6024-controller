@@ -1,0 +1,85 @@
+/* Settings › MQTT and Settings › Notifications (MqttPage.tsx, NotifyPage.tsx): loaded with the pages. */
+.mq-on {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 10px 0 6px;
+}
+.mq-topics {
+  list-style: none;
+  margin: 10px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mq-topics li {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  align-items: center;
+}
+.mq-topics code,
+.nt-card code {
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+textarea.mono {
+  font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+}
+.nt-result {
+  margin: 6px 0;
+  font-size: 13px;
+}
+.nt-result.ok {
+  color: var(--ok);
+}
+.nt-result.bad {
+  color: var(--bad);
+}
+.nt-group {
+  margin: 14px 0 4px;
+}
+.nt-group h3 {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 0 0 6px;
+}
+.nt-events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 4px 14px;
+}
+.nt-events label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13.5px;
+  cursor: pointer;
+  min-width: 0;
+}
+.nt-events label > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nt-events input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.nt-events .changed {
+  font-weight: 600;
+}

@@ -5,7 +5,7 @@ import { create } from 'zustand';
 export const TABS = ['control', 'battery', 'automation', 'files', 'settings'] as const;
 export type Tab = (typeof TABS)[number];
 
-export const SETTINGS_PAGES = ['supply', 'limits', 'wifi', 'interfaces', 'device', 'appearance'] as const;
+export const SETTINGS_PAGES = ['supply', 'limits', 'wifi', 'interfaces', 'mqtt', 'notifications', 'device', 'appearance'] as const;
 export type SettingsPage = (typeof SETTINGS_PAGES)[number];
 
 export interface Route {

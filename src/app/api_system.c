@@ -16,8 +16,11 @@
 #include "esp_psram.h"
 #include "health.h"
 #include "http_util.h"
+#include "instruments.h"
 #include "led.h"
 #include "mem.h"
+#include "mqtt_service.h"
+#include "notifier.h"
 #include "ota.h"
 #include "ota_github.h"
 #include "psu_service.h"
@@ -211,6 +214,20 @@ static esp_err_t handler_config_get(httpd_req_t *req) {
     } else {
         cJSON_AddNullToObject(o, "psu");
     }
+    // The instrument interfaces, MQTT and the notifications, as their PUTs take them. No secrets:
+    // the MQTT password and certificate, the ntfy token and the webhook secret are not in a backup.
+    const struct {
+        const char *key;
+        cJSON *(*fn)(void);
+    } parts[] = {{"interfaces", instruments_backup_json}, {"mqtt", mqtt_backup_json}, {"notify", notifier_backup_json}};
+    for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) {
+        cJSON *p = parts[k].fn();
+        if (p != NULL) {
+            cJSON_AddItemToObject(o, parts[k].key, p);
+        } else {
+            cJSON_AddNullToObject(o, parts[k].key);
+        }
+    }
     return http_send_cjson(req, 200, o);
 }
 
@@ -230,7 +247,7 @@ static esp_err_t handler_config_put(httpd_req_t *req) {
     // Saved networks are not restored: the backup has no passwords.
     const cJSON *psu = cJSON_GetObjectItemCaseSensitive(o, "psu");
     int status = 200;
-    char err[128] = "";
+    char err[200] = "";
     if (cJSON_IsObject(psu)) {
         char *text = cJSON_PrintUnformatted(psu);
         if (text == NULL) {
@@ -239,6 +256,17 @@ static esp_err_t handler_config_put(httpd_req_t *req) {
         }
         status = psu_service_config_apply(text, err, sizeof(err));
         cJSON_free(text);
+    }
+    // Then the interfaces, MQTT and the notifications (each its own PUT; secrets stay as they are).
+    const struct {
+        const char *key;
+        int (*fn)(const cJSON *, char *, size_t);
+    } parts[] = {{"interfaces", instruments_put}, {"mqtt", mqtt_put}, {"notify", notifier_put}};
+    for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]) && status == 200; k++) {
+        const cJSON *p = cJSON_GetObjectItemCaseSensitive(o, parts[k].key);
+        if (cJSON_IsObject(p)) {
+            status = parts[k].fn(p, err, sizeof(err));
+        }
     }
     cJSON_Delete(o);
     if (status != 200) {

@@ -9,6 +9,8 @@ export const HELP_TOPICS = {
   'settings-limits': 'Settings: Limits',
   'settings-wifi': 'Settings: Wi-Fi',
   'settings-interfaces': 'Settings: Interfaces',
+  'settings-mqtt': 'Settings: MQTT',
+  'settings-notifications': 'Settings: Notifications',
   'settings-device': 'Settings: Device and firmware',
   'settings-appearance': 'Settings: Appearance',
 } as const;

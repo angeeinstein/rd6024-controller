@@ -1,7 +1,7 @@
 /* The app's live state: the heartbeat (/api/status), the supply state and events (WebSocket),
    the connection. Components read it with useApp(selector). */
 import { create } from 'zustand';
-import type { AutoOff, Channel, Charge, DevEvent, RecState, RemoteCount, Run, Status, SupplyState } from '../api/types';
+import type { AutoOff, Channel, Charge, DevEvent, MqttState, RecState, RemoteCount, Run, Status, SupplyState } from '../api/types';
 
 /** The connection dot turns "offline" after this long without a good heartbeat (VibraShock). */
 export const OFFLINE_AFTER_MS = 3500;
@@ -60,6 +60,7 @@ export function applyStatus(s: Status, at: number): { reload: boolean } {
         ...(s.auto_off !== undefined ? { auto_off: s.auto_off } : {}),
         ...(s.recording !== undefined ? { recording: s.recording } : {}),
         ...(s.remote !== undefined ? { remote: s.remote } : {}),
+        ...(s.mqtt !== undefined ? { mqtt: s.mqtt } : {}),
       }
     : null;
   const uiHash = st.uiHash ?? s.fw.ui_hash;
@@ -144,6 +145,12 @@ export function selectAutoOff(s: Pick<AppStore, 'supply' | 'status'>): AutoOff |
     the firmware has none (or nothing was received yet). */
 export function selectRemote(s: Pick<AppStore, 'supply' | 'status'>): RemoteCount | null {
   return s.supply ? (s.supply.remote ?? null) : (s.status?.remote ?? null);
+}
+
+/** MQTT on and connected, as for the run: the WebSocket state wins; null when the firmware has
+    no MQTT (or nothing was received yet). */
+export function selectMqtt(s: Pick<AppStore, 'supply' | 'status'>): MqttState | null {
+  return s.supply ? (s.supply.mqtt ?? null) : (s.status?.mqtt ?? null);
 }
 
 /** The values on screen are not current: offline, the supply link is not ok, or Local mode. */

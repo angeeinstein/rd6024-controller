@@ -18,6 +18,10 @@ interfaces (phase 6, `docs/spec/instruments.md`), off until switched on with the
 on port 5025 and over VXI-11 (PyVISA `TCPIP::<host>::INSTR`), Modbus TCP on port 502 with the
 Riden register map, and an RTU bridge on port 8899 (`tools/rd_probe.py --port
 socket://rd6024.local:8899`); the protocols are tested on the PC, the servers are built only.
+MQTT with Home Assistant discovery, and notifications through ntfy and webhooks
+(`docs/spec/mqtt-notify.md`), both off until set up in Settings › MQTT and Settings ›
+Notifications; the payloads, the rules and the requests are tested on the PC, the client and the
+sending task are built only (not yet tried against a broker or ntfy).
 Phase 0 measurements are pending. The simulated supply (Settings › Device) can have a resistor or
 a battery as its load, so everything can be tried without hardware.
 
@@ -28,4 +32,4 @@ a battery as its load, so everything can be tried without hardware.
 | Web UI (React + TypeScript + Vite) | `web/` | `cd web && npm ci && npm test && npm run e2e` |
 | Phase 0 tools (probe, simulator), generators | `tools/` | `python -m unittest discover -s tools/tests`, `python tools/gen_profiles.py --check`, `python tools/gen_programs.py --check` |
 
-Plan: [docs/PLAN.md](docs/PLAN.md) · Device API: [docs/spec/api.md](docs/spec/api.md) · Automation: [docs/spec/automation.md](docs/spec/automation.md) · Instrument interfaces: [docs/spec/instruments.md](docs/spec/instruments.md) · Phase 0 steps: [docs/hardware/phase0.md](docs/hardware/phase0.md) · Releases: [RELEASING.md](RELEASING.md)
+Plan: [docs/PLAN.md](docs/PLAN.md) · Device API: [docs/spec/api.md](docs/spec/api.md) · Automation: [docs/spec/automation.md](docs/spec/automation.md) · Instrument interfaces: [docs/spec/instruments.md](docs/spec/instruments.md) · MQTT and notifications: [docs/spec/mqtt-notify.md](docs/spec/mqtt-notify.md) · Phase 0 steps: [docs/hardware/phase0.md](docs/hardware/phase0.md) · Releases: [RELEASING.md](RELEASING.md)

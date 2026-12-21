@@ -571,6 +571,14 @@ input[aria-invalid='true'] {
 .sbar .clock {
   font-variant-numeric: tabular-nums;
 }
+.sbar button.si {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
 .sbar .sp {
   flex: 1 1 0;
   min-width: 0;
@@ -2245,7 +2253,8 @@ input[aria-invalid='true'] {
   }
   .sbar .brand-text,
   .sbar .ssid,
-  .sbar .si-text {
+  .sbar .si-text,
+  .sbar .mqtt-ok {
     display: none;
   }
   .stop {

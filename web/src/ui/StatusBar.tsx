@@ -6,7 +6,7 @@ import { api, errorMessage } from '../api/client';
 import type { DevEvent, Owner, PsuLink } from '../api/types';
 import { fmtUtcClock, rssiBars } from '../lib/format';
 import { Icon } from '../lib/icons';
-import { isStale, selectCharge, selectRecording, selectRemote, selectRun, useApp } from '../store/app';
+import { isStale, selectCharge, selectMqtt, selectRecording, selectRemote, selectRun, useApp } from '../store/app';
 import { sendStop } from '../store/live';
 import { navigate, useRoute } from '../store/route';
 import { setTheme, useTheme } from '../store/theme';
@@ -113,6 +113,7 @@ export function StatusBar() {
       ) : null}
       <RecChip />
       <RemoteChip />
+      <MqttChip />
       <QuickMenu />
       <StopButton />
     </div>
@@ -231,6 +232,27 @@ function RemoteChip() {
     <button className={`pill acc chg owner remote${stale ? ' stale' : ''}`} onClick={() => navigate({ tab: 'settings', page: 'interfaces' })} title={REMOTE_TITLE} data-testid="remote-chip">
       <Icon name="plug" size={15} />
       <span>{remoteClientsText(n)}</span>
+    </button>
+  );
+}
+
+/** MQTT, while it is on: a quiet "MQTT" with a green dot while connected (not on a phone, where
+    room is short), a warning chip while it is not. A tap opens Settings › MQTT. */
+function MqttChip() {
+  const m = useApp(selectMqtt);
+  if (!m?.enabled) return null;
+  const go = () => navigate({ tab: 'settings', page: 'mqtt' });
+  if (m.connected)
+    return (
+      <button className="si mqtt-ok" onClick={go} title="MQTT: connected to the broker. Tap for Settings › MQTT." data-testid="mqtt-chip">
+        <span className="dot live" />
+        <span className="si-text">MQTT</span>
+      </button>
+    );
+  return (
+    <button className="pill warn" onClick={go} title="MQTT is on but not connected to the broker: Home Assistant and MQTT clients get no values now. Tap for Settings › MQTT." data-testid="mqtt-chip">
+      <span className="long">MQTT offline</span>
+      <span className="short">MQTT</span>
     </button>
   );
 }
