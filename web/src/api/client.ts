@@ -16,6 +16,10 @@ import type {
   Info,
   Interfaces,
   InterfacesConfig,
+  Mqtt,
+  MqttConfig,
+  Notify,
+  NotifyConfig,
   LimitsInfo,
   NetworkAdd,
   OtaCheck,
@@ -261,6 +265,16 @@ export const api = {
   interfaces: () => get<{ interfaces: Interfaces }>('/api/interfaces'),
   /** any part of the settings; admin (401), 422 with a sentence for a bad mode or address */
   interfacesWrite: (c: InterfacesConfig) => put<{ interfaces: Interfaces }>('/api/interfaces', c),
+  /** MQTT and Home Assistant: the settings (no secrets) and the connection */
+  mqtt: () => get<{ mqtt: Mqtt }>('/api/mqtt'),
+  /** any part of the settings; admin (401), 422 with a sentence */
+  mqttWrite: (c: MqttConfig) => put<{ mqtt: Mqtt }>('/api/mqtt', c),
+  /** notifications: the channels, their counts and tests, every event */
+  notify: () => get<{ notify: Notify }>('/api/notify'),
+  /** any part of the settings; admin (401), 422 with a sentence */
+  notifyWrite: (c: NotifyConfig) => put<{ notify: Notify }>('/api/notify', c),
+  /** a test through every channel that is on; admin; 409 when none is on */
+  notifyTest: () => post<{ notify: Notify }>('/api/notify/test'),
   autoOff: () => get<{ auto_off: AutoOff }>('/api/auto_off'),
   autoOffArm: (c: AutoOffConfig) => put<{ auto_off: AutoOff }>('/api/auto_off', c),
   autoOffDisarm: () => del<{ auto_off?: AutoOff } | null>('/api/auto_off'),
