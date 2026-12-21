@@ -516,15 +516,23 @@ export class MockNotify {
     if (body.events !== undefined) {
       const ev = body.events;
       if (!isObj(ev)) return '"events" must be an object such as {"charge_done": true, "stop": false}.';
-      for (const [name, v] of Object.entries(ev)) {
-        const k = KNOWN_EVENTS.find((e) => e[0] === name);
-        if (!k) return `"${name.slice(0, 40)}" is not an event the controller knows.`;
-        if (v === null || v === defaultOn(name, k[1])) choices.delete(name);
-        else if (typeof v === 'boolean') {
-          if (!choices.has(name) && choices.size >= 64) return 'At most 64 events can differ from the defaults.';
-          choices.set(name, v);
-        } else return `"${name}" must be true, false or null (the default).`;
-        eventsChanged = true;
+      // As the firmware: resets first, then the choices that differ, so the 64-override room is
+      // checked against the selection asked for, whatever the order of its entries.
+      for (const pass of [0, 1]) {
+        for (const [name, v] of Object.entries(ev)) {
+          const k = KNOWN_EVENTS.find((e) => e[0] === name);
+          if (!k) return `"${name.slice(0, 40)}" is not an event the controller knows.`;
+          if (v !== null && typeof v !== 'boolean') return `"${name}" must be true, false or null (the default).`;
+          const toDefault = v === null || v === defaultOn(name, k[1]);
+          if (toDefault !== (pass === 0)) continue;
+          const was = choices.get(name);
+          if (toDefault) choices.delete(name);
+          else {
+            if (!choices.has(name) && choices.size >= 64) return 'At most 64 events can differ from the defaults.';
+            choices.set(name, v as boolean);
+          }
+          if (choices.get(name) !== was) eventsChanged = true;
+        }
       }
     }
     // notify_changed (no secrets)

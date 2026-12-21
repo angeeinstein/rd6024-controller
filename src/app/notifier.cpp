@@ -693,27 +693,35 @@ int notifier_put(const cJSON *body, char *err, size_t err_len) {
             snprintf(err, err_len, "\"events\" must be an object such as {\"charge_done\": true, \"stop\": false}.");
             return 422;
         }
-        for (const cJSON *it = events->child; it != nullptr; it = it->next) {
-            const nt::KnownEvent *k = nt::find_known_event(it->string);
-            if (k == nullptr) {
-                snprintf(err, err_len, "\"%.40s\" is not an event the controller knows.", it->string != nullptr ? it->string : "");
-                return 422;
-            }
-            const std::optional<bool> was = filter->choice(k->name);
-            if (cJSON_IsNull(it) || (cJSON_IsBool(it) && cJSON_IsTrue(it) == nt::default_on(k->name, k->level))) {
-                filter->reset(k->name);
-            } else if (cJSON_IsBool(it)) {
-                if (!filter->set(k->name, cJSON_IsTrue(it))) {
+        // Two passes: every entry checked and every reset (null or the default) applied first, then
+        // the choices that differ. So the room for overrides is checked against the selection asked
+        // for, whatever order its entries come in (a restored backup names every event).
+        for (int pass = 0; pass < 2; pass++) {
+            for (const cJSON *it = events->child; it != nullptr; it = it->next) {
+                const nt::KnownEvent *k = nt::find_known_event(it->string);
+                if (k == nullptr) {
+                    snprintf(err, err_len, "\"%.40s\" is not an event the controller knows.", it->string != nullptr ? it->string : "");
+                    return 422;
+                }
+                if (!cJSON_IsNull(it) && !cJSON_IsBool(it)) {
+                    snprintf(err, err_len, "\"%s\" must be true, false or null (the default).", k->name);
+                    return 422;
+                }
+                const bool to_default = cJSON_IsNull(it) || cJSON_IsTrue(it) == nt::default_on(k->name, k->level);
+                if (to_default != (pass == 0)) {
+                    continue; // the other pass
+                }
+                const std::optional<bool> was = filter->choice(k->name);
+                if (to_default) {
+                    filter->reset(k->name);
+                } else if (!filter->set(k->name, cJSON_IsTrue(it))) {
                     snprintf(err, err_len, "At most %u events can differ from the defaults.",
                              static_cast<unsigned>(nt::Filter::kMaxOverrides));
                     return 422;
                 }
-            } else {
-                snprintf(err, err_len, "\"%s\" must be true, false or null (the default).", k->name);
-                return 422;
+                // Only a real change counts (a restored backup names every event).
+                events_changed = events_changed || filter->choice(k->name) != was;
             }
-            // Only a real change counts (a restored backup names every event).
-            events_changed = events_changed || filter->choice(k->name) != was;
         }
     }
     // Save: the token, the secret, the choices, then the settings. When a later write fails, the

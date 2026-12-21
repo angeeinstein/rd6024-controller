@@ -274,4 +274,20 @@ describe('mock: notifications', () => {
     putMqtt({ broker: 'mqtt://x', root: 'lab/psu', enabled: true });
     expect(notify().mqtt).toMatchObject({ enabled: true, topic: 'lab/psu/event' });
   });
+
+  // Codex review: a full filter and a restore that names a changed event first. Resets are applied
+  // before changes, so the room is checked against the selection asked for.
+  it('restores a selection whatever the order of its entries, with every override slot in use', () => {
+    const { putNotify, notifyAdmin } = device();
+    const others = notifyAdmin().events.filter((e) => e.name !== 'stop');
+    const flip: Record<string, boolean> = {};
+    for (const e of others.slice(-64)) flip[e.name] = !e.default;
+    expect(putNotify({ events: flip }).status).toBe(200);
+    expect(notifyAdmin().events.filter((e) => e.on !== e.default)).toHaveLength(64);
+    const restore: Record<string, boolean> = { stop: false };
+    for (const e of others) restore[e.name] = e.default;
+    expect(putNotify({ events: restore }).status).toBe(200);
+    const changed = notifyAdmin().events.filter((e) => e.on !== e.default).map((e) => e.name);
+    expect(changed).toEqual(['stop']);
+  });
 });
