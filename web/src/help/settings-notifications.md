@@ -18,7 +18,7 @@ Every change and the test need the admin PIN.
 2. Here, tap **Make up a topic**: a name such as `rd6024-k3v9…` that nobody can guess. On ntfy.sh **anyone who knows a topic can read it**, so do not use a simple word. Subscribe to the same topic in the app.
 3. Switch **ntfy on**, then **Send a test**.
 
-The server is `https://ntfy.sh` unless you run your own (an `http://` or `https://` address, at most 190 characters, without `?` or `#`, and without a user name or password in it: the address is shown without the admin PIN, so the access token is the place for a credential). The topic has at most 64 letters, digits, `-` and `_`. An **access token** (`tk_…`) is only needed for a protected topic; it is stored on the controller and never shown again. The topic itself is shown only with the admin PIN: on ntfy.sh it is the key to your messages.
+The server is `https://ntfy.sh` unless you run your own (an `http://` or `https://` address, at most 190 characters, without `?` or `#`, and without a user name or password in it: the address is shown without the admin PIN, so the access token is the place for a credential). The topic has at most 64 letters, digits, `-` and `_`. An **access token** (`tk_…`, at most 128 characters) is only needed for a protected topic; it is stored on the controller and never shown again. The topic itself is shown only with the admin PIN: on ntfy.sh it is the key to your messages.
 
 A message has the title "RD6024 (1a2b3c): Charge done", the event's sentence as its text, a priority (high for an alarm, default for a warning, low for a note) and an icon. Tapping it opens this web page while the controller is on your Wi-Fi.
 
@@ -63,3 +63,7 @@ Under each channel: the result of the last test ("delivered", or why it failed),
 ## Test
 
 **Send a test** sends "Test from RD6024: notifications reach you on this channel." through every channel that is on, ahead of anything waiting, and tries it once. Within a few seconds each channel says **delivered** or why not (for example "ntfy.sh refused it (HTTP 403): check the access token or the secret."). A test that could not be sent within 30 s counts as failed. The event list and the limit of 6 a minute do not apply to a test.
+
+**Not tried yet:** the messages, the limits and the requests are tested on a PC; the sending in the firmware is built but has not yet run against ntfy or a real webhook. **Send a test** is the way to find out on your network.
+
+Related: [Settings: MQTT](help:settings-mqtt) (the broker that carries `…/event`), [Getting started](help:overview) (the events list on the page itself).

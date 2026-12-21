@@ -1,12 +1,12 @@
 # Files
 
-The Files screen keeps **recordings**: named sets of channels written to the controller's own flash at a time step you choose, kept until you delete them. A recording can be started by hand here, or by a charge (on by default) or a run (off by default). The chart on the Control screen also keeps a **long history** of the last 30 days without any recording (see Control).
+The Files screen keeps **recordings**: named sets of channels written to the controller's own flash at a time step you choose, kept until you delete them. A recording can be started by hand here, or by a [charge](help:battery) (on by default) or a [run](help:automation) (off by default). The chart on the Control screen also keeps a **long history** of the last 30 days without any recording (see [Control](help:control)).
 
 ## What the screen shows
 
-* **The running recording** (on top, with a red dot): how long it has recorded, its size, about how much time is left at this rate, and the time step. **Note** marks this moment with your text (it shows as a line in the chart and in the CSV). **Stop recording** ends it. The status bar shows **REC 12:34** meanwhile (on a phone, a line under it); tap it to come here.
-* **The space:** the flash is 1.8 MB (1,900,544 bytes). The bar shows the recordings, the space **free for recordings**, a **reserve** of 256 KB kept for the battery list, charge sessions, programs and settings, the long history (366 KB, a fixed file) and the other files.
-* **The recordings**, newest first (at most 64): a small curve of the first channel, the name, where it came from (by hand, a charge with the battery's name, a program with its name), the start, the length, the size, and **clean** or **3 gaps, 41 s in all**. Tap one to see it in the chart. **CSV** opens the export; the pencil renames it; the bin deletes it (after a question; not while it records).
+* **The running recording** (on top, with a red dot): where it came from, how long it has recorded, its size, about how much time is left at this rate, the time step, its channels, its gaps and markers. **Note** marks this moment with your text (up to 214 characters, fewer with accents or symbols; it shows as a line in the chart and in the CSV's marker column). **View** shows it in the chart. **Stop recording** ends it; a recording that belongs to a charge or a run can be stopped here too, and the charge or run goes on. The status bar shows **REC 12:34** meanwhile (on a phone, a line under it); tap it to come here.
+* **The space:** the flash is 1.8 MB (1,900,544 bytes). The bar shows the recordings, the space **free for recordings**, a **reserve** of 256 KB kept for the battery list, charge sessions, programs and settings, the long history (376 KB: 94 small files of a fixed size, made at the first start, so it never competes for space later) and the other files.
+* **The recordings**, newest first (at most 64; **New recording** is off at 64 until you delete one): a small curve of the first channel, the name, where it came from (by hand, a charge with the battery's name, a program with its name), the start, the length, the size, and **clean** or **3 gaps, 41 s in all**. Tap one to see it in the chart. **CSV** opens the export; the pencil renames it; the bin deletes it (after a question; not while it records).
 
 ## Start a recording
 
@@ -29,6 +29,7 @@ Sizes on this screen count 1 KB as 1,024 bytes and 1 MB as 1,048,576 bytes (so 1
 
 * **A gap** is a time step without a reading: the supply did not answer, or the controller was off. Gaps are empty in the chart and in the CSV, never 0. They are counted: a lost link of 41 s at 1 s steps is one gap of 41 s.
 * **After a restart of the controller** a running recording goes on as a new **part**, with the marker “The controller restarted; the recording was off for 41 s.” (or “… how long the recording was off is not known (the clock was not set).”) and that time as a gap in the chart. At most 16 parts. A part that reaches 49.7 days (in “every reading”) also continues as a new part, marked “A new part started after 49 days (the time field's limit).” A recording of a charge or a run ends 60 s after its session, and runs never continue after a restart.
+* **STOP does not end a recording:** STOP is about the output; the recording keeps what happened around it, with STOP as a marker. A recording of a charge or a run ends 60 s after STOP ended its session.
 * **It ends**, with the controller's sentence in the view:
   * Stop: “Stopped.”
   * 60 s after its charge or run (those 60 s show the voltage settling with the output off): “The charge ended; recorded 60 s more.” or “The run ended; recorded 60 s more.”

@@ -1,13 +1,13 @@
 # Battery
 
-The Battery screen charges batteries with a **profile** per chemistry: you keep a library of your batteries, check one, start the charge and watch it. The controller decides every step; the supply only gets setpoints that are safe even if the controller stops.
+The Battery screen charges batteries with a **profile** per chemistry: you keep a library of your batteries, check one, start the charge and watch it. The controller decides every step; the supply only gets setpoints that are safe even if the controller stops. To try it without a battery, use the simulated supply with a battery as its load ([Settings: Device and firmware](help:settings-device)).
 
 ## What the screen shows
 
 * **Batteries:** your library (at most 32). Tap a battery to see it. **Add** makes a new one.
 * **Profile not available** (yellow, next to a battery): its profile is no longer built into this firmware, e.g. after an update removed or renamed it. The battery and its history stay, but it cannot be checked or charged until you tap **Edit** and choose another profile.
-* **The chosen battery:** its profile, cells in series, capacity, charge current, BMS and probe. **Charge…** starts the charge flow; **Edit** and the bin (delete) are blocked while it charges.
-* **Charge history:** the last 50 charges of this battery, newest first: start, result, duration, Ah and Wh charged, the voltage at the start and the end, the state of charge at the start and the internal resistance (IR). Tap a row for all its values and the controller's sentence. A rising IR over the months shows the battery ageing.
+* **The chosen battery:** its profile, cells in series (with the nominal voltage), capacity, charge current, BMS and probe, your notes and when it was added. **Charge…** starts the charge flow (one charge at a time: *Another battery is charging* otherwise); **Edit** and the bin (delete) are blocked while it charges. Deleting a battery deletes its charge history too, after a question.
+* **Charge history:** the last 50 charges of this battery, newest first: start, result, duration, Ah and Wh charged, the voltage at the start and the end, the state of charge at the start and the internal resistance (IR). Tap a row for all its values (also the charge current, the final voltage and the highest probe temperature) and the controller's sentence. A rising IR over the months shows the battery ageing.
 * **Profile:** the profile's values per cell and for this battery (cells × volts, C-rate × capacity), its method, its notes and its sources. Values the profile's notes mark as to verify carry a yellow **to verify** mark (found from the words of the notes, so read the full text under the table, headed “Values the profile's notes mark as to verify”). Check those against your battery's datasheet.
 * **The running charge** (on top while one runs): see below.
 
@@ -22,8 +22,9 @@ The Battery screen charges batteries with a **profile** per chemistry: you keep 
 | Charge current | **The profile's C-rate** (e.g. 0.5C: 2.5 A for 5 Ah), or **At most…** the battery's own maximum from its datasheet. The charge never goes above either. |
 | BMS | Yes when a protection board or balancer watches every cell. Lithium, sodium and supercapacitor packs of more than one cell **need** one: the controller cannot see single cells and refuses them without. |
 | Temperature probe | Yes when the supply's probe is taped to the battery. Then the charge stops when the battery is too hot or too cold or heats up fast, lead-acid voltages follow the temperature, and nickel may charge faster than C/10. |
+| Notes | Optional, up to 200 bytes (the label shows how many are left). |
 
-A refused value shows its reason under the field, or the controller's sentence at the bottom of the dialog.
+Under the fields, a summary shows what the profile makes of it, for example the nominal and the final voltage of the pack and the charge current. A refused value shows its reason under the field, or the controller's sentence at the bottom of the dialog.
 
 ## Charge a battery
 
@@ -38,7 +39,7 @@ Then tap **Charge…** and choose:
 1. **Where the battery is connected.** There is no default; choose each time:
    * **Green battery terminal:** for batteries **without** a BMS. The supply measures the battery there, and its own cut-off ends the charge as a second stop.
    * **Red output terminal:** for packs **with** a BMS, as the supply's manual says. Only the controller ends the charge.
-2. **The current:** the profile's current, your own current (at most what the profile and the battery allow), or **Finish by** a time, at least 10 minutes ahead: the controller works out the current from the state of charge. “Finish by” needs the controller's clock (it is set from the internet or from this browser).
+2. **The current:** the profile's current (shown on the button), your own current (at most what the profile and the battery allow; the field says how much), or **Finish by** a time in your local time, at least 10 minutes ahead (8 hours ahead at first): the controller works out the current from the state of charge, within the profile's maximum, and the check says when it cannot make it. “Finish by” needs the controller's clock (it is set from the internet or from this browser), and is not offered for profiles that are a list of stages.
 3. **Options**, only where the profile allows them:
    * **Storage charge** (lithium): charge only to the storage voltage, e.g. 3.80 V per cell, for a battery that will be stored. A battery already above it is refused: the supply cannot discharge.
    * **Equalize** (flooded lead-acid only, when the maker allows it): a higher voltage for a while after absorption. Check the electrolyte level before and after.
@@ -56,6 +57,9 @@ Then tap **Charge…** and choose:
 | Voltage, current, battery temp. | The battery as the supply measures it; the temperature only with the probe. Grey: not current (connection or supply link lost). |
 | State of charge bar | An estimate: the resting voltage at the start plus the charge counted since. 100 % once charged. With the time left (an estimate too). |
 | Charged in | Ah and Wh counted by the charger. |
+| Time | How long the charge has run, and how long in the phase now. |
+| Charge current · final voltage, Terminal, Started | What the check decided, the terminal you chose, and the start (local time; *clock not set* without a clock). |
+| Recording | The charge's recording, with its length; tap it for the [Files](help:files) screen. |
 | Internal resistance | Measured in constant current with a short step of the current (R = ΔV ÷ ΔI), with its uncertainty (±). Not measured for supercapacitors. |
 | Ends below | The end current; **raised** as explained above. |
 | Backstop | What the supply does **by itself** if the controller stops: over-voltage (OVP) and over-current (OCP) protection, Max Power, and on the green terminal its cut-off current and cut-off temperature. “The supply's lowest value” for the cut-off current means the phase ends by itself (float, trickle, nickel) or the red terminal is used. Settings marked **not set on the supply (register not known yet)** could not be written, because the supply's register for them is not known yet: do not count on them. Shown only while the charge runs: the OVP and OCP the supply had before the charge are put back when it ends. |
@@ -63,7 +67,7 @@ Then tap **Charge…** and choose:
 | Greyed out | The values are not current: the connection or the supply link is down. Stop charge and STOP still work. |
 | **Ending, fetching the result…** | The controller reports that the charge is over, and the page is still asking for its result (done or stopped, and why). It tries again by itself; nothing needs to be done. |
 
-**Close** puts an ended charge away (also after reloading the page). **Stop charge** ends the charge and switches the output off; switching the output off in any other way ends it too. **STOP** (red, top right) works as always: it ends the charge at once and also latches the output off until you release it. While a charge runs, the status bar shows **Charging** with the phase and the state of charge; tap it to come here.
+**Close** puts an ended charge away (also after reloading the page); **Charge again…** opens the charge dialog for the same battery. **Stop charge** ends the charge and switches the output off; switching the output off in any other way ends it too. **STOP** (red, top right) works as always: it ends the charge at once and also latches the output off until you release it. While a charge runs, the status bar shows **Charging** with the phase and the state of charge; tap it to come here.
 
 ## When the battery list cannot be read
 

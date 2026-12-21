@@ -136,7 +136,7 @@ With more points than `max_points`, the answer is bucketed instead:
 | `POST /api/stop/release` | none | 200; clears the latch; the output stays off |
 | `POST /api/local` | `{"on": true\|false}` | 200; 409 when an engine owns the output, or while a STOP has not reached the supply yet |
 | `POST /api/protection/reset` | none | 200; clears OVP/OCP/OTP; the output stays off |
-| `PUT /api/protection` | `{"ovp"?, "ocp"?}` | Sets the supply's own OVP/OCP (M0, registers 82/83). OVP must be at least V set and within the model's range; OCP must be at least I set and at most 1.05 × the hardware maximum. 422 with a sentence otherwise; 409 while a charge owns the output (it sets them itself). Event `protection_changed`. |
+| `PUT /api/protection` | `{"ovp"?, "ocp"?}` | Sets the supply's own OVP/OCP (M0, registers 82/83). OVP must be at least V set and within the model's range; OCP must be at least I set and at most 1.05 × the hardware maximum. 422 with a sentence otherwise; 409 while a charge, a program or constant power owns the output (a charge sets them itself; a run keeps what it started with). Event `protection_changed`. |
 
 STOP is idempotent. A second STOP within 2 s, or while already latched (for example the same
 click over WS and REST), raises no second event; the answer is still 200.

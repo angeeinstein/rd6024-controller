@@ -133,3 +133,5 @@ The interfaces follow the community's register map and riden-dongle. These point
 * how fast the supply answers forwarded reads (“twice a second” is a careful guess).
 
 Nothing of this has run on the real controller yet: the protocol code is tested on a PC against a simulated supply.
+
+Related: [Settings: Limits](help:settings-limits) (what every program's change is checked against), [Settings: MQTT](help:settings-mqtt) (Home Assistant without Modbus), [Control](help:control) (STOP and the remote clients chip).
