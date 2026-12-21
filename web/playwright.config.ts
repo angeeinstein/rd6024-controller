@@ -1,7 +1,8 @@
 import { defineConfig } from '@playwright/test';
 
 // Browser tests against the built UI and the mock device (vite preview --mode mock).
-const PORT = 4179;
+// E2E_PORT: another port, so two checkouts can run their tests at the same time.
+const PORT = Number(process.env.E2E_PORT ?? 4179);
 
 export default defineConfig({
   testDir: 'e2e',

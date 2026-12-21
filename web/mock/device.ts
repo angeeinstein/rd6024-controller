@@ -1500,6 +1500,7 @@ export class MockDevice {
       case 'POST /api/supply/clock/sync': {
         const u = this.utc();
         if (!u) return err(409, 'The controller’s own clock is not set yet, so there is nothing to copy to the supply.');
+        if (this.linkOverride !== 'ok') return err(409, 'The supply is not answering right now; try again when the link is back.');
         this.event('info', 'clock_sync', `The supply’s clock was set to ${u.replace('T', ' ').replace('Z', ' UTC')}.`);
         return ok();
       }

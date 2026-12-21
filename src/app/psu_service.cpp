@@ -3693,6 +3693,12 @@ int psu_service_clock_sync(psu_source_t src, char *err, size_t err_len) {
         no_model_text_locked(err, err_len);
         return 409;
     }
+    // A supply that is not answering cannot take it: refused now (a remote client gets its
+    // link error), not accepted and given up later.
+    if (g_svc->sched.link(now_ms()) != LinkState::ok) {
+        snprintf(err, err_len, "The supply is not answering right now; try again when the link is back.");
+        return 409;
+    }
     const int status = queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, err_len);
     if (status == 200) {
         g_svc->sched.refresh_all();
@@ -4202,6 +4208,12 @@ int psu_service_clock_set(psu_source_t src, int year, int month, int day, int ho
     Lock lock;
     if (g_svc->model == nullptr) {
         no_model_text_locked(err, err_len);
+        return 409;
+    }
+    // A supply that is not answering cannot take it: refused now (a remote client gets its
+    // link error), not accepted and given up later.
+    if (g_svc->sched.link(now_ms()) != LinkState::ok) {
+        snprintf(err, err_len, "The supply is not answering right now; try again when the link is back.");
         return 409;
     }
     const int status = queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, err_len);

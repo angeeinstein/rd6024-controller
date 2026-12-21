@@ -147,7 +147,7 @@ click over WS and REST), raises no second event; the answer is still 200.
 | `PUT /api/supply/settings` | 409 for `boot_power` or `take_out` on while STOP is latched (they would switch the output on later). Partial settings object: `backlight` (0–5), `buzzer`, `boot_power`, `take_ok`, `take_out`, `logo` (booleans), `language` (raw number from register 71: 0 = English, 1 = Chinese; others unverified), and later `max_power`, `update_rate`, `cutoff_current`, `cutoff_temp`, `temp_unit` (once the registers are known) |
 | `PUT /api/supply/presets/<n>` | `{"v", "i", "ovp", "ocp", "name"?}`, n = 1..9 |
 | `POST /api/supply/presets/<n>/recall` | applies preset n through the guard. 409 while a changed preset has not been read back from the supply yet (the guard must check the values that will be recalled) |
-| `POST /api/supply/clock/sync` | sets the supply's clock from the controller's |
+| `POST /api/supply/clock/sync` | sets the supply's clock from the controller's; 409 while the supply is not answering |
 
 ## Limits and admin
 
