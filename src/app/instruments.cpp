@@ -794,9 +794,16 @@ void accept_all(Ctx &x, Listener &l, int64_t now) {
             why = "not an IPv4 client";
         } else if (!x.cfg.allow.allows(addr)) {
             why = "it is not in the allowed list";
-        } else if (from_addr >= max_per_address(l.kind) && !evict_one(x, l.kind, addr, true, now)) {
-            why = "this address already has a client on this interface";
-        } else if (in_group >= max_group(l.kind) && !evict_one(x, l.kind, addr, false, now)) {
+        } else if (from_addr >= max_per_address(l.kind)) {
+            if (!evict_one(x, l.kind, addr, true, now)) {
+                why = "this address already has a client on this interface";
+            } else {
+                in_group--; // that client was in the group too: its slot is free now
+            }
+        }
+        // The interface's own limit, counted after any eviction above (so one eviction is enough
+        // when it made room, and an active client is never refused for a slot already freed).
+        if (why == nullptr && in_group >= max_group(l.kind) && !evict_one(x, l.kind, addr, false, now)) {
             why = l.kind == Kind::rtu ? "the bridge already has its client" : "there are already 2 clients";
         }
         size_t slot = kMaxConns;

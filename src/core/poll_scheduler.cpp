@@ -88,7 +88,25 @@ QueueResult PollScheduler::queue_write(uint16_t start, const uint16_t* values, s
   return QueueResult::queued;
 }
 
+void PollScheduler::note_dropped(uint32_t tag) {
+  if (tag == 0) return;
+  for (size_t k = 0; k < dropped_count_; ++k)
+    if (dropped_tags_[k] == tag) return;
+  // At most kWriteQueueSize distinct tags can be dropped before they are taken (each dropped write
+  // was a queued entry); a full list keeps the first ones rather than overwrite.
+  if (dropped_count_ < dropped_tags_.size()) dropped_tags_[dropped_count_++] = tag;
+}
+
+size_t PollScheduler::take_dropped_tags(uint32_t* out, size_t max) {
+  size_t n = 0;
+  for (size_t k = 0; k < dropped_count_ && n < max; ++k) out[n++] = dropped_tags_[k];
+  dropped_count_ = 0;
+  return n;
+}
+
 void PollScheduler::clear_queue() {
+  // The writes dropped here never reach the supply: remember whose they were.
+  for (size_t k = 0; k < size_; ++k) note_dropped(at(k).tag);
   head_ = 0;
   size_ = 0;
   ++generation_;  // a write in flight is not put back after a failure

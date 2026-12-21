@@ -410,6 +410,29 @@ struct TagFailures {
 };
 TagFailures g_tag_failures[8] = {};
 uint32_t g_tag_use = 0;
+
+// One more failed (or dropped) write for this writer's tag; the least recently used slot makes
+// room. Under g_mtx (the psu task).
+void count_tag_failure_locked(uint32_t tag) {
+    if (tag == 0) {
+        return;
+    }
+    TagFailures *slot = &g_tag_failures[0];
+    for (TagFailures &f : g_tag_failures) {
+        if (f.tag == tag) {
+            slot = &f;
+            break;
+        }
+        if (f.used < slot->used) {
+            slot = &f;
+        }
+    }
+    if (slot->tag != tag) {
+        *slot = TagFailures{tag, 0, 0};
+    }
+    slot->count++;
+    slot->used = ++g_tag_use;
+}
 // The name of a remote STOP, lock-free (STOP never waits for a mutex): written into the next of
 // four slots, then published by its index; apply_pending_stop_locked() copies the published slot.
 char g_stop_names[4][48] = {};
@@ -1388,27 +1411,20 @@ void psu_task(void *arg) {
                 run_write_failed_locked(now);
             }
             g_write_failures.fetch_add(1);
-            if (tx.tag != 0) {
-                TagFailures *slot = &g_tag_failures[0];
-                for (TagFailures &f : g_tag_failures) {
-                    if (f.tag == tx.tag) {
-                        slot = &f;
-                        break;
-                    }
-                    if (f.used < slot->used) {
-                        slot = &f; // the least recently used makes room
-                    }
-                }
-                if (slot->tag != tx.tag) {
-                    *slot = TagFailures{tx.tag, 0, 0};
-                }
-                slot->count++;
-                slot->used = ++g_tag_use;
-            }
+            count_tag_failure_locked(tx.tag);
             add_event_locked(rdc::EventLevel::warning, "write_failed",
                              had_more ? "A write to the supply failed, so the changes queued after it were cancelled. "
                                         "Check the values and try again."
                                       : "A write to the supply failed. Check the values and try again.");
+        }
+        // Writes a cancel or a STOP dropped from the queue never reached the supply: their writers
+        // hear of it as a failure too (a SCPI *OPC? must not answer as if they were done).
+        {
+            uint32_t dropped[rdc::kWriteQueueSize]; // every queued write can be dropped at once
+            const size_t n = s.sched.take_dropped_tags(dropped, sizeof(dropped) / sizeof(dropped[0]));
+            for (size_t k = 0; k < n; k++) {
+                count_tag_failure_locked(dropped[k]);
+            }
         }
         s.stats = master->stats();
         check_link_locked(now);

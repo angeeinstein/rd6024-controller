@@ -139,6 +139,10 @@ class PollScheduler {
   // checked on the assumption that it would apply (e.g. lower I, then raise V), so they must not
   // go out on their own. A write in flight is not put back after a failure.
   void cancel_writes();
+  // The writers' tags of the queued writes that a cancel or a STOP dropped since the last call,
+  // each once (0, "no tag", is never listed): those writes never reached the supply, so their
+  // writers must hear of it like a failed write. Copies at most `max` into out; returns how many.
+  size_t take_dropped_tags(uint32_t* out, size_t max);
 
   // The next transaction, or kind none when nothing is due yet.
   PollTx next(int64_t now_ms);
@@ -172,10 +176,13 @@ class PollScheduler {
 
   Entry& at(size_t k) { return queue_[(head_ + k) % kWriteQueueSize]; }
   void clear_queue();
+  void note_dropped(uint32_t tag);
   PollTx read_tx(GroupId g) const;
   GroupId pick_slow();
   bool push_front(const Entry& e);
 
+  std::array<uint32_t, kWriteQueueSize> dropped_tags_{};
+  size_t dropped_count_ = 0;
   SchedulerConfig config_;
   const Model* model_ = nullptr;
   float status_hz_;

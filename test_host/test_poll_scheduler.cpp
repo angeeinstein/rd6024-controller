@@ -660,3 +660,25 @@ TEST(a_writes_tag_comes_back_with_it_through_retries_and_coalescing) {
   t.s.queue_write(18, 0);  // no tag
   CHECK_EQ(next_write(t).tag, 0u);
 }
+
+TEST(the_tags_of_dropped_writes_are_reported_once_each) {
+  // A cancel (after a failed write) or a STOP drops queued writes that never reach the supply:
+  // their writers must be told, not only the writer of the write that failed.
+  Started t;
+  t.run(1000);
+  const uint16_t a = 100, b = 200, c = 1;
+  t.s.queue_write(8, &a, 1, 5);
+  t.s.queue_write(9, &b, 1, 6);
+  t.s.queue_write(66, &c, 1, 6);
+  t.s.queue_write(67, &c, 1, 0);  // no tag: never listed
+  t.s.cancel_writes();
+  uint32_t tags[8] = {};
+  CHECK_EQ(t.s.take_dropped_tags(tags, 8), 2u);
+  CHECK_EQ(tags[0], 5u);
+  CHECK_EQ(tags[1], 6u);
+  CHECK_EQ(t.s.take_dropped_tags(tags, 8), 0u);  // taken once
+  t.s.queue_write(8, &a, 1, 9);
+  t.s.request_stop();  // a STOP drops queued writes too
+  CHECK_EQ(t.s.take_dropped_tags(tags, 8), 1u);
+  CHECK_EQ(tags[0], 9u);
+}
