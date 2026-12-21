@@ -865,8 +865,9 @@ TEST(a_held_stop_that_ran_early_leaves_the_path_and_a_forged_mark_is_refused) {
   w.read();
   CHECK(w.run() == Vxi11Core::Next::none);
   CHECK_EQ(stops(l.supply), 1u);
-  // STOP:STAT? answered (SYST:STOP:STAT?); the forged unit -102 and STOP from the root -113.
-  CHECK_EQ(l.session.output_len(), 2u);
+  // STOP:STAT? answered (SYST:STOP:STAT?); the forged unit -102 and STOP from the root -113. The
+  // forged unit was a query, all of that line's: its empty answer follows (the answer and the mark).
+  CHECK_EQ(std::string(l.session.output(), l.session.output_len()), std::string("0\n") + scpi::kEmptyAnswer);
   CHECK_EQ(l.session.errors_total(), 2u);
   // A write taken at once (no wait): the same.
   CHECK_EQ(l.write("\x01YST:ERR?;STOP"), 14u);
@@ -916,4 +917,24 @@ TEST(vxi11_a_failed_query_keeps_its_place_among_the_answers) {
   CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string("1.5000\n"));
   l.write("SYST:ERR?");
   CHECK_EQ(std::atoi(l.read_reply(l.read(), &err, &reason).c_str()), -104);
+}
+
+// Codex review: a query the parser refuses (an unknown header, a control byte, a bad character)
+// keeps its empty answer in order too.
+TEST(vxi11_a_query_refused_by_the_parser_keeps_its_place_too) {
+  Link l;
+  REQUIRE(l.create());
+  for (const char* bad : {"BOGUS?", "VO\x05LT?", "VO#LT?", "*FOO?"}) {
+    const std::string m = std::string(bad) + "\nCURR?\n";
+    CHECK_EQ(l.write(m.c_str()), m.size());
+    uint32_t err = 99, reason = 0;
+    CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string(""));
+    CHECK_EQ(reason, static_cast<uint32_t>(kVxiReasonEnd));
+    CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string("1.5000\n"));
+    l.write("*CLS");
+  }
+  // A command that is not a query answers nothing, as before: the next read gets CURR?'s answer.
+  CHECK_EQ(l.write("BOGUS 5\nCURR?\n"), 14u);
+  uint32_t err = 99, reason = 0;
+  CHECK_EQ(l.read_reply(l.read(), &err, &reason), std::string("1.5000\n"));
 }

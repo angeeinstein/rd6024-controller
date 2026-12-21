@@ -490,6 +490,15 @@ void parse_unit(const char* text, size_t len, Path& path, Unit& u) {
     path = next;
     return;
   }
+  size_t h = 0;
+  while (h < unit.n && !is_space(unit.p[h])) ++h;
+  Span header{unit.p, h};
+  const Span params_text = trim(unit.p + h, unit.n - h);
+  // Known before any error, so a query that fails still counts as one (VXI-11's empty answer).
+  if (header.n > 0 && header.p[header.n - 1] == '?') {
+    u.query = true;
+    --header.n;
+  }
   for (size_t k = 0; k < unit.n; ++k) {
     const char c = unit.p[k];
     if (static_cast<unsigned char>(c) < 0x20 && c != '\t' && c != '\r') {
@@ -497,14 +506,6 @@ void parse_unit(const char* text, size_t len, Path& path, Unit& u) {
       u.detail = "A control character in the command.";
       return;
     }
-  }
-  size_t h = 0;
-  while (h < unit.n && !is_space(unit.p[h])) ++h;
-  Span header{unit.p, h};
-  const Span params_text = trim(unit.p + h, unit.n - h);
-  if (header.n > 0 && header.p[header.n - 1] == '?') {
-    u.query = true;
-    --header.n;
   }
   if (header.n == 0) {
     u.err = kSyntaxError;
@@ -1058,6 +1059,8 @@ void Session::exec_unit(const char* text, size_t len, int64_t now_ms) {
   parse_unit(text, len, path_, u);  // the path follows it
   if (u.cmd == nullptr) {
     if (u.err == 0) return;  // an empty command
+    // A query the parser refused is still a query: over VXI-11 it gets its empty answer, in order.
+    if (u.query) line_had_query_ = true;
     last_command_.reset();
     error(u.err, u.detail);
     return;

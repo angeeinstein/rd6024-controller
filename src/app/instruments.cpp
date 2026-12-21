@@ -1215,7 +1215,10 @@ bool service(Ctx &x, Conn &c, int64_t now) {
         urgent_in_spill(c, now); // the bytes just kept
     }
     if (c.rx_closed && !c.closing) {
-        const bool owed = waiting || c.out_len > 0 || c.spill.size() > 0;
+        // Answers still in the session (held for room, or not yet copied out) are owed too.
+        const bool session_owed =
+            c.kind == Kind::scpi_raw && (c.session.output_len() > 0 || c.session.output_held());
+        const bool owed = waiting || c.out_len > 0 || c.spill.size() > 0 || session_owed;
         if (!owed || now - c.rx_closed_ms > kHalfCloseMs) {
             c.closing = true;
         }
