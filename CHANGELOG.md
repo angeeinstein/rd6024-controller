@@ -9,10 +9,10 @@ turns that section into its notes.
 - Recording in the firmware: named recordings on the controller's flash, started by hand
   (`/api/recordings/start`) or with a charge (on by default: voltage, current, power and the probe
   every 10 s) or a run (`record`, off by default). A recording goes on after a restart of the
-  controller as a new part, stops cleanly when the flash is full, and keeps every event as a
-  marker; notes can be added. The Files data, the CSV export (comma, semicolon or tab; UTC, local
-  or seconds; mean or min/mean/max; markers; byte order mark) and the raw part files are
-  streamed. `state.recording` shows the running one.
+  controller as a new part, stops cleanly when the flash is full, loses at most the last 30 s to a
+  power cut at every time step, and keeps every event as a marker; notes can be added. The Files
+  data, the CSV export (comma, semicolon or tab; UTC, local or seconds; mean or min/mean/max;
+  markers; byte order mark) and the raw part files are streamed. `state.recording` shows the running one.
 - The long history, always on: 2 days of 1-minute and 30 days of 10-minute buckets of the output
   (`/api/history/long`). It is kept in 94 small files of one flash block each, made at the first
   boot when the flash has room for them, so each 10-minute update rewrites only the blocks it

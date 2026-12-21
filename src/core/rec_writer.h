@@ -28,6 +28,16 @@
 //   at the end:       for (;;) { auto f = w.flush(true, now); write f.data/f.size; consume;
 //                                if (f.done) break; }
 //
+// The 30 s rule counts from the oldest reading not yet on the flash, the open step's included. A
+// long step (60 s) would otherwise hold its readings in memory for its whole length and then
+// another 30 s. When the open step's oldest unsaved reading is 30 s old (provisional_due), the
+// caller writes the pending bytes followed by the open step as it stands (provisional(): a normal
+// step record whose sample count says how many reads it has so far) and calls
+// consume_provisional(). That record is not part of the pending bytes: the caller does not count
+// it to the file's committed length, and its next write goes to the same place and replaces it
+// (the step closed, or the next provisional record 30 s later). Kind 1 has no open step: nothing
+// is ever provisional.
+//
 // The 49.7-day limit of kind 1 (t_ms is a u32): add() answers AddResult::part_full for a reading
 // 2^32 ms or more after the part's start, and takes nothing. The recorder then closes the part as
 // usual (flush(true, ...), write, consume), starts the next part file with
@@ -115,8 +125,21 @@ class RecWriter {
   void consume(size_t n);
 
   // True when the caller should write now: kFlushBytes pending, owed gaps, or bytes pending
-  // for kFlushIntervalMs (counted from the reading that made them).
+  // for kFlushIntervalMs (counted from the oldest reading in them that is not on the flash; a
+  // gap record from the reading that made it).
   bool should_flush(int64_t now_ms) const;
+
+  // Kind 2: the open step's oldest reading not yet on the flash is kFlushIntervalMs old, no gaps
+  // are owed and the buffer has room for one more record. The caller then writes provisional().
+  bool provisional_due(int64_t now_ms) const;
+  // The pending bytes followed by the open step's record as it stands (size: pending() + one
+  // record); size 0 when the open step has no reading that is not on the flash yet. The record
+  // lies after the pending bytes in the buffer and is not counted in pending().
+  FlushChunk provisional();
+  // The caller wrote all of provisional(): the pending bytes are on the flash (as consume) and the
+  // open step's readings so far are too, in a record the next write replaces. Nothing may be
+  // added between provisional() and this.
+  void consume_provisional();
 
   // How much of the pending data to write so the file ends where a LittleFS block of kFlushBytes
   // begins (lfs_layout.h: the CTZ layout, not multiples of 4 KB), given the file's size now; all
@@ -146,12 +169,14 @@ class RecWriter {
 
  private:
   bool room() const { return len_ + rec_size_ <= cap_; }
-  void mark_pending();
+  bool can_provisional() const;
+  void mark_pending(int64_t since_ms);
   void emit_gap();
+  void fill_step(StepRecord& r) const;
   void emit_current();
   void reset_step();
   void note_step(bool gap);
-  void fold(const float* values, const bool* fresh);
+  void fold(int64_t t_ms, const float* values, const bool* fresh);
 
   uint8_t* buf_;
   size_t cap_;
@@ -173,12 +198,13 @@ class RecWriter {
   float max_[kMaxChannels] = {};
   double sum_[kMaxChannels] = {};
   uint32_t n_vals_[kMaxChannels] = {};
+  int64_t open_since_ms_ = -1;  // the open step's oldest reading not on the flash; -1 none
 
   // Kind 1
   int64_t last_t_rel_ = -1;
 
   int64_t last_t_ms_ = 0;
-  int64_t first_pending_ms_ = 0;
+  int64_t first_pending_ms_ = 0;  // the age of the pending bytes for the 30 s rule
   uint64_t records_ = 0;
   uint64_t gap_records_ = 0;
   uint64_t gap_runs_ = 0;

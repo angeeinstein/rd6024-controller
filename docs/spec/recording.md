@@ -112,13 +112,30 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   which is 13 s at 5 Hz. When the ring is full, readings are dropped and counted
   (`dropped_readings` in the recording's info), never blocked on.
 - **The recorder task** (low priority) folds readings into records and appends them. It writes
-  when 4 KB are pending or 30 s have passed, whichever comes first. Each write is followed by an
-  `fsync`. A 4 KB write is cut so the file ends exactly where LittleFS's next block begins, so the
-  next append has no partly written block to copy. Those places are not multiples of 4 KB:
-  LittleFS keeps a file as a chain of blocks, and block i > 0 starts with ctz(i) + 1 pointers of
-  4 bytes, so with 4 KB blocks the data of blocks 1, 2, 3, 4 begins at 4,096, 8,188, 12,276 and
-  16,368 bytes (`src/core/lfs_layout.h`). A write of the 30 s rule that reaches no such place is
-  written whole.
+  when 4 KB are pending or the oldest reading not yet on the flash is 30 s old, whichever comes
+  first. Each write is followed by an `fsync`. A 4 KB write is cut so the file ends exactly where
+  LittleFS's next block begins, so the next append has no partly written block to copy. Those
+  places are not multiples of 4 KB: LittleFS keeps a file as a chain of blocks, and block i > 0
+  starts with ctz(i) + 1 pointers of 4 bytes, so with 4 KB blocks the data of blocks 1, 2, 3, 4
+  begins at 4,096, 8,188, 12,276 and 16,368 bytes (`src/core/lfs_layout.h`). A write of the 30 s
+  rule that reaches no such place is written whole.
+- **Long time steps:** the 30 s rule includes the time step that is still open. A 60 s step is
+  still open when its first reading is 30 s old, so it is then written as it stands: an ordinary
+  time step record whose sample count says how many reads it has so far, the *provisional record*.
+  It goes after everything written before, but it is not counted as written: the next write goes
+  to the same place and replaces it, with the closed step or with the next provisional record.
+  With a reading every 0.2 s from the step's start, the provisional record is written at 30.2 s
+  with 151 reads; the closed step replaces it at 60.4 s with 299, when the first read after that
+  write (30.4 s) is 30 s old. After a power cut the file ends with a good, CRC-checked record that
+  holds the readings up to the last write; readers need nothing special. This costs no extra wear:
+  there is still at most one write every 30 s, as with short steps, and each provisional write
+  rewrites the file's last block, which LittleFS copies at every append to a partly written block
+  anyway. Neither the provisional write nor the write that replaces it is cut at a block boundary,
+  so the step's readings are never on the flash only as a cut-off record. A clean end (stop, the
+  set length, the 60 s tail, a clean reboot) closes the step and replaces the provisional record
+  once; its reads are counted once. Steps of 30 s and less normally close before their first
+  reading is 30 s old, so they get a provisional record only when the supply stops answering
+  within a step. "Every reading" has no open step.
 - **A failed write** is tried again 2 s later at the same place: every write goes to the end of
   the last write that worked, and the file is cut back to there first. A write that broke off
   half way, or whose `fsync` failed after all the data was written, therefore leaves no record
@@ -138,10 +155,11 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
 - **Why 30 s and 4 KB:** LittleFS copies the last, partly written block of a file at the next
   append. Writing every 5 s would erase a 4 KB block about 17,000 times a day. Writing in whole
   blocks, or at most every 30 s, keeps that below 3,000 a day, spread over the free blocks by
-  LittleFS's wear levelling. The cost: a power cut loses at most the last 30 s. A clean reboot
-  (OTA, the Restart button) flushes first, the open time step included: it is written with the
-  reads it has so far (its sample count says how many), and `info.json` gets the part's real
-  length (`parts[].length_ms`). After the boot the recording goes on as the next part.
+  LittleFS's wear levelling. The cost: a power cut loses at most the last 30 s, at every time step
+  (the provisional record above). A clean reboot (OTA, the Restart button) flushes first, the open
+  time step included: it is written with the reads it has so far (its sample count says how many),
+  and `info.json` gets the part's real length (`parts[].length_ms`). After the boot the recording
+  goes on as the next part.
 - **Each record carries a CRC-16.** A write torn by a power cut damages at most the records of the
   last write. A reader skips records whose CRC fails and counts them (`bad_records`). Their time
   steps show as gaps.
@@ -156,7 +174,10 @@ without anyone noticing.
 - The marker "The controller restarted." is added at the start of the new part, with the gap's
   length when the clock was set before and after the restart. Otherwise it says the length is not
   known. The gap starts where the old part ended: at the clean reboot's flush
-  (`parts[].length_ms`), or after a power cut at the end of its data.
+  (`parts[].length_ms`), or after a power cut at the end of its data. A provisional record at the
+  end counts as its whole time step there, so with 60 s steps the end can be placed up to 30 s
+  late (the record was written at least 30 s into its step): the gap and the time recorded toward
+  the set length are then up to 30 s off.
 - A recording that belongs to a charge or a run goes on only if that session goes on after the
   reboot. Runs do not resume, so a run's recording ends with `end: session_ended` and the 60 s tail
   is recorded. A charge that resumes (`charging.md`) keeps its recording going.
@@ -343,4 +364,6 @@ Nothing of this has run on the real controller yet. In particular:
 - making the 94 long-history files at the first boot, and the 503 when the flash is too full;
 - the 30 s flush under a saturated bus;
 - a power cut during a write;
+- the provisional record of a 60 s step after a real power cut, and its rewrite of the file's last
+  block on LittleFS;
 - the reboot continuation after a real restart.

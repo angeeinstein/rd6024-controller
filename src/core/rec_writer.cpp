@@ -73,15 +73,17 @@ void RecWriter::reset_step() {
     sum_[c] = 0.0;
     n_vals_[c] = 0;
   }
+  open_since_ms_ = -1;
 }
 
-void RecWriter::mark_pending() {
-  if (len_ == 0) first_pending_ms_ = last_t_ms_;
+void RecWriter::mark_pending(int64_t since_ms) {
+  // The oldest of what is pending sets the age (bytes left after a cut write may look younger).
+  if (len_ == 0 || since_ms < first_pending_ms_) first_pending_ms_ = since_ms;
 }
 
 void RecWriter::emit_gap() {
   StepRecord r;  // count 0: encoded as NaN
-  mark_pending();
+  mark_pending(last_t_ms_);
   len_ += encode_step(r, n_, buf_ + len_);
   ++next_;
   ++records_;
@@ -98,8 +100,7 @@ void RecWriter::note_step(bool gap) {
   last_gap_ = gap;
 }
 
-void RecWriter::emit_current() {
-  StepRecord r;
+void RecWriter::fill_step(StepRecord& r) const {
   r.count = static_cast<uint16_t>(count_);
   for (size_t c = 0; c < n_; ++c) {
     if (n_vals_[c] == 0) {
@@ -108,7 +109,14 @@ void RecWriter::emit_current() {
       r.v[c] = StepValue{min_[c], max_[c], static_cast<float>(sum_[c] / static_cast<double>(n_vals_[c]))};
     }
   }
-  mark_pending();
+}
+
+void RecWriter::emit_current() {
+  StepRecord r;
+  fill_step(r);
+  // Its age: the oldest of its readings not on the flash yet. All of them are when a provisional
+  // record holds them (none came since): then from now, as a gap record.
+  mark_pending(open_since_ms_ >= 0 ? open_since_ms_ : last_t_ms_);
   len_ += encode_step(r, n_, buf_ + len_);
   if (r.count == 0) ++gap_records_;
   note_step(r.count == 0);
@@ -117,7 +125,8 @@ void RecWriter::emit_current() {
   cur_open_ = false;
 }
 
-void RecWriter::fold(const float* values, const bool* fresh) {
+void RecWriter::fold(int64_t t_ms, const float* values, const bool* fresh) {
+  if (open_since_ms_ < 0) open_since_ms_ = t_ms;
   if (count_ < kMaxCount) ++count_;
   for (size_t c = 0; c < n_; ++c) {
     const uint8_t idx = channels_[c];
@@ -154,7 +163,7 @@ AddResult RecWriter::add(int64_t t_ms, const float* values, const bool* fresh) {
       v[c] = fresh[idx] && std::isfinite(values[idx]) ? values[idx] : kNaN;
     }
     if (t_ms > last_t_ms_) last_t_ms_ = t_ms;
-    mark_pending();
+    mark_pending(t_ms);
     len_ += encode_reading(static_cast<uint32_t>(rel), v, n_, buf_ + len_);
     ++records_;
     // As scan_part: a hole of more than kReadingsGapMs from the last reading (or the part's start)
@@ -191,7 +200,7 @@ AddResult RecWriter::add(int64_t t_ms, const float* values, const bool* fresh) {
     ++not_a_read_;
     return AddResult::not_a_read;
   }
-  fold(values, fresh);
+  fold(t_ms, values, fresh);
   return AddResult::ok;
 }
 
@@ -255,6 +264,33 @@ bool RecWriter::should_flush(int64_t now_ms) const {
   if (len_ >= kFlushBytes) return true;
   if (owed_gaps() > 0) return true;
   return len_ > 0 && now_ms - first_pending_ms_ >= kFlushIntervalMs;
+}
+
+bool RecWriter::can_provisional() const {
+  // An open step with readings not on the flash, nothing owed before it, and room after the
+  // pending bytes for its record.
+  return started_ && cfg_.kind == Kind::steps && !closing_ && cur_open_ && next_ >= cur_ && open_since_ms_ >= 0 &&
+         room();
+}
+
+bool RecWriter::provisional_due(int64_t now_ms) const {
+  return can_provisional() && now_ms - open_since_ms_ >= kFlushIntervalMs;
+}
+
+FlushChunk RecWriter::provisional() {
+  FlushChunk f;
+  f.data = buf_;
+  f.done = false;
+  if (!can_provisional()) return f;
+  StepRecord r;
+  fill_step(r);
+  f.size = len_ + encode_step(r, n_, buf_ + len_);
+  return f;
+}
+
+void RecWriter::consume_provisional() {
+  consume(len_);
+  open_since_ms_ = -1;  // the next reading starts the age again
 }
 
 size_t RecWriter::block_aligned(uint64_t file_size) const {

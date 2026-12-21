@@ -257,12 +257,15 @@ TEST(flush_rule_4kb_or_30s) {
   w.add(r.t, r.v, r.fresh);
   CHECK(!w.should_flush(0));
   r.t = 1000;
-  w.add(r.t, r.v, r.fresh);  // closes step 0: 16 B pending since t = 1000
+  w.add(r.t, r.v, r.fresh);  // closes step 0: 16 B pending, whose reading (t = 0) is not on the flash
   CHECK_EQ(w.pending(), 16u);
-  CHECK(!w.should_flush(30999));
-  CHECK(w.should_flush(31000));
+  CHECK(!w.should_flush(29999));
+  CHECK(w.should_flush(30000));
+  CHECK(!w.provisional_due(30000));  // the open step's reading (t = 1000) is younger
   w.consume(w.pending());
   CHECK(!w.should_flush(100000));
+  CHECK(!w.provisional_due(30999));
+  CHECK(w.provisional_due(31000));  // no reading for 30 s: the open step would go out as it stands
   // 4096 B: 256 records of 16 B.
   for (int k = 2; k <= 257; ++k) {
     r.t = 1000 * k;
@@ -278,10 +281,11 @@ TEST(flush_rule_4kb_or_30s) {
   w.consume(100);
   CHECK_EQ(w.block_aligned(0), 3996u);  // below a block: all of it
   CHECK_EQ(w.pending(), 3996u);
-  // The rest's age for the 30 s rule: the bytes came from t = 2 s to 257 s; 100 of 4,096 written
-  // moves its start by 255 s x 100 / 4,096 = 6.2 s, to 8.2 s.
-  CHECK(!w.should_flush(38224));
-  CHECK(w.should_flush(38225));
+  // The rest's age for the 30 s rule: the bytes hold the readings from t = 1 s to 256 s (each
+  // step's reading, made pending when the next one came, up to 257 s); 100 of 4,096 written moves
+  // its start by 256 s x 100 / 4,096 = 6.25 s, to 7.25 s.
+  CHECK(!w.should_flush(37249));
+  CHECK(w.should_flush(37250));
 }
 
 TEST(begin_refuses_bad_configs) {
@@ -449,4 +453,83 @@ TEST(the_live_gap_counters_match_scan_part) {
   CHECK_EQ(k.gap_ms(), st1.gap_ms);
   CHECK_EQ(st1.gaps, 2u);
   CHECK_EQ(st1.gap_ms, (1500 - 200) + (3000 - 200));
+}
+
+// The open step's provisional record (recording.md "Writing"): due when the step's oldest reading
+// not on the flash is 30 s old, after the pending bytes, not counted in them; written, it resets
+// that age, and the closed step's record counts its age from the first reading after it.
+TEST(the_open_step_goes_out_provisionally_after_30_s) {
+  std::vector<uint8_t> buf(kMinWriterBuffer);
+  RecWriter w(buf.data(), buf.size());
+  const uint8_t ch[1] = {kOutV};
+  REQUIRE(w.begin(steps(ch, 1, 60'000)));
+  for (int64_t t = 200; t <= 29'800; t += 200) {
+    Reading r = reading(t, static_cast<float>(t) / 1000.0f, 0.0f);
+    REQUIRE(w.add(r.t, r.v, r.fresh) == AddResult::ok);
+  }
+  CHECK(!w.provisional_due(30'199));
+  CHECK(w.provisional_due(30'200));
+  CHECK(!w.should_flush(30'200));  // nothing pending
+  FlushChunk p = w.provisional();
+  REQUIRE(p.size == record_size(Kind::steps, 1));
+  CHECK_EQ(w.pending(), 0u);
+  StepRecord s;
+  REQUIRE(decode_step(p.data, 1, s));
+  CHECK_EQ(s.count, 149);  // 0.2 ... 29.8 s
+  CHECK_NEAR(s.v[0].min, 0.2, 1e-5);
+  CHECK_NEAR(s.v[0].max, 29.8, 1e-5);
+  w.consume_provisional();
+  CHECK(!w.provisional_due(100'000));  // every reading of the step is on the flash
+  CHECK_EQ(w.provisional().size, 0u);
+  CHECK_EQ(w.records(), 0u);  // not a record of its own
+  for (int64_t t = 30'000; t <= 60'000; t += 200) {
+    Reading r = reading(t, static_cast<float>(t) / 1000.0f, 0.0f);
+    REQUIRE(w.add(r.t, r.v, r.fresh) == AddResult::ok);
+  }
+  // Step 0 closed at 60 s: its record is pending, aged from 30.0 s (its first reading after the
+  // provisional record), not from 60 s.
+  CHECK_EQ(w.pending(), record_size(Kind::steps, 1));
+  CHECK(!w.should_flush(59'999));
+  CHECK(w.should_flush(60'000));
+  REQUIRE(decode_step(w.data(), 1, s));
+  CHECK_EQ(s.count, 299);
+  // The provisional record of step 1 comes after the pending bytes.
+  CHECK(!w.provisional_due(89'999));
+  CHECK(w.provisional_due(90'000));
+  p = w.provisional();
+  CHECK_EQ(p.size, 2 * record_size(Kind::steps, 1));
+  CHECK_EQ(w.pending(), record_size(Kind::steps, 1));
+  REQUIRE(decode_step(p.data + record_size(Kind::steps, 1), 1, s));
+  CHECK_EQ(s.count, 1);  // the reading at 60 s
+  w.consume_provisional();
+  CHECK_EQ(w.pending(), 0u);
+  // The end closes the open step for real.
+  std::vector<uint8_t> file;
+  samples::finish(w, 70'000, file);
+  CHECK_EQ(file.size(), record_size(Kind::steps, 1));
+  CHECK_EQ(w.records(), 2u);
+}
+
+// Short steps with a reading every 200 ms never have an open step 30 s old; "every reading" has no
+// open step at all.
+TEST(short_steps_and_every_reading_have_no_provisional_record) {
+  std::vector<uint8_t> buf(kMinWriterBuffer);
+  RecWriter w(buf.data(), buf.size());
+  const uint8_t ch[1] = {kOutV};
+  REQUIRE(w.begin(steps(ch, 1, 1000)));
+  std::vector<uint8_t> file;
+  for (int64_t t = 200; t <= 300'000; t += 200) {
+    samples::add(w, reading(t, 1.0f, 0.0f), file);
+    CHECK(!w.provisional_due(t));
+  }
+  RecWriter::Config c;
+  c.kind = Kind::readings;
+  c.channels = ch;
+  c.channel_count = 1;
+  REQUIRE(w.begin(c));
+  Reading r = reading(200, 1.0f, 0.0f);
+  REQUIRE(w.add(r.t, r.v, r.fresh) == AddResult::ok);
+  CHECK(!w.provisional_due(1'000'000));
+  CHECK_EQ(w.provisional().size, 0u);
+  CHECK(w.should_flush(30'200));
 }

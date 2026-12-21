@@ -16,6 +16,11 @@
 //   failed write is tried again after kRetryMs; the third failure in a row ends the recording (end
 //   error). At the 49.7-day part change too: the change waits for the write, and the readings
 //   meanwhile are counted in dropped_readings.
+// - The open step: when its oldest reading not on the flash is 30 s old (a step of 60 s), it is
+//   written as it stands after the pending bytes, as a provisional record that is not counted to
+//   the committed length (RecWriter::provisional). The next write goes to the same place and
+//   replaces it: the step closed (also at stop, the maximum duration, the tail's end or a reboot's
+//   flush) or the next provisional record. A power cut finds the readings so far in a good record.
 // - Every write goes to the committed length: the header and the writes that returned true. A
 //   failed write may have left part or all of its bytes behind (a torn write, or a failed fsync
 //   after a complete one); the retry writes at the same place and cuts what lies after it, so a
@@ -215,7 +220,13 @@ class RecSession {
 
  private:
   void begin_part(int64_t start_boot, int64_t start_unix);
-  bool write_some(RecFiles& f, int64_t now_boot, size_t n);
+  // Writes the first n bytes of the writer's buffer at the committed length. provisional: they are
+  // RecWriter::provisional(), of which only the pending bytes are committed.
+  bool write_some(RecFiles& f, int64_t now_boot, size_t n, bool provisional = false);
+  // The size of the next write of pending bytes: cut at LittleFS's next block, or all of them
+  // after a provisional record.
+  size_t write_size() const;
+  bool write_provisional(RecFiles& f, int64_t now_boot);
   // Closes the part's records up to end_ms and writes them; a failed write is tried again at once
   // up to the failure limit. True when all of it is written.
   bool close_part(RecFiles& f, int64_t end_ms, int64_t now_boot);
@@ -242,6 +253,9 @@ class RecSession {
   bool active_ = false;
   uint64_t part_bytes_ = 0;    // the committed length of the current part file
   bool tail_dirty_ = false;    // a failed write may have left bytes after part_bytes_
+  // The file holds the open step's provisional record after part_bytes_ (or held it before a write
+  // that failed): the next write replaces it and is not cut at a block boundary.
+  bool provisional_ = false;
   int64_t closed_elapsed_ = 0; // the closed parts' running time (elapsed_ms)
   int64_t part_end_ = -1;      // ms since boot when this part was closed (stop, reboot); -1 open
   bool parked_ = false;        // flush_for_reboot closed the part: waiting for the reboot

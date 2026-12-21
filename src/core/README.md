@@ -418,7 +418,9 @@ Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold 
   `part_full`, `closed`), `flush(end_part, end_ms)` → `FlushChunk {data, size, done}`,
   `consume(n)`, `should_flush(now_ms)` (`kFlushBytes` 4096 or `kFlushIntervalMs` 30 s),
   `block_aligned(file_size)` (cut where LittleFS's next block begins, `lfs_layout.h`), counters.
-  Long gaps come in batches of what the buffer holds.
+  The 30 s count from the oldest reading not on the flash; the open step goes out as it stands when
+  that reading is in it (`provisional_due(now_ms)`, `provisional()`, `consume_provisional()`: a
+  record the next write replaces). Long gaps come in batches of what the buffer holds.
   At the 49.7-day limit of "every reading" (`part_full`): `begin_next_part(start_boot_ms)` and
   `next_part_header(h, start_boot_ms)`.
 - `rec_reader.h`: `ByteSource` (`read_at`, `size`), `MemorySource`; `RecReader` (`open`,

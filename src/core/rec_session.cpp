@@ -80,6 +80,7 @@ void RecSession::begin_part(int64_t start_boot, int64_t start_unix) {
   p.length_ms = 0;
   part_bytes_ = 0;
   tail_dirty_ = false;
+  provisional_ = false;
   part_end_ = -1;
   parked_ = false;
 }
@@ -252,7 +253,7 @@ bool RecSession::resume(RecFiles& f, const RecInfo& stored, const PartHeader& he
 
 // ---- writing ------------------------------------------------------------------------------------------
 
-bool RecSession::write_some(RecFiles& f, int64_t now_boot, size_t n) {
+bool RecSession::write_some(RecFiles& f, int64_t now_boot, size_t n, bool provisional) {
   if (n == 0) return true;
   if (now_boot < retry_at_) return false;
   if (f.free_for_recordings() < static_cast<int64_t>(n) + kFullMarginBytes) {
@@ -261,6 +262,7 @@ bool RecSession::write_some(RecFiles& f, int64_t now_boot, size_t n) {
   }
   // At the committed length: a retry overwrites what a failed write left (a part of it, or all of
   // it when only the fsync failed) instead of appending after it.
+  if (provisional) provisional_ = true;  // also when it fails: the file may hold the record
   if (!f.write_part(info_, part().k, part_bytes_, w_.data(), n)) {
     tail_dirty_ = true;
     retry_at_ = now_boot + kRetryMs;
@@ -282,17 +284,40 @@ bool RecSession::write_some(RecFiles& f, int64_t now_boot, size_t n) {
   }
   failures_ = 0;
   tail_dirty_ = false;  // the write cut the file to the committed length first
-  part_bytes_ += n;
-  w_.consume(n);
+  if (provisional) {
+    // The pending bytes are committed; the open step's record after them is not: the next write
+    // goes after the pending bytes and replaces it.
+    part_bytes_ += w_.pending();
+    w_.consume_provisional();
+    provisional_ = true;
+  } else {
+    part_bytes_ += n;
+    w_.consume(n);
+    provisional_ = false;
+  }
   return true;
+}
+
+size_t RecSession::write_size() const {
+  // After a provisional record the next write is not cut at a block boundary: it begins with the
+  // step that replaces that record, and a cut inside it would leave the step's readings on the
+  // flash only as a cut-off record until the write after it.
+  return provisional_ ? w_.pending() : w_.block_aligned(part_bytes_);
+}
+
+bool RecSession::write_provisional(RecFiles& f, int64_t now_boot) {
+  const FlushChunk c = w_.provisional();
+  return write_some(f, now_boot, c.size, true);
 }
 
 void RecSession::cut_tail(RecFiles& f) {
   // What a failed write left after the committed length is a prefix of the bytes that were pending
   // then (the buffer only grows until a write works), each at its own place: a whole record there
   // is the true record of its step, never a repeat or a shifted one, and a cut-off one is ignored
-  // by readers. Cutting it keeps the file to what the session counted; when the cut fails too,
-  // what stays is still correct.
+  // by readers. (After a provisional write that failed, a whole record there is the open step's
+  // record with the readings it had then: true too.) Cutting it keeps the file to what the session
+  // counted; when the cut fails too, what stays is still correct. A provisional record that was
+  // written and not replaced (the end found the flash full) is not cut: it holds good readings.
   if (tail_dirty_ && f.write_part(info_, part().k, part_bytes_, nullptr, 0)) tail_dirty_ = false;
 }
 
@@ -313,11 +338,16 @@ bool RecSession::close_part(RecFiles& f, int64_t end_ms, int64_t now_boot) {
 
 bool RecSession::write_pending(RecFiles& f, int64_t now_boot) {
   for (int guard = 0; guard < 64 && active_; ++guard) {
-    if (w_.pending() == 0) return true;
-    if (!w_.should_flush(now_boot)) return true;
-    // Cut where LittleFS's next block begins: the next append then has no partly written block to copy.
-    const size_t n = w_.block_aligned(part_bytes_);
-    if (!write_some(f, now_boot, n)) return false;
+    if (w_.pending() > 0 && w_.should_flush(now_boot)) {
+      // Cut where LittleFS's next block begins: the next append then has no partly written block to copy.
+      if (!write_some(f, now_boot, write_size())) return false;
+      continue;
+    }
+    // The open step's oldest reading not on the flash is 30 s old: the step as it stands, after
+    // what is pending (a rest left by a block cut), so a power cut loses at most the last 30 s
+    // also with long steps.
+    if (w_.provisional_due(now_boot)) return write_provisional(f, now_boot);
+    return true;
   }
   return true;
 }
@@ -393,7 +423,7 @@ void RecSession::add(RecFiles& f, int64_t t_ms, const float* values, const bool*
     const AddResult r = w_.add(t_ms, values, fresh);
     if (r == AddResult::busy) {
       // A full buffer or gaps still owed: write, then give it again.
-      const size_t n = w_.block_aligned(part_bytes_);
+      const size_t n = write_size();
       if (!write_some(f, now_boot, n > 0 ? n : w_.pending())) {
         ++info_.dropped_readings;  // no room to write now (it ends at the next poll if full)
         return;

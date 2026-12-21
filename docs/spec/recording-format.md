@@ -119,6 +119,9 @@ time, and a gap still takes its place.
 
 Record size: 4 + 12n.
 
+After a power cut the last record may be the open step's provisional record, with the readings it
+had.
+
 ## `marks.bin`
 
 Records of 256 bytes, append-only. A whole event fits: the controller's event names are at most

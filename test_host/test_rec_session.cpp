@@ -2,6 +2,7 @@
 // block cut, the space rule and the full end, the maximum duration, the 60 s tail, the restart
 // parts and their limit, the 49.7-day part, the markers and their limit, the write failures.
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
@@ -25,6 +26,7 @@ struct MemFiles final : RecFiles {
   std::vector<RecInfo> infos;  // every info.json written
   std::map<int, std::vector<uint8_t>> parts;
   std::vector<size_t> append_sizes;  // the size of each write that worked
+  std::vector<uint64_t> write_offsets;  // and where it went
   std::vector<uint8_t> marks;        // marks.bin
   std::vector<Marker> markers;       // its whole, good markers
   std::vector<Ev> events;
@@ -75,7 +77,10 @@ struct MemFiles final : RecFiles {
       --sync_fails;
       return false;
     }
-    if (n > 0) append_sizes.push_back(n);
+    if (n > 0) {
+      append_sizes.push_back(n);
+      write_offsets.push_back(offset);
+    }
     return true;
   }
   uint64_t part_bytes(const RecInfo&, uint16_t k) override { return parts[k].size(); }
@@ -796,4 +801,294 @@ TEST(an_event_marker_keeps_the_events_own_time) {
   CHECK_EQ(r.f.markers[0].t_ms, 12'345u);
   CHECK_EQ(r.f.markers[1].t_ms, 20'000u);
   CHECK_EQ(r.f.markers[2].t_ms, 0u);
+}
+
+// ---- the open step's provisional record (recording.md "Writing") -----------------------------------
+// A power cut loses at most the last 30 s, also with long time steps: when the open step's oldest
+// reading not yet on the flash is 30 s old, the step is written as it stands, after the committed
+// data, and the next write (the step closed, or the next provisional record) overwrites it.
+
+namespace {
+
+// The file as a power cut would leave it: its whole records.
+std::vector<Record> records_of(const std::vector<uint8_t>& file, bool* partial = nullptr) {
+  std::vector<Record> out;
+  MemorySource src(file.data(), file.size());
+  RecReader rd;
+  if (!rd.open(src)) return out;
+  if (partial != nullptr) *partial = rd.partial_tail();
+  for (uint64_t i = 0; i < rd.record_count(); ++i) {
+    Record rec;
+    rd.read(i, rec);
+    out.push_back(rec);
+  }
+  return out;
+}
+
+// The newest reading the file holds (ramp(): a value is the seconds since the part's start), in ms;
+// 0 when none.
+int64_t newest_on_file(const std::vector<uint8_t>& file) {
+  int64_t newest = 0;
+  for (const Record& rec : records_of(file)) {
+    if (!rec.ok || rec.count == 0) continue;
+    const int64_t t = static_cast<int64_t>(std::lround(static_cast<double>(rec.v[0].max) * 1000.0));
+    if (t > newest) newest = t;
+  }
+  return newest;
+}
+
+}  // namespace
+
+// 60 s steps, a reading every 200 ms from 0.2 s: 30 s after the first reading the open step is on
+// the flash with the 151 readings it has (0.2 to 30.2 s).
+TEST(a_long_step_is_on_the_flash_30_s_after_its_first_reading) {
+  Run r;
+  REQUIRE(r.start(info_of(60'000)));
+  r.ramp(30'000);  // readings at 0.2 ... 30.0 s: the first is 29.8 s old
+  CHECK(r.f.append_sizes.empty());
+  r.ramp(200);  // the reading at 30.2 s: the first one is 30 s old
+  REQUIRE(r.f.append_sizes.size() == 1u);
+  CHECK_EQ(r.f.write_offsets[0], static_cast<uint64_t>(kHeaderSize));
+  // A power cut now: the file as it is holds one good record with the readings so far.
+  CHECK_EQ(r.f.parts[1].size(), kHeaderSize + record_size(Kind::steps, 2));
+  bool partial = true;
+  const std::vector<Record> recs = records_of(r.f.parts[1], &partial);
+  CHECK(!partial);
+  REQUIRE(recs.size() == 1u);
+  CHECK(recs[0].ok);
+  CHECK_EQ(recs[0].t_ms, 0);
+  CHECK_EQ(recs[0].count, 151u);
+  CHECK_NEAR(recs[0].v[0].min, 0.2, 1e-4);
+  CHECK_NEAR(recs[0].v[0].max, 30.2, 1e-4);
+  CHECK_NEAR(recs[0].v[0].mean, 15.2, 1e-4);
+  CHECK_NEAR(recs[0].v[1].mean, 15.2, 1e-4);
+  CHECK_EQ(r.f.scan(1).records, 1u);
+}
+
+// The step closing overwrites its provisional record at the same place: one record with all of
+// the step's readings, its own time, no repeat. The next step does the same after it.
+TEST(the_closed_step_overwrites_its_provisional_record) {
+  Run r;
+  REQUIRE(r.start(info_of(60'000)));
+  const size_t rs = record_size(Kind::steps, 2);
+  r.ramp(30'200);  // 30.2 s: the provisional record of step 0
+  REQUIRE(r.f.append_sizes.size() == 1u);
+  r.ramp(30'000);  // 60.2 s: step 0 closed at 60.0 s; its readings since 30.4 s are not 30 s old
+  CHECK_EQ(r.f.append_sizes.size(), 1u);
+  r.ramp(200);  // 60.4 s: they are
+  REQUIRE(r.f.append_sizes.size() == 2u);
+  CHECK_EQ(r.f.write_offsets[1], static_cast<uint64_t>(kHeaderSize));  // the same place
+  CHECK_EQ(r.f.parts[1].size(), kHeaderSize + rs);
+  {
+    const std::vector<Record> recs = records_of(r.f.parts[1]);
+    REQUIRE(recs.size() == 1u);
+    CHECK_EQ(recs[0].t_ms, 0);
+    CHECK_EQ(recs[0].count, 299u);  // 0.2 ... 59.8 s
+    CHECK_NEAR(recs[0].v[0].min, 0.2, 1e-4);
+    CHECK_NEAR(recs[0].v[0].max, 59.8, 1e-4);
+    CHECK_NEAR(recs[0].v[0].mean, 30.0, 1e-4);
+  }
+  r.ramp(29'600);  // 90.0 s: step 1's first reading (60.0 s) is 30 s old
+  REQUIRE(r.f.append_sizes.size() == 3u);
+  CHECK_EQ(r.f.write_offsets[2], static_cast<uint64_t>(kHeaderSize + rs));
+  r.ramp(10'000);
+  r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);  // at 100.0 s
+  CHECK_EQ(r.f.write_offsets.back(), static_cast<uint64_t>(kHeaderSize + rs));
+  CHECK(!r.f.past_end);
+  CHECK_EQ(ramp_part_ok(r.f, 1, 60'000), 2);
+  const std::vector<Record> recs = records_of(r.f.parts[1]);
+  REQUIRE(recs.size() == 2u);
+  CHECK_EQ(recs[0].count, 299u);
+  CHECK_EQ(recs[1].t_ms, 60'000);
+  CHECK_EQ(recs[1].count, 201u);  // 60.0 ... 100.0 s, each once
+  CHECK_NEAR(recs[1].v[0].min, 60.0, 1e-4);
+  CHECK_NEAR(recs[1].v[0].max, 100.0, 1e-4);
+  CHECK_NEAR(recs[1].v[0].mean, 80.0, 1e-3);
+  CHECK_EQ(r.f.parts[1].size(), kHeaderSize + 2 * rs);
+  CHECK_EQ(r.s.bytes(), r.f.parts[1].size());
+  CHECK_EQ(r.s.duration_ms(), 120'000);
+}
+
+// Power cuts at 31 s, 61 s and 91 s: the first finds the provisional record, the second the closed
+// step, the third the closed step and the next step's provisional record.
+TEST(power_cuts_in_a_long_step_find_the_readings_so_far) {
+  Run r;
+  REQUIRE(r.start(info_of(60'000)));
+  r.ramp(31'000);
+  const std::vector<uint8_t> cut31 = r.f.parts[1];
+  r.ramp(30'000);
+  const std::vector<uint8_t> cut61 = r.f.parts[1];
+  r.ramp(30'000);
+  const std::vector<uint8_t> cut91 = r.f.parts[1];
+
+  std::vector<Record> recs = records_of(cut31);
+  REQUIRE(recs.size() == 1u);
+  CHECK_EQ(recs[0].count, 151u);  // 0.2 ... 30.2 s
+  CHECK_NEAR(recs[0].v[0].max, 30.2, 1e-4);
+
+  recs = records_of(cut61);
+  REQUIRE(recs.size() == 1u);
+  CHECK_EQ(recs[0].count, 299u);  // the closed step, not a second record
+  CHECK_NEAR(recs[0].v[0].max, 59.8, 1e-4);
+
+  recs = records_of(cut91);
+  REQUIRE(recs.size() == 2u);
+  CHECK_EQ(recs[0].count, 299u);
+  CHECK_EQ(recs[1].t_ms, 60'000);
+  CHECK_EQ(recs[1].count, 151u);  // 60.0 ... 90.0 s
+  CHECK_NEAR(recs[1].v[0].min, 60.0, 1e-4);
+  CHECK_NEAR(recs[1].v[0].max, 90.0, 1e-4);
+}
+
+// A provisional write that fails (torn, or its fsync failed) is tried again 2 s later at the same
+// place; so is the write of the closed step that replaces it. The file ends clean. Three failures
+// in a row end it with an error and cut the file back to the committed length.
+TEST(a_failed_provisional_write_is_retried_at_the_same_place) {
+  const size_t rs = record_size(Kind::steps, 2);
+  for (int mode = 0; mode < 4; ++mode) {
+    Run r;
+    REQUIRE(r.start(info_of(60'000)));
+    r.ramp(30'000);
+    if (mode == 0) {
+      r.f.torn_writes = 1;
+      r.f.torn_bytes = 7;
+    } else if (mode == 1) {
+      r.f.sync_fails = 1;
+    } else if (mode == 3) {
+      r.f.torn_writes = 3;
+      r.f.torn_bytes = 7;
+    }
+    r.ramp(200);  // 30.2 s: the provisional write
+    if (mode == 3) {
+      r.ramp(5'000);  // the retries at 32.2 and 34.2 s fail too
+      CHECK(!r.s.active());
+      CHECK_EQ(r.f.last_info().end, RecEnd::error);
+      CHECK_EQ(r.f.parts[1].size(), kHeaderSize);  // cut back to the committed length
+      CHECK(!r.f.past_end);
+      continue;
+    }
+    r.ramp(2'000);  // 32.2 s: the retry
+    CHECK(r.s.active());
+    bool partial = true;
+    std::vector<Record> recs = records_of(r.f.parts[1], &partial);
+    CHECK(!partial);
+    REQUIRE(recs.size() == 1u);
+    CHECK_EQ(recs[0].count, mode == 2 ? 151u : 161u);  // the retry holds the readings up to 32.2 s
+    r.ramp(28'000);  // 60.2 s
+    if (mode == 2) {
+      r.f.torn_writes = 1;
+      r.f.torn_bytes = 7;
+    }
+    r.ramp(200);  // 60.4 s: the closed step's write in mode 2 (torn)
+    if (mode == 2) CHECK_EQ(r.f.parts[1].size(), kHeaderSize + 7);
+    // 62.4 s: mode 2 the retry; modes 0 and 1 the closed step's write (its readings after the
+    // retried provisional record, from 32.4 s, are 30 s old).
+    r.ramp(2'000);
+    recs = records_of(r.f.parts[1], &partial);
+    CHECK(!partial);
+    REQUIRE(recs.size() == 1u);
+    CHECK_EQ(recs[0].count, 299u);
+    r.ramp(40'000);
+    r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);
+    CHECK(!r.f.past_end);
+    CHECK_EQ(ramp_part_ok(r.f, 1, 60'000), 2);
+    CHECK_EQ(r.f.parts[1].size(), kHeaderSize + 2 * rs);
+    CHECK_EQ(r.f.scan(1).bad_records, 0u);
+    CHECK_EQ(r.s.bytes(), r.f.parts[1].size());
+  }
+}
+
+// Every time step: at any moment, a power cut loses at most the last 30 s of readings.
+TEST(a_power_cut_loses_at_most_30_s_at_every_time_step) {
+  for (uint32_t step : {0u, 1000u, 2000u, 5000u, 10'000u, 30'000u, 60'000u}) {
+    Run r;
+    REQUIRE(r.start(info_of(step)));
+    int64_t worst = 0;
+    for (int k = 0; k < 5 * 60 * 5; ++k) {
+      r.ramp(200);
+      const int64_t now_rel = r.now - r.s.part().start_boot_ms;
+      int64_t on_file = 0;
+      if (step == 0) {
+        for (const Record& rec : records_of(r.f.parts[1]))
+          if (rec.ok && rec.t_ms > on_file) on_file = rec.t_ms;
+      } else {
+        on_file = newest_on_file(r.f.parts[1]);
+      }
+      // The readings lost: from the first one after on_file up to now.
+      const int64_t lost = now_rel - (on_file + 200);
+      if (lost > worst) worst = lost;
+    }
+    if (worst > 30'000) std::printf("  step %u ms: a power cut could lose %lld ms\n", step, static_cast<long long>(worst));
+    CHECK(worst <= 30'000);
+  }
+}
+
+// The ends close a step whose provisional record is on the flash: the closed record replaces it,
+// once, with each reading counted once (the maximum duration, the 60 s tail, a reboot's flush).
+TEST(an_end_replaces_the_provisional_record_with_the_closed_step) {
+  const size_t rs = record_size(Kind::steps, 2);
+  {
+    Run r;
+    RecInfo i = info_of(60'000);
+    i.max_duration_ms = 45'000;
+    REQUIRE(r.start(i));
+    r.ramp(46'000);
+    CHECK(!r.s.active());
+    CHECK_EQ(r.f.last_info().end, RecEnd::max_duration);
+    CHECK_EQ(r.f.parts[1].size(), kHeaderSize + rs);
+    const std::vector<Record> recs = records_of(r.f.parts[1]);
+    REQUIRE(recs.size() == 1u);
+    CHECK_EQ(recs[0].count, 224u);  // 0.2 ... 44.8 s; the reading at 45 s is past the limit
+    CHECK_NEAR(recs[0].v[0].max, 44.8, 1e-4);
+    for (uint64_t at : r.f.write_offsets) CHECK_EQ(at, static_cast<uint64_t>(kHeaderSize));
+    CHECK_EQ(r.s.bytes(), r.f.parts[1].size());
+  }
+  {
+    Run r;
+    RecInfo i = info_of(60'000);
+    i.source = Source::charge;
+    REQUIRE(r.start(i));
+    r.ramp(40'000);
+    r.s.session_ended(r.now);  // the tail ends at 100 s
+    r.ramp(59'800);
+    CHECK(r.s.active());
+    CHECK_EQ(r.f.write_offsets.back(), static_cast<uint64_t>(kHeaderSize + rs));  // step 1's provisional record (90 s)
+    r.ramp(200);
+    CHECK(!r.s.active());
+    CHECK_EQ(r.f.last_info().end, RecEnd::session_ended);
+    CHECK_EQ(ramp_part_ok(r.f, 1, 60'000), 2);
+    const std::vector<Record> recs = records_of(r.f.parts[1]);
+    REQUIRE(recs.size() == 2u);
+    CHECK_EQ(recs[0].count, 299u);
+    CHECK_EQ(recs[1].count, 201u);  // 60.0 ... 100.0 s
+    CHECK_EQ(r.s.bytes(), r.f.parts[1].size());
+  }
+  {
+    Run r;
+    REQUIRE(r.start(info_of(60'000)));
+    r.ramp(45'000);
+    REQUIRE(r.f.append_sizes.size() == 1u);  // the provisional record at 30.2 s
+    r.s.flush_for_reboot(r.f, r.now);
+    CHECK_EQ(r.f.parts[1].size(), kHeaderSize + rs);
+    const std::vector<Record> recs = records_of(r.f.parts[1]);
+    REQUIRE(recs.size() == 1u);
+    CHECK_EQ(recs[0].count, 225u);  // 0.2 ... 45.0 s
+    CHECK_EQ(r.f.last_info().parts[0].length_ms, 45'000);
+    CHECK_EQ(r.s.bytes(), r.f.parts[1].size());
+  }
+  {
+    // The flash full when the step closes: the provisional record stays, with the readings it has.
+    Run r;
+    REQUIRE(r.start(info_of(60'000)));
+    r.ramp(30'200);
+    REQUIRE(r.f.append_sizes.size() == 1u);
+    r.f.free_bytes = 100;
+    r.ramp(31'000);
+    CHECK(!r.s.active());
+    CHECK_EQ(r.f.last_info().end, RecEnd::full);
+    CHECK_EQ(r.f.parts[1].size(), kHeaderSize + rs);
+    const std::vector<Record> recs = records_of(r.f.parts[1]);
+    REQUIRE(recs.size() == 1u);
+    CHECK_EQ(recs[0].count, 151u);
+  }
 }
