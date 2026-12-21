@@ -3,7 +3,7 @@
    the third way. Per channel its settings, its counts and a test; then every event the controller
    knows, each on or off. Reading needs nothing; every change and the test need the admin PIN. The
    ntfy token and the webhook secret are never shown. */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, errorMessage } from '../../api/client';
 import type { Notify, NotifyConfig, NotifyCounts, NotifyEvent } from '../../api/types';
 import { useLoad } from '../../lib/hooks';
@@ -41,6 +41,15 @@ export default function NotifyPage() {
   // counts and tests move on their own: look again every 1.5 s while a test waits, every 10 s
   // while a channel is on, and on the settings' event
   useEffect(() => onDeviceEvent((e) => e.name === 'notify_changed' && reload()), [reload]);
+  // the ntfy topic and the webhook address come only with admin: load again when that changes
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    reload(); // the cards start again when the topic and the address appear or go (their keys)
+  }, [admin, reload]);
   const testing = data ? data.ntfy.test === 'waiting' || data.webhook.test === 'waiting' : false;
   const anyOn = data ? data.ntfy.on || data.webhook.on : false;
   useEffect(() => {
@@ -117,8 +126,8 @@ export default function NotifyPage() {
       </Card>
       {data ? (
         <>
-          <NtfyCard key={`n${formKey}`} data={data} busy={busy !== null} err={errs.ntfy} save={(b) => save('ntfy', { ntfy: b })} />
-          <WebhookCard key={`w${formKey}`} data={data} busy={busy !== null} err={errs.webhook} save={(b) => save('webhook', { webhook: b })} />
+          <NtfyCard key={`n${formKey}-${data.ntfy.topic === null ? 'h' : 's'}`} data={data} busy={busy !== null} err={errs.ntfy} save={(b) => save('ntfy', { ntfy: b })} />
+          <WebhookCard key={`w${formKey}-${data.webhook.url === null ? 'h' : 's'}`} data={data} busy={busy !== null} err={errs.webhook} save={(b) => save('webhook', { webhook: b })} />
           <Card title="MQTT" sub="every event, for automations" testId="notify-mqtt">
             {data.mqtt.enabled ? (
               <p>
@@ -152,17 +161,20 @@ function ChannelStatus({ c, on, testId }: { c: NotifyCounts; on: boolean; testId
 
 function NtfyCard({ data, busy, err, save }: { data: Notify; busy: boolean; err?: string; save: (b: NonNullable<NotifyConfig['ntfy']>) => void }) {
   const n = data.ntfy;
+  /** without admin the controller does not send the topic: it can be neither shown nor changed */
+  const hidden = n.topic === null;
   const [server, setServer] = useState(n.server || NTFY_DEFAULT_SERVER);
-  const [topic, setTopic] = useState(n.topic);
+  const [topic, setTopic] = useState(n.topic ?? '');
   const [token, setToken] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
-  const dirty = server !== n.server || topic !== n.topic || token !== '';
-  const check = (on: boolean) => (on ? ntfyProblem({ server, topic, token }) : null);
+  const dirty = server !== n.server || (!hidden && topic !== n.topic) || token !== '';
   const submit = (on: boolean) => {
-    const p = check(on);
+    // checked here only when the whole setting is known (a hidden topic is checked by the controller)
+    const p = on && !hidden ? ntfyProblem({ server, topic, token }) : null;
     setProblem(p);
     if (p) return;
-    save({ on, server, topic, ...(token ? { token } : {}) });
+    // only what changed: switching on or off never sends a topic the page does not know
+    save({ on, ...(server !== n.server ? { server } : {}), ...(!hidden && topic !== n.topic ? { topic } : {}), ...(token ? { token } : {}) });
   };
   const subscribe = `${server.replace(/\/+$/, '')}/${topic}`;
   return (
@@ -178,12 +190,25 @@ function NtfyCard({ data, busy, err, save }: { data: Notify; busy: boolean; err?
         </label>
         <label className="field">
           <span className="label">Topic</span>
-          <input value={topic} onChange={(e) => (setTopic(e.target.value.trim()), setProblem(null))} placeholder="rd6024-…" spellCheck={false} autoCapitalize="off" maxLength={64} data-testid="ntfy-topic-input" />
+          <input
+            value={topic}
+            disabled={hidden}
+            onChange={(e) => (setTopic(e.target.value.trim()), setProblem(null))}
+            placeholder={hidden ? (n.topic_set ? 'Set: unlock to see or change it' : 'Unlock to set it') : 'rd6024-…'}
+            spellCheck={false}
+            autoCapitalize="off"
+            maxLength={64}
+            data-testid="ntfy-topic-input"
+          />
           <small>
-            <button className="linkbtn" onClick={() => (setTopic(randomTopic()), setProblem(null))} data-testid="ntfy-random">
-              Make up a topic
-            </button>{' '}
-            <span className="muted">On ntfy.sh anyone who knows the topic can read it: make it hard to guess.</span>
+            {hidden ? null : (
+              <>
+                <button className="linkbtn" onClick={() => (setTopic(randomTopic()), setProblem(null))} data-testid="ntfy-random">
+                  Make up a topic
+                </button>{' '}
+              </>
+            )}
+            <span className="muted">On ntfy.sh anyone who knows the topic can read it: make it hard to guess. It is shown only with the admin PIN.</span>
           </small>
         </label>
       </div>
@@ -198,7 +223,7 @@ function NtfyCard({ data, busy, err, save }: { data: Notify; busy: boolean; err?
           </small>
         ) : null}
       </label>
-      {topic ? (
+      {topic && !hidden ? (
         <p className="small">
           In the ntfy app, subscribe to <code>{topic}</code>
           {server.replace(/\/+$/, '') !== NTFY_DEFAULT_SERVER ? (
@@ -227,15 +252,17 @@ function NtfyCard({ data, busy, err, save }: { data: Notify; busy: boolean; err?
 
 function WebhookCard({ data, busy, err, save }: { data: Notify; busy: boolean; err?: string; save: (b: NonNullable<NotifyConfig['webhook']>) => void }) {
   const w = data.webhook;
-  const [url, setUrl] = useState(w.url);
+  /** without admin the controller does not send the address */
+  const hidden = w.url === null;
+  const [url, setUrl] = useState(w.url ?? '');
   const [secret, setSecret] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
-  const dirty = url !== w.url || secret !== '';
+  const dirty = (!hidden && url !== w.url) || secret !== '';
   const submit = (on: boolean) => {
-    const p = on ? webhookProblem({ url, secret }) : null;
+    const p = on && !hidden ? webhookProblem({ url, secret }) : null;
     setProblem(p);
     if (p) return;
-    save({ on, url, ...(secret ? { secret } : {}) });
+    save({ on, ...(!hidden && url !== w.url ? { url } : {}), ...(secret ? { secret } : {}) });
   };
   return (
     <Card title="Webhook" sub="a POST to an address of yours" testId="notify-webhook" className="nt-card">
@@ -245,8 +272,17 @@ function WebhookCard({ data, busy, err, save }: { data: Notify; busy: boolean; e
       </div>
       <label className="field">
         <span className="label">Address</span>
-        <input value={url} onChange={(e) => (setUrl(e.target.value.trim()), setProblem(null))} placeholder="http://homeassistant.local:8123/api/webhook/rd6024" spellCheck={false} autoCapitalize="off" maxLength={255} data-testid="webhook-url-input" />
-        <small className="muted">The controller sends a JSON body with the event, its title and its sentence. In Home Assistant: an automation with a webhook trigger.</small>
+        <input
+          value={url}
+          disabled={hidden}
+          onChange={(e) => (setUrl(e.target.value.trim()), setProblem(null))}
+          placeholder={hidden ? (w.url_set ? 'Set: unlock to see or change it' : 'Unlock to set it') : 'http://homeassistant.local:8123/api/webhook/rd6024'}
+          spellCheck={false}
+          autoCapitalize="off"
+          maxLength={255}
+          data-testid="webhook-url-input"
+        />
+        <small className="muted">The controller sends a JSON body with the event, its title and its sentence. In Home Assistant: an automation with a webhook trigger. The address is shown only with the admin PIN: a Home Assistant webhook id is its only key.</small>
       </label>
       <label className="field">
         <span className="label">Secret {w.secret_set ? '(set)' : '(optional)'}</span>

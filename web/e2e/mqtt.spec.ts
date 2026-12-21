@@ -164,6 +164,14 @@ test('notifications: ntfy, a webhook, a test on both channels, the event list', 
   await expect(page.getByTestId('ev-stop')).toBeChecked();
   await expect(ev).toContainText('All as by default.');
 
+  // locked again: the topic and the address are not shown any more
+  await page.getByTestId('notify').getByRole('button', { name: 'Lock' }).click();
+  await expect(page.getByTestId('ntfy-topic-input')).toBeDisabled();
+  await expect(page.getByTestId('ntfy-topic-input')).toHaveValue('');
+  await expect(page.getByTestId('ntfy-topic-input')).toHaveAttribute('placeholder', 'Set: unlock to see or change it');
+  await expect(page.getByTestId('webhook-url-input')).toHaveValue('');
+  await expect(page.getByTestId('notify-ntfy')).toContainText('ntfy on');
+
   // the help article opens from the card
   await page.getByTestId('notify').getByRole('button', { name: /help/i }).click();
   await expect(page.getByText('Not too many messages')).toBeVisible();

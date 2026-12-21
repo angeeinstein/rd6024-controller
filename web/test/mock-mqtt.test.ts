@@ -13,6 +13,7 @@ function device() {
   const cookie = (call('POST', '/api/admin/unlock', { pin: ADMIN_PIN }).headers?.['Set-Cookie'] ?? '').split(';')[0];
   const mqtt = () => (call('GET', '/api/mqtt').body as { mqtt: Mqtt }).mqtt;
   const notify = () => (call('GET', '/api/notify').body as { notify: Notify }).notify;
+  const notifyAdmin = () => (call('GET', '/api/notify', undefined, cookie).body as { notify: Notify }).notify;
   const putMqtt = (body: unknown) => call('PUT', '/api/mqtt', body, cookie);
   const putNotify = (body: unknown) => call('PUT', '/api/notify', body, cookie);
   const hook = (body: unknown) => call('POST', '/api/_mock', body, cookie);
@@ -26,7 +27,7 @@ function device() {
     d.tick();
   };
   d.drain();
-  return { d, call, cookie, mqtt, notify, putMqtt, putNotify, hook, events, advance };
+  return { d, call, cookie, mqtt, notify, notifyAdmin, putMqtt, putNotify, hook, events, advance };
 }
 
 const errorOf = (r: { body?: unknown }) => (r.body as { error: string }).error;
@@ -137,6 +138,9 @@ describe('mock: MQTT', () => {
     // STOP with commands off, any payload, retained
     hook({ mqtt_message: { topic: 'rd6024/1a2b3c/set/stop', payload: '', retained: true } });
     expect(d.state().stop_latched).toBe(true);
+    expect(events().filter((e) => e.name === 'mqtt_retained').map((e) => e.text)).toEqual([
+      'STOP from a retained MQTT message (set/stop): it repeats at every connect. To clear it, publish an empty retained message to that topic (that presses STOP once more).',
+    ]);
     // v_set with commands off: refused with the core's sentence
     hook({ mqtt_message: { topic: 'rd6024/1a2b3c/set/v_set', payload: '12' } });
     let refused = events().filter((e) => e.name === 'mqtt_command_refused');
@@ -165,8 +169,8 @@ describe('mock: notifications', () => {
   it('lists every known event with title, level, default and choice; both channels off', () => {
     const { notify } = device();
     const n = notify();
-    expect(n.ntfy).toMatchObject({ on: false, server: 'https://ntfy.sh', topic: '', token_set: false, sent: 0, test: 'none' });
-    expect(n.webhook).toMatchObject({ on: false, url: '', secret_set: false });
+    expect(n.ntfy).toMatchObject({ on: false, server: 'https://ntfy.sh', topic: null, topic_set: false, token_set: false, sent: 0, test: 'none' });
+    expect(n.webhook).toMatchObject({ on: false, url: null, url_set: false, secret_set: false });
     expect(n.device).toBe('RD6024 (1a2b3c)');
     const byName = Object.fromEntries(n.events.map((e) => [e.name, e]));
     expect(byName.charge_done).toEqual({ name: 'charge_done', title: 'Charge done', level: 'info', default: true, on: true });
@@ -195,6 +199,18 @@ describe('mock: notifications', () => {
       expect(r.status, JSON.stringify(body)).toBe(422);
       expect(errorOf(r)).toBe(sentence);
     }
+  });
+
+  it('shows the ntfy topic and the webhook address only to an admin', () => {
+    const { putNotify, notify, notifyAdmin } = device();
+    expect(putNotify({ ntfy: { topic: 'rd6024-private' }, webhook: { url: 'http://ha.local:8123/api/webhook/abc123' } }).status).toBe(200);
+    const anyone = notify();
+    expect(anyone.ntfy).toMatchObject({ topic: null, topic_set: true });
+    expect(anyone.webhook).toMatchObject({ url: null, url_set: true });
+    expect(JSON.stringify(anyone)).not.toMatch(/rd6024-private|abc123/);
+    const admin = notifyAdmin();
+    expect(admin.ntfy.topic).toBe('rd6024-private');
+    expect(admin.webhook.url).toBe('http://ha.local:8123/api/webhook/abc123');
   });
 
   it('keeps the token and the secret secret, and records the change without them', () => {

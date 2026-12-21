@@ -136,9 +136,18 @@ Under `<prefix>/<component>/rd6024_<device id>/<object>/config` (retained, QoS 1
   out while not known; `configuration_url`: the web UI, left out unless it is a valid http(s)
   URL (Home Assistant refuses the whole config otherwise).
 - Every entity: `unique_id` `rd6024_<device id>_<object>` (stable: it never changes with the
-  name, the root or the model), `availability_topic` `<root>/status` (the default payloads
+  name, the root or the model), availability on `<root>/status` (the default payloads
   `online`/`offline` are ours), and an `origin` block (`rd6024-controller`, the version, the
   repository as `support_url`).
+- **A stale reading never looks current** (`ha::link_gated`): the readings of the supply and the
+  commands that act on them (`v`, `i`, `p`, `v_set`, `i_set`, `v_in`, `temp_int`, `temp_ext`,
+  `ah`, `wh`, `output_on`, `cc`, `protection`, the `output` switch and the two numbers) have a
+  second availability entry, `<root>/state` with the template
+  `{{ 'online' if value_json.link == 'ok' else 'offline' }}`, and `availability_mode` `all`: they
+  are unavailable in Home Assistant while the supply link is `stale`, `lost`, `local` or `none`.
+  The others keep `availability_topic` `<root>/status` alone: the link itself (`link`,
+  `link_ok`), `stop_latched` (the controller's own state), the charge, run and recording entities,
+  and the STOP and Release STOP buttons (STOP always works).
 
 | Object | Component | Name | Topic | device_class | state_class | Unit | Template |
 |---|---|---|---|---|---|---|---|
@@ -185,9 +194,12 @@ Under `<prefix>/<component>/rd6024_<device id>/<object>/config` (retained, QoS 1
 - **Home Assistant restarts:** the controller subscribes to `<prefix>/status`; on `online`
   (`ha::is_birth`) it publishes the discovery and the state again.
 - **Removal:** an entity that is no longer wanted (commands switched off) gets an empty retained
-  config, which removes it. When discovery or MQTT is switched off, every config is removed the
-  same way before the client disconnects.
-- Each config is at most about 1000 bytes; the buffer is 1280 (`ha::kConfigMax`).
+  config (a message without payload), which removes it. When discovery or MQTT is switched off,
+  every config is removed the same way before the client disconnects (at most 3 s in all, and
+  only while connected). `ha::plan` decides per entity: a config, a removal, or nothing when the
+  config could not be built, so a removal never carries a payload and a failed build never
+  removes an entity.
+- Each config is at most about 1150 bytes; the buffer is 1280 (`ha::kConfigMax`).
 
 ### Commands (off by default)
 | Topic | Payload | Accepted with commands off | Accepted retained |
@@ -202,8 +214,17 @@ Under `<prefix>/<component>/rd6024_<device id>/<object>/config` (retained, QoS 1
   at most 24 characters, finite, at most 10⁶ in size and not negative. `-0` is 0.
 - **Retained messages** (the broker hands out a stored message when the controller subscribes)
   are refused unless the command only makes the supply safer: a stored `ON` must never switch
-  the output on at the next connect.
-- **STOP always works:** any payload, retained or not, commands on or off.
+  the output on at the next connect. A retained `set/output OFF` or `set/stop` is accepted and
+  therefore runs again at **every** connect; each time the event `mqtt_retained` (warning) says
+  so and how to clear it: publish an empty retained message to that topic (for `set/stop` that
+  presses STOP once more, as any message there does).
+- **STOP always works:** any payload, retained or not, commands on or off. The firmware runs it in
+  esp-mqtt's event handler itself, as the message arrives (`psu_service_stop` is lock-free): it
+  never waits behind a queue, a busy task or a change of the settings.
+- **No late commands** (`mqtt::check_age`): `set/output ON`, `set/v_set`, `set/i_set` and
+  `set/stop_release` that waited more than 2 s between their arrival and their turn are refused
+  ("Ignored a late output ON command: it waited more than 2 s to run, so it may no longer be
+  meant. Send it again."). `set/output OFF` and STOP always run.
 - An accepted command goes through the guard **exactly as the web UI's request**: source
   `manual` (an MQTT client is one more screen of manual control; `remote` is benchlink's, which
   takes ownership of the output first). The firmware calls the same path as `POST /api/output`,
@@ -213,8 +234,12 @@ Under `<prefix>/<component>/rd6024_<device id>/<object>/config` (retained, QoS 1
 - A command the parser refuses (commands off, retained, a bad payload, an unknown `set/...`
   topic) raises `mqtt_command_refused` (warning) with the parser's sentence, for example "MQTT
   commands are off: only set/output OFF and set/stop are accepted. An admin can turn them on in
-  the MQTT settings." Topics that are not under `<root>/set/` are ignored without a word.
-- Subscription: `<root>/set/+`, QoS 1.
+  the MQTT settings." Topics that are not under `<root>/set/` are ignored without a word. At most
+  one such event per command topic every 10 s and at most one every 2 s in all; the next event
+  says how many were refused in between.
+- Subscription: `<root>/set/+`, QoS 1. If the broker refuses it (its access rules), the status
+  says so and the event `mqtt_subscribe_failed` (warning) is raised: commands and STOP over MQTT
+  then cannot arrive.
 
 ## Notifications
 
@@ -316,15 +341,32 @@ The endpoints are in `docs/spec/api.md`, sections "MQTT" and "Notifications": `G
 ## Firmware
 - `src/app/mqtt_service.cpp` (the header is `mqtt_service.h`: ESP-IDF's esp-mqtt already has a
   `mqtt_client.h`): one task, PSRAM stack, owns the esp-mqtt client. esp-mqtt's own task (internal
-  RAM, 6 KB, the TLS handshake) only copies connection events and incoming messages (a queue of 8;
-  a full queue drops the message and counts it as refused). Reconnects are ours (esp-mqtt's auto
-  reconnect is off): 2 s, doubled per failure up to 60 s, at once when the Wi-Fi comes back.
-  QoS 1 messages wait in esp-mqtt's outbox (internal RAM) until the broker acknowledges them, so
-  the discovery walk and event bursts are paced to keep it under 6 KB (limit 16 KB). Events
-  published after a reconnect: those still in the ring and at most 5 min old.
+  RAM, 6 KB, the TLS handshake) runs STOP itself (it matches `<root>/set/stop`, set before the
+  client starts) and otherwise only copies: connection events in their order (a connect and a loss
+  in one tick are replayed in that order, so the controller reconnects), SUBACK failures, and the
+  other incoming messages with their arrival time (a queue of 8; a full queue drops the message
+  and counts it as refused). Reconnects are ours (esp-mqtt's auto reconnect is off): 2 s, doubled
+  per failure up to 60 s, at once when the Wi-Fi comes back. Before a connected client is replaced
+  (another broker, user, password or certificate) it publishes `offline` there; with a new root it
+  clears the old root's retained topics instead.
+- Every publish goes into esp-mqtt's outbox (`esp_mqtt_client_enqueue`, also QoS 0), which is in
+  PSRAM (`CONFIG_MQTT_OUTBOX_DATA_ON_EXTERNAL_MEMORY`), and esp-mqtt's task sends it: a stalled
+  socket never blocks the MQTT task. esp-mqtt sends one queued message per loop and polls for
+  incoming data in between; `CONFIG_MQTT_POLL_READ_TIMEOUT_MS` is 20 ms (default 1000), so up to
+  50 messages a second go out. The discovery walk and event bursts are paced to keep the outbox
+  under 6 KB (limit 16 KB). Events: from the oldest in the ring at boot (so the boot's own alarms
+  go out), and none older than 5 min (after a long disconnect they are in the event log only).
 - `src/app/notifier.cpp`: one sending task, PSRAM stack, esp_http_client with the CA bundle for
   https, 10 s per try, no redirects. The core's `Notifier` lives in PSRAM under a mutex; the API
-  reads and changes it there, the task sends outside the lock.
+  reads and changes it there, the task sends outside the lock. It reads the event ring from the
+  oldest event at boot; events the ring dropped before they were read are counted as dropped on
+  every channel that is on (`Queue::lost`), so the next message says so. A send whose channel was
+  switched off meanwhile ends as `stale`: no error is recorded for it.
+- The ntfy topic and the webhook address work like passwords (anyone who knows a topic on ntfy.sh
+  can read it; a Home Assistant webhook id is its only key): `GET /api/notify` and the backup show
+  them only with admin.
+- A PUT writes the secrets, the event choices and then the settings; when a later write fails,
+  the earlier ones are written back as they were, so a 500 means nothing changed.
 - `src/app/psu_mqtt.h`: the typed snapshot of the psu service for the payloads and discovery.
 - NVS: `mqtt/cfg`, `mqtt/pass`, `mqtt/ca`, `notify/cfg`, `notify/ntfy_token`, `notify/wh_secret`,
   `notify/events` (`src/app/store.h`).

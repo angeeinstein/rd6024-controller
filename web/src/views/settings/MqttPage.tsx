@@ -160,7 +160,7 @@ export default function MqttPage() {
                 : 'A client of the broker can only switch the output off and press STOP. Everything else is refused, and the refusal shows as an event.'}
             </p>
             <p className="note">
-              <b>STOP always works</b>: <code>{data.root}/set/stop</code> with any message, also with commands off. Commands sent with the retain flag are refused (except output off and STOP), so a stored “ON” never switches the output on at the next connect.
+              <b>STOP always works</b>: <code>{data.root}/set/stop</code> with any message, also with commands off. Commands sent with the retain flag are refused (except output off and STOP, which then run again at every connect: clear them by publishing an empty retained message to the topic), so a stored “ON” never switches the output on at the next connect. A command that could not run within 2 s is refused rather than run late; STOP runs the moment it arrives.
             </p>
             {errs.commands ? (
               <p className="err-text" role="alert">

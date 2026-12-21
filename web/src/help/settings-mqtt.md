@@ -44,6 +44,8 @@ The values are JSON. **A value that is not known is `null`, never 0**, and every
 
 With **discovery on** (the default), Home Assistant's MQTT integration finds the device **RD6024 (1a2b3c)** with: output voltage, current and power; the voltage and current set; input voltage, internal and probe temperature; the charge and energy counters (the energy counter can feed the energy dashboard); the charge phase, state of charge and time left; the program step; the supply link; output on, constant current, protection tripped, STOP latched, charging and recording; and a **STOP** button. With commands allowed, also the **Output** switch and the **Set voltage** and **Set current** numbers (their range is your limits).
 
+The readings (voltage, current, power, the setpoints, the temperatures, the counters, output on, constant current, protection) and the output switch and setpoint numbers show as **unavailable** in Home Assistant while the supply does not answer (link stale or lost, Local mode, no supply): a value that is no longer current never looks current. The supply link, STOP latched, the charge, the program, the recording and the STOP button stay available.
+
 When Home Assistant restarts, the controller announces everything again. Switching discovery or MQTT off removes the device from Home Assistant. Change the **discovery prefix** only if you changed it in Home Assistant's MQTT settings (default `homeassistant`).
 
 ## Commands from MQTT
@@ -61,7 +63,11 @@ With **commands allowed** (it asks once more), a client can also send:
 
 Each command goes through the same checks as this web page, as manual control: it is refused above your limits, while a charge or a program owns the output, in Local mode, while STOP is latched or while the supply does not answer, with the usual event ("Setpoint refused"). Switching the output off also ends a charge or a program, as on the Control screen. Events name the source as "MQTT".
 
-A command sent with the **retain** flag is refused (except output off and STOP): a stored "ON" must never switch the output on when the controller connects again. A refused command shows as the event **MQTT command refused** with the reason, at most once per topic every 10 s.
+A command sent with the **retain** flag is refused (except output off and STOP): a stored "ON" must never switch the output on when the controller connects again. A retained `OFF` or STOP is accepted, and so it runs again at **every** connect; each time the event **Retained MQTT command** says so. To clear it, publish an empty retained message to that topic (with mosquitto: `mosquitto_pub -t rd6024/1a2b3c/set/stop -r -n`); for `set/stop` that presses STOP once more, as any message there does.
+
+A command that could not run within 2 s of its arrival (the controller was busy) is not run late: output ON, a voltage, a current and Release STOP are then refused ("Ignored a late … command"); send it again. Output OFF and STOP always run, however late. STOP is not queued at all: it runs the moment the message arrives.
+
+A refused command shows as the event **MQTT command refused** with the reason, at most once per topic every 10 s and at most once every 2 s in all; the next one says how many were refused in between. If the broker does not let the controller subscribe to `…/set/+` (its access rules), the status says so and the event **MQTT commands not subscribed** appears: then neither commands nor STOP over MQTT reach the controller.
 
 Anything that can publish to your broker can use the commands: protect the broker with a user name and password.
 

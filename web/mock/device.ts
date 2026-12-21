@@ -1378,8 +1378,8 @@ export class MockDevice {
   }
 
   /** GET /api/notify: the MQTT event topic carries every event while MQTT is on. */
-  private notifyView() {
-    return this.notify.view({ enabled: this.mqtt.enabled, connected: this.mqtt.connected(), topic: `${this.mqtt.rootInUse()}/event` });
+  private notifyView(admin: boolean) {
+    return this.notify.view({ enabled: this.mqtt.enabled, connected: this.mqtt.connected(), topic: `${this.mqtt.rootInUse()}/event` }, admin);
   }
 
   // ------------------------------------------------------------------ admin
@@ -1600,17 +1600,17 @@ export class MockDevice {
         return problem ? err(422, problem) : ok({ mqtt: this.mqtt.view() });
       }
       case 'GET /api/notify':
-        return ok({ notify: this.notifyView() });
+        return ok({ notify: this.notifyView(admin) });
       case 'PUT /api/notify': {
         if (!admin) return needAdmin();
         const problem = this.notify.put(req.body);
         this.flushMqttEvents();
-        return problem ? err(422, problem) : ok({ notify: this.notifyView() });
+        return problem ? err(422, problem) : ok({ notify: this.notifyView(true) });
       }
       case 'POST /api/notify/test': {
         if (!admin) return needAdmin();
         const problem = this.notify.test(this.tMs());
-        return problem ? err(409, problem) : ok({ notify: this.notifyView() });
+        return problem ? err(409, problem) : ok({ notify: this.notifyView(true) });
       }
       case 'POST /api/_mock': {
         // test hooks of the mock only (not in the spec)

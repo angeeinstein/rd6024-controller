@@ -1113,8 +1113,12 @@ export interface NotifyEvent {
 
 /** GET /api/notify. */
 export interface Notify {
-  ntfy: { on: boolean; server: string; topic: string; token_set: boolean } & NotifyCounts;
-  webhook: { on: boolean; url: string; secret_set: boolean } & NotifyCounts;
+  /** topic: null without admin (anyone who knows a topic on ntfy.sh can read it); topic_set says
+      whether one is set */
+  ntfy: { on: boolean; server: string; topic: string | null; topic_set: boolean; token_set: boolean } & NotifyCounts;
+  /** url: null without admin (a Home Assistant webhook id is its only key); url_set says whether
+      one is set */
+  webhook: { on: boolean; url: string | null; url_set: boolean; secret_set: boolean } & NotifyCounts;
   /** the MQTT event topic carries every event while MQTT is on */
   mqtt: { enabled: boolean; connected: boolean; topic: string };
   events: NotifyEvent[];

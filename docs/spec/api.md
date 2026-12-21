@@ -733,8 +733,17 @@ The topics, the payloads, the discovery and the command rules are in
 **Events:** `mqtt_connected` (info), `mqtt_disconnected` (warning: a connection was lost, with the
 reason), `mqtt_failed` (warning: the first failed attempt after a start or a change; then quiet
 until a connection succeeds), `mqtt_changed` (info: what changed, e.g. "MQTT: off → on; commands
-off → on.", never a secret), `mqtt_command_refused` (warning: the parser's sentence, at most one
-per command topic every 10 s; the next one says how many were refused in between).
+off → on.", never a secret), `mqtt_command_refused` (warning: the parser's sentence, also for a
+command that waited over 2 s; at most one per command topic every 10 s and one every 2 s in all;
+the next one says how many were refused in between), `mqtt_retained` (warning: a retained
+`set/output OFF` or `set/stop` ran at the connect; it repeats at every connect until an empty
+retained message clears it), `mqtt_subscribe_failed` (warning: the broker refused the
+subscription to `<root>/set/+`, so commands and STOP over MQTT cannot arrive; `status.text` says
+so too).
+
+Home Assistant: the readings and the commands that act on them are available only while the
+supply link is `ok` (a second availability entry on `<root>/state`), so stale values show as
+unavailable (`docs/spec/mqtt-notify.md`).
 
 ## Notifications (PLAN 5, `docs/spec/mqtt-notify.md` "Notifications")
 
@@ -761,17 +770,22 @@ per command topic every 10 s; the next one says how many were refused in between
 
 `<notify>`:
 ```json
-{"ntfy": {"on": true, "server": "https://ntfy.sh", "topic": "rd6024-k3v9...", "token_set": false,
+{"ntfy": {"on": true, "server": "https://ntfy.sh", "topic": "rd6024-k3v9...", "topic_set": true,
+          "token_set": false,
           "sent": 12, "waiting": 0, "dropped": 0, "folded": 3,
           "test": "delivered", "test_error": null, "last_error": null},
- "webhook": {"on": false, "url": "", "secret_set": false, "sent": 0, "waiting": 0, "dropped": 0,
+ "webhook": {"on": false, "url": "", "url_set": false, "secret_set": false, "sent": 0, "waiting": 0, "dropped": 0,
              "folded": 0, "test": "none", "test_error": null, "last_error": null},
  "mqtt": {"enabled": true, "connected": true, "topic": "rd6024/1a2b3c/event"},
  "events": [{"name": "charge_done", "title": "Charge done", "level": "info", "default": true, "on": true}, ...],
  "device": "RD6024 (1a2b3c)"}
 ```
+- `topic` and `url` work like passwords (anyone who knows a topic on ntfy.sh can read it; a Home
+  Assistant webhook id is its only key): without admin they are `null`, and `topic_set` /
+  `url_set` say whether one is set. The answers to `PUT` and `POST .../test` (admin) carry them.
 - Counts since boot: `sent` (delivered), `waiting` (in the queue), `dropped` (given up after
-  10 min of failures, or pushed out of a full queue), `folded` (events folded into an "N more
+  10 min of failures, pushed out of a full queue, or events the controller's event ring dropped
+  before they could be read), `folded` (events folded into an "N more
   events" message by the rate limit of 6 a minute).
 - `test`: `none`, `waiting`, `delivered`, `failed`; `test_error`: the HTTP client's sentence
   ("ntfy.sh refused it (HTTP 403): check the access token or the secret.", "No connection to
@@ -811,7 +825,7 @@ many were dropped.
 | `POST /api/time` | `{"unix_ms"}`: the browser's clock, used only while NTP has not synced |
 | `GET /api/health` | `{"reset_reason", "boot_count", "last_crash": {"task", "pc", "backtrace"} \| null, "heap": {...}, "tasks": [...], "boot_stages_ms": {...}}` |
 | `POST /api/system/reboot` | admin |
-| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "notify": <notify config without token and secret; events: the choices that differ from the defaults>}` |
+| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "notify": <notify config without token and secret; events: the choices that differ from the defaults; without admin also without the ntfy topic, the webhook address and their "on">}` |
 | `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim, then `interfaces`, `mqtt` and `notify` as their own PUTs would (each optional; the first refusal stops the restore with its status and sentence). Secrets that are not in the backup stay as they are on this controller. |
 | `GET /api/events?limit=100` | `[<event>...]`, newest first |
 | `POST /api/sim` | `{"enabled": bool, "model"?: "RD6024", "load_ohms"?: 10}`, admin; switches to the simulated supply at runtime. 409 while the real output is on or unknown, or writes are still queued. In simulator mode STOP is still sent to a real supply on the UART as well. |

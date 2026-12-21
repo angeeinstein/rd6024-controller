@@ -16,13 +16,20 @@ turns that section into its notes.
   web UI, as manual control; a refused one raises `mqtt_command_refused`. Reconnects with a
   back-off from 2 s to 60 s. The password and the certificate are never shown again. The status
   bar shows MQTT while it is on (`state.mqtt`).
+  STOP over MQTT runs the moment the message arrives, never behind other work; other commands
+  that waited more than 2 s are refused rather than run late. In Home Assistant the readings and
+  the output controls are unavailable while the supply does not answer, so a stale value never
+  looks current. A retained output OFF or STOP (which repeats at every connect) and a refused
+  subscription each raise an event that says what to do.
 - Notifications (phase 6), off until set up in Settings › Notifications (`GET`/`PUT /api/notify`,
   `POST /api/notify/test`): a message through ntfy (the phone app; ntfy.sh or your own server) or
   a webhook (signed with HMAC-SHA256 when a secret is set) when a charge or program ends or
   aborts, a protection trips, the supply stops answering, STOP is pressed, a recording fails, and
   for every alarm; every event can be switched on or off. At most 6 messages a minute per channel
   (more are folded into one), retried for 10 minutes, never silently lost. A test button says per
-  channel whether the message was delivered.
+  channel whether the message was delivered. The ntfy topic and the webhook address are shown only
+  with the admin PIN (they work like passwords). Alarms raised while the controller starts are
+  notified too.
 - The configuration backup (`/api/config`) now has the instrument interfaces, MQTT and the
   notifications too, without passwords, tokens or secrets.
 - Instrument interfaces (phase 6, `docs/spec/instruments.md`), all off until switched on with the

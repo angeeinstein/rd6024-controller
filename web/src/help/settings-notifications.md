@@ -18,7 +18,7 @@ Every change and the test need the admin PIN.
 2. Here, tap **Make up a topic**: a name such as `rd6024-k3v9…` that nobody can guess. On ntfy.sh **anyone who knows a topic can read it**, so do not use a simple word. Subscribe to the same topic in the app.
 3. Switch **ntfy on**, then **Send a test**.
 
-The server is `https://ntfy.sh` unless you run your own (an `http://` or `https://` address, at most 190 characters, without `?` or `#`). The topic has at most 64 letters, digits, `-` and `_`. An **access token** (`tk_…`) is only needed for a protected topic; it is stored on the controller and never shown again.
+The server is `https://ntfy.sh` unless you run your own (an `http://` or `https://` address, at most 190 characters, without `?` or `#`). The topic has at most 64 letters, digits, `-` and `_`. An **access token** (`tk_…`) is only needed for a protected topic; it is stored on the controller and never shown again. The topic itself is shown only with the admin PIN: on ntfy.sh it is the key to your messages.
 
 A message has the title "RD6024 (1a2b3c): Charge done", the event's sentence as its text, a priority (high for an alarm, default for a warning, low for a note) and an icon. Tapping it opens this web page while the controller is on your Wi-Fi.
 
@@ -35,6 +35,8 @@ The body is JSON:
 ```
 
 `kind` is `event`, `more` (several events folded into one, below) or `test`; `count` the number of events it stands for; `dropped` the messages lost on this channel since the last one that got through. The header `X-RD6024-Event` carries the event's name.
+
+The address is shown only with the admin PIN: a Home Assistant webhook id is the only key to the automation.
 
 With a **secret** (at most 128 characters), every message also carries `X-RD6024-Signature: sha256=<64 hex digits>`: the HMAC-SHA256 of the exact body, keyed with the secret. The receiver computes the same over the raw body and compares, so it knows the message came from this controller. The secret is never shown again.
 
@@ -54,7 +56,7 @@ Untick an event to stop it, tick one to add it. Bold ones differ from the defaul
 
 At most **6 messages a minute** per channel. More events within a minute are counted and go out as one message as soon as there is room: "7 more events", with the newest of them and the highest level among them.
 
-A message that cannot be sent (no network, the server down) is tried again after 2 s, 10 s and then every minute, for up to 10 minutes. Up to 16 messages wait (for both channels together); when that is full, the oldest of the lowest level makes room. Nothing is lost silently: each channel counts what could not be delivered, and the next message that gets through says so ("2 earlier messages could not be delivered and were dropped."). The events list on the controller always has everything.
+A message that cannot be sent (no network, the server down) is tried again after 2 s, 10 s and then every minute, for up to 10 minutes. Up to 16 messages wait (for both channels together); when that is full, the oldest of the lowest level makes room. Events raised while the controller started (a charge that could not be resumed, an unknown model) are sent too, once the network is there. Nothing is lost silently: each channel counts what could not be delivered, and the next message that gets through says so ("2 earlier messages could not be delivered and were dropped."). The events list on the controller always has everything.
 
 Under each channel: the result of the last test ("delivered", or why it failed), the last failure, and the counts since the controller started: sent, waiting, could not be delivered, folded into "more events".
 

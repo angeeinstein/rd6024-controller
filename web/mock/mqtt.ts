@@ -251,12 +251,14 @@ export class MockMqtt {
     // retain flag, the number
     if (what === 'stop') {
       this.counts.commands++;
+      if (retained) this.events.push({ level: 'warning', name: 'mqtt_retained', text: 'STOP from a retained MQTT message (set/stop): it repeats at every connect. To clear it, publish an empty retained message to that topic (that presses STOP once more).' });
       return { stop: true };
     }
     if (!['output', 'v_set', 'i_set', 'stop_release'].includes(what)) return refuse('Unknown MQTT command topic: the commands are set/output, set/v_set, set/i_set, set/stop and set/stop_release.');
     if (what === 'output') {
       if (payload === 'OFF') {
         this.counts.commands++;
+        if (retained) this.events.push({ level: 'warning', name: 'mqtt_retained', text: 'Output off from a retained MQTT message (set/output OFF): it repeats at every connect. To clear it, publish an empty retained message to that topic.' });
         return { output: false };
       }
       if (payload !== 'ON') return refuse('set/output takes ON or OFF (in capitals).');
@@ -373,6 +375,8 @@ export const KNOWN_EVENTS: [string, EventLevel, boolean, string][] = [
   ['mqtt_failed', W, false, 'MQTT broker not reachable'],
   ['mqtt_changed', I, false, 'MQTT settings changed'],
   ['mqtt_command_refused', W, false, 'MQTT command refused'],
+  ['mqtt_retained', W, false, 'Retained MQTT command'],
+  ['mqtt_subscribe_failed', W, false, 'MQTT commands not subscribed'],
   ['notify_changed', I, false, 'Notification settings changed'],
 ];
 
@@ -414,10 +418,11 @@ export class MockNotify {
     return this.choices.get(name) ?? defaultOn(name, level);
   }
 
-  view(mqtt: { enabled: boolean; connected: boolean; topic: string }): Notify {
+  /** The topic and the webhook address only for an admin (they work like passwords). */
+  view(mqtt: { enabled: boolean; connected: boolean; topic: string }, admin: boolean): Notify {
     return {
-      ntfy: { on: this.ntfy.on, server: this.ntfy.server, topic: this.ntfy.topic, token_set: this.ntfy.token !== '', ...this.ch.ntfy.counts() },
-      webhook: { on: this.webhook.on, url: this.webhook.url, secret_set: this.webhook.secret !== '', ...this.ch.webhook.counts() },
+      ntfy: { on: this.ntfy.on, server: this.ntfy.server, topic: admin ? this.ntfy.topic : null, topic_set: this.ntfy.topic !== '', token_set: this.ntfy.token !== '', ...this.ch.ntfy.counts() },
+      webhook: { on: this.webhook.on, url: admin ? this.webhook.url : null, url_set: this.webhook.url !== '', secret_set: this.webhook.secret !== '', ...this.ch.webhook.counts() },
       mqtt,
       events: KNOWN_EVENTS.map(([name, level, , title]) => ({ name, title, level, default: defaultOn(name, level), on: this.wants(name, level) })),
       device: `RD6024 (${DEVICE_ID})`,
