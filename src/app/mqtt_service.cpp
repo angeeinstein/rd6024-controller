@@ -45,6 +45,14 @@
 #include "version.h"
 #include "wifi_manager.h"
 
+// sdkconfig.defaults sets these for esp-mqtt (queued messages sent at up to 50 a second, its outbox
+// in PSRAM). A sdkconfig.esp32s3 generated before them keeps the old values, because defaults never
+// override a setting that is already there: stop here with the fix rather than build a slow MQTT.
+#if !defined(CONFIG_MQTT_USE_CUSTOM_CONFIG) || !defined(CONFIG_MQTT_POLL_READ_TIMEOUT_MS) || \
+    CONFIG_MQTT_POLL_READ_TIMEOUT_MS > 20 || !defined(CONFIG_MQTT_OUTBOX_DATA_ON_EXTERNAL_MEMORY)
+#error "sdkconfig.esp32s3 is older than the MQTT settings in sdkconfig.defaults. Delete sdkconfig.esp32s3 (it is generated) and build again."
+#endif
+
 namespace {
 
 namespace mq = rdc::mqtt;

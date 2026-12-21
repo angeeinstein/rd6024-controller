@@ -32,4 +32,9 @@ a battery as its load, so everything can be tried without hardware.
 | Web UI (React + TypeScript + Vite) | `web/` | `cd web && npm ci && npm test && npm run e2e` |
 | Phase 0 tools (probe, simulator), generators | `tools/` | `python -m unittest discover -s tools/tests`, `python tools/gen_profiles.py --check`, `python tools/gen_programs.py --check` |
 
+`sdkconfig.esp32s3` is generated from `sdkconfig.defaults` the first time the firmware is built and
+is not in git. A setting added to the defaults later does not reach an existing copy, so after an
+update a build can stop with "sdkconfig.esp32s3 is older than the MQTT settings in
+sdkconfig.defaults": delete that file (PowerShell: `Remove-Item sdkconfig.esp32s3`) and build again.
+
 Plan: [docs/PLAN.md](docs/PLAN.md) · Device API: [docs/spec/api.md](docs/spec/api.md) · Automation: [docs/spec/automation.md](docs/spec/automation.md) · Instrument interfaces: [docs/spec/instruments.md](docs/spec/instruments.md) · MQTT and notifications: [docs/spec/mqtt-notify.md](docs/spec/mqtt-notify.md) · Phase 0 steps: [docs/hardware/phase0.md](docs/hardware/phase0.md) · Releases: [RELEASING.md](RELEASING.md)
