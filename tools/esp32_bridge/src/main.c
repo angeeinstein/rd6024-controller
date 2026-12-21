@@ -48,13 +48,24 @@ static void usb_rx(int itf, cdcacm_event_t *event) {
     }
 }
 
-// The PC opened the port or changed its settings: the UART follows.
+// The settings in force (0 bit rate: none set yet).
+static cdc_line_coding_t s_line = {0};
+
+// The PC opened the port or changed its settings: the UART follows. Windows sends the settings
+// again whenever a program changes the port's read timeout (pyserial does that between the parts
+// of one answer), so the same settings change nothing: above all the bytes still on their way
+// from the supply are kept, as on a USB-TTL adapter.
 static void usb_line_coding(int itf, cdcacm_event_t *event) {
     (void)itf;
     const cdc_line_coding_t *lc = event->line_coding_changed_data.p_line_coding;
     if (lc->bit_rate == 0) {
         return;
     }
+    if (lc->bit_rate == s_line.bit_rate && lc->data_bits == s_line.data_bits && lc->parity == s_line.parity &&
+        lc->stop_bits == s_line.stop_bits) {
+        return;
+    }
+    s_line = *lc;
     uart_word_length_t bits = UART_DATA_8_BITS;
     switch (lc->data_bits) {
         case 5: bits = UART_DATA_5_BITS; break;
