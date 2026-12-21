@@ -42,7 +42,7 @@
 
 namespace rdc::ha {
 
-constexpr size_t kConfigMax = 1280;  // every payload fits, the largest is about 1000 bytes (host tests)
+constexpr size_t kConfigMax = 1280;  // every payload fits: at most 1176 bytes (a 64-byte root, a 48-byte name of quotes), about 800 usually
 constexpr size_t kPrefixMax = 64;
 constexpr size_t kConfigTopicMax = kPrefixMax + 64;  // + "/binary_sensor/rd6024_<id>/<object>/config"
 constexpr const char* kDefaultPrefix = "homeassistant";

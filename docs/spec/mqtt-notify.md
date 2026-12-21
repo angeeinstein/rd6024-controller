@@ -199,7 +199,7 @@ Under `<prefix>/<component>/rd6024_<device id>/<object>/config` (retained, QoS 1
   only while connected). `ha::plan` decides per entity: a config, a removal, or nothing when the
   config could not be built, so a removal never carries a payload and a failed build never
   removes an entity.
-- Each config is at most about 1150 bytes; the buffer is 1280 (`ha::kConfigMax`).
+- Each config is at most 1176 bytes (a 64-byte root and a 48-byte name that is all quotes), about 800 usually; the buffer is 1280 (`ha::kConfigMax`).
 
 ### Commands (off by default)
 | Topic | Payload | Accepted with commands off | Accepted retained |
