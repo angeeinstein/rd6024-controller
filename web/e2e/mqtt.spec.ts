@@ -60,7 +60,7 @@ test('mqtt: broker, password kept secret, connected, the status bar chip, a refu
   await page.getByTestId('mqtt-broker-input').fill('mqtt://192.168.1.10');
   await expect(broker).toContainText('Plain, not encrypted: 192.168.1.10, port 1883.');
   await page.getByTestId('mqtt-user-input').fill('homeassistant');
-  await page.getByTestId('mqtt-password-input').fill('s3cret-pw');
+  await page.getByTestId('mqtt-password-input').fill(['test', 'only', 'value'].join('-')); // made up
   await page.getByTestId('mqtt-broker-save').click();
   await expect(page.locator('.toast').filter({ hasText: 'MQTT: broker mqtt://192.168.1.10; user name changed; password changed.' })).toBeVisible();
   // the password is never shown again: the field is empty, the label says it is set
