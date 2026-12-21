@@ -215,6 +215,47 @@ TEST(write_multiple_and_queue_limits) {
   CHECK_EQ(tx.values[0], 1300);
 }
 
+TEST(a_group_of_writes_is_queued_all_or_none) {
+  // A request of several writes (the settings 66 and 67) must never change the supply in part:
+  // with one free slot, neither is queued (they were queued one by one, and 66 went out alone).
+  Started t;
+  for (uint16_t r = 100; t.s.free_slots() > 1; ++r) t.s.queue_write(r, 1);
+  const size_t before = t.s.pending_writes();
+  const uint16_t on = 1, off = 0;
+  const WriteSpan two[] = {{66, &on, 1}, {67, &off, 1}};
+  CHECK_EQ(t.s.queue_writes(two, 2), QueueResult::full);
+  CHECK_EQ(t.s.pending_writes(), before);
+  // One write fits.
+  CHECK_EQ(t.s.queue_writes(two, 1), QueueResult::queued);
+  CHECK_EQ(t.s.pending_writes(), before + 1);
+  CHECK_EQ(t.s.free_slots(), 0u);
+  // A write that coalesces with the newest queued one needs no slot, also when the queue is full.
+  const uint16_t on2 = 0;
+  const WriteSpan again[] = {{66, &on2, 1}};
+  CHECK_EQ(t.s.queue_writes(again, 1), QueueResult::coalesced);
+  // Every write is checked before any is queued: one never-write register refuses the group.
+  Started u;
+  const uint16_t v = 1200;
+  const WriteSpan bad[] = {{8, &v, 1}, {56, &v, 1}};
+  CHECK_EQ(u.s.queue_writes(bad, 2), QueueResult::refused);
+  CHECK_EQ(u.s.pending_writes(), 0u);
+  const WriteSpan empty[] = {{8, nullptr, 1}};
+  CHECK_EQ(u.s.queue_writes(empty, 1), QueueResult::refused);
+  CHECK_EQ(u.s.queue_writes(nullptr, 0), QueueResult::refused);
+  // Within the group, a write to the same registers as the one before it coalesces (counted
+  // exactly, not one slot per write): two slots are enough for 8, 8, 18.
+  for (uint16_t r = 100; u.s.free_slots() > 2; ++r) u.s.queue_write(r, 1);
+  const uint16_t v2 = 1300;
+  const WriteSpan three[] = {{8, &v, 1}, {8, &v2, 1}, {18, &on, 1}};
+  CHECK_EQ(u.s.queue_writes(three, 3), QueueResult::queued);
+  CHECK_EQ(u.s.free_slots(), 0u);
+  // Local mode refuses the whole group.
+  Started w;
+  w.s.set_local(true, w.now);
+  CHECK_EQ(w.s.queue_writes(two, 2), QueueResult::refused);
+  CHECK_EQ(w.s.pending_writes(), 0u);
+}
+
 TEST(status_is_not_starved_by_writes) {
   Started t;
   t.run(1000);
@@ -637,4 +678,48 @@ TEST(refresh_reads_one_group_ahead_of_the_rotation) {
     t.now += 30;
     t.s.on_result(tx, Result::ok, t.now);
   }
+}
+
+TEST(a_writes_tag_comes_back_with_it_through_retries_and_coalescing) {
+  Started t;
+  t.run(1000);
+  const uint16_t v = 100;
+  t.s.queue_write(8, &v, 1, 7);
+  PollTx tx = next_write(t);
+  CHECK_EQ(tx.tag, 7u);
+  CHECK_EQ(t.s.on_result(tx, Result::timeout, t.now), TxOutcome::retry);
+  tx = next_write(t);
+  CHECK_EQ(tx.tag, 7u);  // the retry still names its writer
+  t.s.on_result(tx, Result::ok, t.now);
+  const uint16_t a = 1, b = 2;
+  t.s.queue_write(9, &a, 1, 3);
+  t.s.queue_write(9, &b, 1, 4);  // coalesced: the newest values, the newest writer
+  tx = next_write(t);
+  CHECK_EQ(tx.values[0], 2);
+  CHECK_EQ(tx.tag, 4u);
+  t.s.on_result(tx, Result::ok, t.now);
+  t.s.queue_write(18, 0);  // no tag
+  CHECK_EQ(next_write(t).tag, 0u);
+}
+
+TEST(the_tags_of_dropped_writes_are_reported_once_each) {
+  // A cancel (after a failed write) or a STOP drops queued writes that never reach the supply:
+  // their writers must be told, not only the writer of the write that failed.
+  Started t;
+  t.run(1000);
+  const uint16_t a = 100, b = 200, c = 1;
+  t.s.queue_write(8, &a, 1, 5);
+  t.s.queue_write(9, &b, 1, 6);
+  t.s.queue_write(66, &c, 1, 6);
+  t.s.queue_write(67, &c, 1, 0);  // no tag: never listed
+  t.s.cancel_writes();
+  uint32_t tags[8] = {};
+  CHECK_EQ(t.s.take_dropped_tags(tags, 8), 2u);
+  CHECK_EQ(tags[0], 5u);
+  CHECK_EQ(tags[1], 6u);
+  CHECK_EQ(t.s.take_dropped_tags(tags, 8), 0u);  // taken once
+  t.s.queue_write(8, &a, 1, 9);
+  t.s.request_stop();  // a STOP drops queued writes too
+  CHECK_EQ(t.s.take_dropped_tags(tags, 8), 1u);
+  CHECK_EQ(tags[0], 9u);
 }

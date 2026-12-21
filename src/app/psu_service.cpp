@@ -307,7 +307,25 @@ struct Service {
     int64_t run_orphan_autooff_sent_ms = -1;
     int64_t run_orphan_autooff_done_ms = -1;
     bool run_orphan_autooff_latched = false;
+
+    // The instrument interfaces (docs/spec/instruments.md).
+    // The raw registers 0..119 as last read (group_read_ms says when each group was).
+    uint16_t raw[PSU_COPY_REGS] = {};
+    // When the last write transaction ended (-1: none since boot): *OPC? waits for a status read
+    // sent after it.
+    int64_t last_write_end_ms = -1;
+    // A forwarded read (psu_service_ext_read_start): one at a time, run by the psu task.
+    uint8_t xr_state = 0; // XrState
+    uint16_t xr_start = 0;
+    uint16_t xr_count = 0;
+    uint8_t xr_exception = 0;
+    int64_t xr_started_ms = -1;
+    int64_t xr_ended_ms = -1;
+    bool xr_timed_out = false; // the last forwarded read got no answer: the next waits 5 s
+    uint32_t xr_token = 0;
+    uint16_t xr_regs[rdc::modbus::kMaxReadCount] = {};
 };
+enum XrState : uint8_t { kXrIdle = 0, kXrQueued, kXrRunning, kXrDone, kXrFailed };
 
 Service *g_svc = nullptr;
 
@@ -318,9 +336,54 @@ int64_t now_ms() {
     return time_ms_since_boot();
 }
 
+// Events are logged on the console after the mutex is given back (a console write can take
+// milliseconds): add_event_locked() queues the line here, under g_mtx, and flush_event_log() prints
+// it from the Lock's destructor. A burst beyond the queue is counted, not printed.
+struct LogLine {
+    char name[24];
+    char text[168];
+};
+LogLine g_log_q[4];
+std::atomic<uint8_t> g_log_count{0};
+uint32_t g_log_dropped = 0; // under g_mtx
+
 void add_event_locked(rdc::EventLevel level, const char *name, const char *text) {
     g_events.add(now_ms(), level, name, text);
-    ESP_LOGI(TAG, "event %s: %s", name, text);
+    const uint8_t n = g_log_count.load();
+    if (n < sizeof(g_log_q) / sizeof(g_log_q[0])) {
+        snprintf(g_log_q[n].name, sizeof(g_log_q[n].name), "%s", name);
+        snprintf(g_log_q[n].text, sizeof(g_log_q[n].text), "%s", text);
+        g_log_count.store(static_cast<uint8_t>(n + 1));
+    } else {
+        g_log_dropped++;
+    }
+}
+
+
+// Prints the queued event lines. Call without g_mtx held.
+void flush_event_log() {
+    while (g_log_count.load() != 0) {
+        LogLine line;
+        uint32_t dropped;
+        xSemaphoreTake(main_mtx(), portMAX_DELAY);
+        const uint8_t n = g_log_count.load();
+        if (n == 0) {
+            xSemaphoreGive(main_mtx());
+            return;
+        }
+        line = g_log_q[0];
+        for (uint8_t k = 1; k < n; k++) {
+            g_log_q[k - 1] = g_log_q[k];
+        }
+        g_log_count.store(static_cast<uint8_t>(n - 1));
+        dropped = g_log_dropped;
+        g_log_dropped = 0;
+        xSemaphoreGive(main_mtx());
+        ESP_LOGI(TAG, "event %s: %s", line.name, line.text);
+        if (dropped > 0) {
+            ESP_LOGI(TAG, "(%u more events not logged here; see /api/events)", static_cast<unsigned>(dropped));
+        }
+    }
 }
 
 rdc::EventLevel to_level(psu_event_level_t l) {
@@ -331,8 +394,53 @@ rdc::EventLevel to_level(psu_event_level_t l) {
     }
 }
 
+// The name of the instrument-interface client of the current PSU_SRC_REMOTE call (under g_mtx).
+char g_remote_name[48] = "an instrument interface";
+std::atomic<uint32_t> g_write_failures{0};
+std::atomic<int> g_remote_clients{0};
+// The writer of the current PSU_SRC_REMOTE call: its writes carry this tag in the scheduler, so a
+// failure is reported to that client alone. Only for calls from that task (under g_mtx).
+uint32_t g_writer_tag = 0;
+TaskHandle_t g_writer_task = nullptr;
+// Failed writes per tag (a few clients at a time; the oldest entry makes room). Under g_mtx.
+struct TagFailures {
+    uint32_t tag;
+    uint32_t count;
+    uint32_t used;
+};
+TagFailures g_tag_failures[8] = {};
+uint32_t g_tag_use = 0;
+
+// One more failed (or dropped) write for this writer's tag; the least recently used slot makes
+// room. Under g_mtx (the psu task).
+void count_tag_failure_locked(uint32_t tag) {
+    if (tag == 0) {
+        return;
+    }
+    TagFailures *slot = &g_tag_failures[0];
+    for (TagFailures &f : g_tag_failures) {
+        if (f.tag == tag) {
+            slot = &f;
+            break;
+        }
+        if (f.used < slot->used) {
+            slot = &f;
+        }
+    }
+    if (slot->tag != tag) {
+        *slot = TagFailures{tag, 0, 0};
+    }
+    slot->count++;
+    slot->used = ++g_tag_use;
+}
+// The name of a remote STOP, lock-free (STOP never waits for a mutex): written into the next of
+// four slots, then published by its index; apply_pending_stop_locked() copies the published slot.
+char g_stop_names[4][48] = {};
+std::atomic<uint8_t> g_stop_name_slot{0};
+
 const char *source_phrase(int src) {
     switch (src) {
+        case PSU_SRC_REMOTE: return g_remote_name;
         case PSU_SRC_BUTTON: return "the button";
         case PSU_SRC_BENCHLINK: return "benchlink";
         case PSU_SRC_SYSTEM: return "the controller";
@@ -357,6 +465,11 @@ void invalidate_slow_cache_locked() {
         p.reset();
     }
     g_svc->state.settings.reset();
+    // The register copy too: until they are read again, no remote client sees the old presets or
+    // settings as fresh, and no partial preset or settings write is completed with them (a front
+    // panel change in Local mode would be undone).
+    g_svc->group_read_ms[static_cast<size_t>(GroupId::presets)] = -1;
+    g_svc->group_read_ms[static_cast<size_t>(GroupId::settings)] = -1;
 }
 
 // Applies a pending STOP. Caller holds g_mtx.
@@ -392,8 +505,14 @@ void apply_pending_stop_locked() {
         return;
     }
     char text[120];
-    snprintf(text, sizeof(text), "STOP from %s. The output is off and stays off until STOP is released.",
-             source_phrase(g_stop_src.load()));
+    const int stop_src = g_stop_src.load();
+    char who[48];
+    if (stop_src == PSU_SRC_REMOTE) {
+        snprintf(who, sizeof(who), "%s", g_stop_names[g_stop_name_slot.load() & 3]);
+    } else {
+        snprintf(who, sizeof(who), "%s", source_phrase(stop_src));
+    }
+    snprintf(text, sizeof(text), "STOP from %s. The output is off and stays off until STOP is released.", who);
     add_event_locked(rdc::EventLevel::warning, "stop", text);
 }
 
@@ -403,7 +522,12 @@ class Lock {
         xSemaphoreTake(main_mtx(), portMAX_DELAY);
         apply_pending_stop_locked();
     }
-    ~Lock() { xSemaphoreGive(main_mtx()); }
+    ~Lock() {
+        xSemaphoreGive(main_mtx());
+        if (g_log_count.load() != 0) {
+            flush_event_log();
+        }
+    }
     Lock(const Lock &) = delete;
     Lock &operator=(const Lock &) = delete;
 };
@@ -605,18 +729,8 @@ void no_model_text_locked(char *err, size_t len) {
     }
 }
 
-// Queues a write and maps the result to an HTTP status. Caller holds g_mtx.
-int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err, size_t len) {
-    // An on-write or a preset recall (which may switch on with "Take Out") to the real supply.
-    if (!g_svc->sim_on) {
-        for (size_t k = 0; k < count; k++) {
-            const uint16_t reg = static_cast<uint16_t>(start + k);
-            if ((reg == rdc::reg::kOutput && values[k] != 0) || reg == rdc::reg::kPreset) {
-                g_svc->real_out_maybe_on = true;
-            }
-        }
-    }
-    const rdc::QueueResult q = g_svc->sched.queue_write(start, values, count);
+// The HTTP status and sentence of a queue result. Caller holds g_mtx.
+int queue_status_locked(rdc::QueueResult q, char *err, size_t len) {
     switch (q) {
         case rdc::QueueResult::queued:
         case rdc::QueueResult::coalesced:
@@ -635,6 +749,34 @@ int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err
     }
 }
 
+// Queues the writes of one request, all or none (PollScheduler::queue_writes): a request must
+// never change the supply in part, so when the queue has no room for all of them, none is queued
+// (503). One write is the same as queue_locked(). Caller holds g_mtx.
+int queue_group_locked(const rdc::WriteSpan *writes, size_t n, char *err, size_t len) {
+    // An on-write or a preset recall (which may switch on with "Take Out") to the real supply.
+    if (!g_svc->sim_on) {
+        for (size_t w = 0; w < n; w++) {
+            for (size_t k = 0; k < writes[w].count; k++) {
+                const uint16_t reg = static_cast<uint16_t>(writes[w].start + k);
+                if ((reg == rdc::reg::kOutput && writes[w].values[k] != 0) || reg == rdc::reg::kPreset) {
+                    g_svc->real_out_maybe_on = true;
+                }
+            }
+        }
+    }
+    const uint32_t tag = (g_writer_task != nullptr && xTaskGetCurrentTaskHandle() == g_writer_task) ? g_writer_tag : 0;
+    return queue_status_locked(g_svc->sched.queue_writes(writes, n, tag), err, len);
+}
+
+// Queues one write and maps the result to an HTTP status. Caller holds g_mtx.
+int queue_locked(uint16_t start, const uint16_t *values, size_t count, char *err, size_t len) {
+    rdc::WriteSpan w;
+    w.start = start;
+    w.values = values;
+    w.count = count;
+    return queue_group_locked(&w, 1, err, len);
+}
+
 // Turns accepted setpoints into writes (as test_integration's apply()). Caller holds g_mtx.
 int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
     Service &s = *g_svc;
@@ -649,26 +791,22 @@ int queue_setpoints_locked(const Setpoints &sp, char *err, size_t len) {
     if (sp.i_set && !(i = rdc::encode_current(*s.model, *sp.i_set, s.state.current_range))) {
         return encode_failed_locked("The current", *sp.i_set, "A", true, err, len);
     }
-    // All or nothing: a request must not change the supply in part. Make sure every write it
-    // needs fits before queueing the first (coalescing may need fewer slots; never more).
-    const size_t needed = ((v || i) ? 1u : 0u) + (sp.on ? 1u : 0u);
-    if (needed > s.sched.free_slots()) {
-        snprintf(err, len, "The supply is busy. Try again in a moment.");
-        return 503;
-    }
-    int status = 200;
+    // All or nothing: a request must not change the supply in part (queue_group_locked).
+    const uint16_t vi[2] = {v ? *v : uint16_t{0}, i ? *i : uint16_t{0}};
+    const uint16_t on = (sp.on && *sp.on) ? 1 : 0;
+    rdc::WriteSpan writes[2];
+    size_t n = 0;
     if (v && i) {
-        const uint16_t vi[2] = {*v, *i};
-        status = queue_locked(rdc::reg::kVSet, vi, 2, err, len);
+        writes[n++] = rdc::WriteSpan{rdc::reg::kVSet, vi, 2};
     } else if (v) {
-        status = queue_locked(rdc::reg::kVSet, &*v, 1, err, len);
+        writes[n++] = rdc::WriteSpan{rdc::reg::kVSet, &vi[0], 1};
     } else if (i) {
-        status = queue_locked(rdc::reg::kISet, &*i, 1, err, len);
+        writes[n++] = rdc::WriteSpan{rdc::reg::kISet, &vi[1], 1};
     }
-    if (status == 200 && sp.on) {
-        const uint16_t on = *sp.on ? 1 : 0;
-        status = queue_locked(rdc::reg::kOutput, &on, 1, err, len);
+    if (sp.on) {
+        writes[n++] = rdc::WriteSpan{rdc::reg::kOutput, &on, 1};
     }
+    const int status = n > 0 ? queue_group_locked(writes, n, err, len) : 200;
     if (status == 200) {
         s.pending.accept(sp);
     }
@@ -1131,6 +1269,23 @@ void charge_write_failed_locked(int64_t now);
 void engines_poll_locked(int64_t now, bool status_read); // the charge session and the run (below)
 void run_write_failed_locked(int64_t now);
 
+bool run_owns_locked(); // below
+
+// Why a forwarded read may not run now (PSU_XREAD_QUEUED: it may). Holds g_mtx.
+psu_xread_t xread_refusal_locked(int64_t now) {
+    Service &s = *g_svc;
+    if (s.guard.owner() != rdc::Source::manual || run_owns_locked()) {
+        return PSU_XREAD_ENGINE; // a charge or run needs its readings on time
+    }
+    if (s.sched.local()) {
+        return PSU_XREAD_LOCAL;
+    }
+    if (s.master == nullptr || s.sched.link(now) != LinkState::ok) {
+        return PSU_XREAD_LINK;
+    }
+    return PSU_XREAD_QUEUED;
+}
+
 Reply run_tx(rdc::ModbusMaster &m, const PollTx &tx) {
     if (tx.kind == PollKind::read) {
         return m.read_holding(tx.start, tx.count);
@@ -1146,6 +1301,7 @@ void psu_task(void *arg) {
     Service &s = *g_svc;
     for (;;) {
         PollTx tx;
+        bool xread = false;
         int64_t wait_ms = kIdleWaitMaxMs;
         rdc::ModbusMaster *master = nullptr;
         rdc::ModbusMaster *uart_stop = nullptr;
@@ -1163,7 +1319,22 @@ void psu_task(void *arg) {
             const int64_t now = now_ms();
             check_link_locked(now);
             engines_poll_locked(now, false); // STOP, a resume waiting, ticks without status reads
-            if (master != nullptr) {
+            // A forwarded read of an instrument interface: after STOP and the queued writes, ahead
+            // of the scheduler's own reads (at most 2 a second, so it never starves them).
+            if (master != nullptr && s.xr_state == kXrQueued && !s.sched.stop_pending() &&
+                s.sched.pending_writes() == 0) {
+                const psu_xread_t why = xread_refusal_locked(now);
+                if (why != PSU_XREAD_QUEUED) {
+                    s.xr_state = kXrFailed;
+                    s.xr_exception = why == PSU_XREAD_LINK ? 0x0B : 0x06;
+                    s.xr_ended_ms = now;
+                    s.xr_timed_out = false;
+                } else {
+                    s.xr_state = kXrRunning;
+                    xread = true;
+                }
+            }
+            if (master != nullptr && !xread) {
                 tx = s.sched.next(now);
                 if (tx.none()) {
                     const int64_t due = s.sched.next_due_ms(now);
@@ -1180,6 +1351,23 @@ void psu_task(void *arg) {
             // timeout (0.5 s); the answer (or none, with nothing plugged in) is ignored.
             (void)uart_stop->write_single(rdc::reg::kOutput, 0);
         }
+        if (xread) {
+            const Reply xr = master->read_holding(s.xr_start, s.xr_count); // bus I/O, no lock held
+            Lock lock;
+            s.xr_timed_out = !xr.answered();
+            if (xr.ok() && xr.count == s.xr_count) {
+                for (size_t k = 0; k < xr.count; k++) {
+                    s.xr_regs[k] = xr.regs[k];
+                }
+                s.xr_state = kXrDone;
+            } else {
+                s.xr_state = kXrFailed;
+                s.xr_exception = xr.result == rdc::modbus::Result::exception ? xr.exception_code : 0x0B;
+            }
+            s.xr_ended_ms = now_ms();
+            s.stats = master->stats();
+            continue;
+        }
         if (tx.none()) {
             // Sleep until due, or until a write, STOP or mode switch wakes us.
             ulTaskNotifyTake(pdTRUE, rdcapp::ticks_for_us(wait_ms > 0 ? wait_ms * 1000 : 1));
@@ -1195,11 +1383,17 @@ void psu_task(void *arg) {
                 s.wrote_since_read = true; // our own change, not the front panel's
             }
         }
+        if (tx.kind == PollKind::write || tx.kind == PollKind::stop) {
+            s.last_write_end_ms = now;
+        }
         bool status_read = false;
         if (tx.kind == PollKind::read && r.ok()) {
             const rdc::SupplyState prev = s.state;
             rdc::decode_block(s.model, tx.start, r.regs.data(), r.count, s.state);
             s.group_read_ms[static_cast<size_t>(tx.group)] = t_start;
+            for (size_t k = 0; k < r.count && tx.start + k < PSU_COPY_REGS; k++) {
+                s.raw[tx.start + k] = r.regs[k]; // the instrument interfaces' copy
+            }
             status_read = tx.group == GroupId::status;
             if (tx.group == GroupId::identity && s.state.model_id) {
                 update_model_locked();
@@ -1234,10 +1428,21 @@ void psu_task(void *arg) {
                 charge_write_failed_locked(now);
                 run_write_failed_locked(now);
             }
+            g_write_failures.fetch_add(1);
+            count_tag_failure_locked(tx.tag);
             add_event_locked(rdc::EventLevel::warning, "write_failed",
                              had_more ? "A write to the supply failed, so the changes queued after it were cancelled. "
                                         "Check the values and try again."
                                       : "A write to the supply failed. Check the values and try again.");
+        }
+        // Writes a cancel or a STOP dropped from the queue never reached the supply: their writers
+        // hear of it as a failure too (a SCPI *OPC? must not answer as if they were done).
+        {
+            uint32_t dropped[rdc::kWriteQueueSize]; // every queued write can be dropped at once
+            const size_t n = s.sched.take_dropped_tags(dropped, sizeof(dropped) / sizeof(dropped[0]));
+            for (size_t k = 0; k < n; k++) {
+                count_tag_failure_locked(dropped[k]);
+            }
         }
         s.stats = master->stats();
         check_link_locked(now);
@@ -2346,6 +2551,8 @@ void status_members(cJSON *o, const Snap &s) {
     } else {
         cJSON_AddNullToObject(o, "auto_off"); // no memory for the automation engines
     }
+    cJSON *remote = cJSON_AddObjectToObject(o, "remote");
+    cJSON_AddNumberToObject(remote, "clients", g_remote_clients.load());
     if (s.rec.active) {
         cJSON *r = cJSON_AddObjectToObject(o, "recording");
         cJSON_AddStringToObject(r, "id", s.rec.id);
@@ -3278,14 +3485,19 @@ int psu_service_supply_settings(psu_source_t src, const char *body, char *err, s
             }
         }
     }
+    // One write per setting (as the supply has always been written), queued all or none: with
+    // room for only some of them, none is queued and the request answers 503, so a request never
+    // changes the settings in part (a Modbus write of 66..67 answers exception 0x06 then).
+    rdc::WriteSpan writes[7];
+    size_t n = 0;
     for (size_t k = 0; k < 7; k++) {
-        if (!present[k]) {
-            continue;
+        if (present[k]) {
+            writes[n++] = rdc::WriteSpan{kFields[k].reg, &values[k], 1};
         }
-        const int status = queue_locked(kFields[k].reg, &values[k], 1, err, err_len);
-        if (status != 200) {
-            return status;
-        }
+    }
+    const int status = queue_group_locked(writes, n, err, err_len);
+    if (status != 200) {
+        return status;
     }
     g_svc->sched.refresh_all(); // read the settings back soon
     return 200;
@@ -3479,6 +3691,12 @@ int psu_service_clock_sync(psu_source_t src, char *err, size_t err_len) {
     Lock lock;
     if (g_svc->model == nullptr) {
         no_model_text_locked(err, err_len);
+        return 409;
+    }
+    // A supply that is not answering cannot take it: refused now (a remote client gets its
+    // link error), not accepted and given up later.
+    if (g_svc->sched.link(now_ms()) != LinkState::ok) {
+        snprintf(err, err_len, "The supply is not answering right now; try again when the link is back.");
         return 409;
     }
     const int status = queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, err_len);
@@ -3964,10 +4182,211 @@ bool psu_service_output_on(void) {
     return !eff.on || *eff.on || !s.pending.empty() || s.sched.pending_writes() > 0 || s.sched.write_in_flight();
 }
 
+int psu_service_clock_set(psu_source_t src, int year, int month, int day, int hour, int minute, int second,
+                          char *err, size_t err_len) {
+    (void)src;
+    static const int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1 ||
+        day > kDays[month - 1] + ((month == 2 && leap) ? 1 : 0) || hour < 0 || hour > 23 || minute < 0 ||
+        minute > 59 || second < 0 || second > 59) {
+        snprintf(err, err_len, "That date or time does not exist (years 2000 to 2099).");
+        return 422;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    rdc::ClockValue c;
+    c.year = static_cast<uint16_t>(year);
+    c.month = static_cast<uint16_t>(month);
+    c.day = static_cast<uint16_t>(day);
+    c.hour = static_cast<uint16_t>(hour);
+    c.minute = static_cast<uint16_t>(minute);
+    c.second = static_cast<uint16_t>(second);
+    const std::array<uint16_t, 6> regs = rdc::clock_registers(c);
+    Lock lock;
+    if (g_svc->model == nullptr) {
+        no_model_text_locked(err, err_len);
+        return 409;
+    }
+    // A supply that is not answering cannot take it: refused now (a remote client gets its
+    // link error), not accepted and given up later.
+    if (g_svc->sched.link(now_ms()) != LinkState::ok) {
+        snprintf(err, err_len, "The supply is not answering right now; try again when the link is back.");
+        return 409;
+    }
+    const int status = queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, err_len);
+    if (status == 200) {
+        g_svc->sched.refresh_all();
+    }
+    return status;
+}
+
+void psu_service_remote_name(const char *name, uint32_t tag) {
+    Lock lock; // source_phrase() and queue_locked() read them under the same mutex
+    snprintf(g_remote_name, sizeof(g_remote_name), "%s", name != nullptr ? name : "an instrument interface");
+    g_writer_tag = tag;
+    g_writer_task = xTaskGetCurrentTaskHandle();
+}
+
+void psu_service_stop_named(psu_source_t src, const char *name) {
+    // Lock-free, like psu_service_stop(): the name goes into the next slot before the flag is set.
+    const uint8_t slot = static_cast<uint8_t>((g_stop_name_slot.load() + 1) & 3);
+    snprintf(g_stop_names[slot], sizeof(g_stop_names[slot]), "%s", name != nullptr ? name : "an instrument interface");
+    g_stop_name_slot.store(slot);
+    psu_service_stop(src);
+}
+
+uint32_t psu_service_write_failures_for(uint32_t tag) {
+    if (tag == 0) {
+        return 0;
+    }
+    Lock lock;
+    for (const TagFailures &f : g_tag_failures) {
+        if (f.tag == tag) {
+            return f.count;
+        }
+    }
+    return 0;
+}
+
+void psu_service_register_copy(psu_reg_copy_t *out) {
+    memset(out->regs, 0, sizeof(out->regs));
+    for (int64_t &t : out->read_ms) {
+        t = -1;
+    }
+    out->link_ok = false;
+    out->presets_unconfirmed = 0;
+    if (g_svc == nullptr) {
+        return;
+    }
+    static_assert(PSU_COPY_GROUPS == rdc::kGroupCount, "one time per register group");
+    Lock lock;
+    const Service &s = *g_svc;
+    memcpy(out->regs, s.raw, sizeof(out->regs));
+    for (size_t g = 0; g < PSU_COPY_GROUPS; g++) {
+        out->read_ms[g] = s.group_read_ms[g];
+    }
+    out->link_ok = s.sched.link(now_ms()) == LinkState::ok;
+    out->presets_unconfirmed = s.presets_unconfirmed;
+}
+
+void psu_service_limits_now(psu_limits_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (g_svc == nullptr) {
+        out->stop_latched = g_stop_req.load();
+        return;
+    }
+    Lock lock;
+    const Service &s = *g_svc;
+    out->stop_latched = s.guard.stop_latched();
+    if (s.model == nullptr || !s.guard.hardware_known()) {
+        return;
+    }
+    out->known = true;
+    out->v_max = s.guard.limits().v_max;
+    out->i_max = s.guard.limits().i_max;
+    out->p_max = s.guard.power_cap();
+    out->ovp_max = s.model->v_max * kOvpCeilingFactor;
+    out->ocp_max = s.model->i_max * kOcpCeilingFactor;
+}
+
+bool psu_service_writes_settled(void) {
+    if (g_svc == nullptr) {
+        return true;
+    }
+    Lock lock;
+    const Service &s = *g_svc;
+    if (s.sched.pending_writes() > 0 || s.sched.write_in_flight() || s.sched.stop_pending() || !s.pending.empty()) {
+        return false;
+    }
+    // A status read sent after the last write ended shows what the supply now holds.
+    return s.last_write_end_ms < 0 ||
+           s.group_read_ms[static_cast<size_t>(GroupId::status)] >= s.last_write_end_ms;
+}
+
+uint32_t psu_service_write_failures(void) {
+    return g_write_failures.load();
+}
+
+psu_xread_t psu_service_ext_read_start(uint16_t start, uint16_t count, uint32_t *token) {
+    if (g_svc == nullptr || count == 0 || count > rdc::modbus::kMaxReadCount) {
+        return PSU_XREAD_LINK;
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    const int64_t now = now_ms();
+    const bool unclaimed = (s.xr_state == kXrDone || s.xr_state == kXrFailed) && now - s.xr_ended_ms < 1000;
+    // The gap counts from the end of the previous forwarded transaction, so the psu task's own poll
+    // and a STOP always get the bus in between; after a timeout (the supply did not answer) 5 s.
+    const int64_t gap = s.xr_timed_out ? PSU_XREAD_TIMEOUT_GAP_MS : PSU_XREAD_MIN_GAP_MS;
+    if (s.xr_state == kXrQueued || s.xr_state == kXrRunning || unclaimed ||
+        (s.xr_ended_ms >= 0 && now - s.xr_ended_ms < gap)) {
+        return PSU_XREAD_WAIT;
+    }
+    const psu_xread_t why = xread_refusal_locked(now);
+    if (why != PSU_XREAD_QUEUED) {
+        return why;
+    }
+    s.xr_state = kXrQueued;
+    s.xr_start = start;
+    s.xr_count = count;
+    s.xr_exception = 0;
+    s.xr_started_ms = now;
+    s.xr_token++;
+    if (s.xr_token == 0) {
+        s.xr_token = 1;
+    }
+    *token = s.xr_token;
+    wake_task();
+    return PSU_XREAD_QUEUED;
+}
+
+int psu_service_ext_read_poll(uint32_t token, uint16_t *regs, size_t max, uint8_t *exception) {
+    if (g_svc == nullptr) {
+        *exception = 0x0B;
+        return -1;
+    }
+    Lock lock;
+    Service &s = *g_svc;
+    if (token == 0 || token != s.xr_token) {
+        *exception = 0x0B; // not this caller's read (never someone else's registers)
+        return -1;
+    }
+    switch (s.xr_state) {
+        case kXrDone:
+            for (size_t k = 0; k < s.xr_count && k < max; k++) {
+                regs[k] = s.xr_regs[k];
+            }
+            s.xr_state = kXrIdle;
+            return 1;
+        case kXrFailed:
+            *exception = s.xr_exception;
+            s.xr_state = kXrIdle;
+            return -1;
+        case kXrQueued:
+        case kXrRunning:
+            return 0;
+        default:
+            *exception = 0x0B; // nothing asked (or a mode switch dropped it)
+            return -1;
+    }
+}
+
+void psu_service_set_remote_clients(int n) {
+    if (g_remote_clients.exchange(n) == n || g_svc == nullptr) {
+        return;
+    }
+    Lock lock;
+    g_svc->state_seq++; // the ws push sends the new state
+}
+
 void psu_service_event(psu_event_level_t level, const char *name, const char *text) {
     xSemaphoreTake(main_mtx(), portMAX_DELAY);
     add_event_locked(to_level(level), name, text);
     xSemaphoreGive(main_mtx());
+    flush_event_log();
 }
 
 int psu_service_ws_snapshot(char *buf, size_t len) {

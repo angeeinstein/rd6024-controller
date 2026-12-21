@@ -74,6 +74,14 @@ export interface Status {
   recording?: RecState | null;
   /** the auto-off watcher of manual mode (absent from firmware without automation) */
   auto_off?: AutoOff | null;
+  /** clients connected through the instrument interfaces (absent from firmware without them) */
+  remote?: RemoteCount | null;
+}
+
+/** The number of clients connected through SCPI, Modbus TCP and the RTU bridge: something else
+    may change the setpoints. */
+export interface RemoteCount {
+  clients: number;
 }
 
 // ------------------------------------------------------------------ live state (WebSocket)
@@ -118,6 +126,8 @@ export interface SupplyState {
   recording?: RecState | null;
   /** the auto-off watcher of manual mode (absent from firmware without automation) */
   auto_off?: AutoOff | null;
+  /** clients of the instrument interfaces (absent from firmware without them) */
+  remote?: RemoteCount | null;
 }
 
 export type ChannelName =
@@ -983,3 +993,41 @@ export interface CsvChoices {
   markers: boolean;
   bom: boolean;
 }
+
+// ------------------------------------------------------------------ instrument interfaces
+/** off: the port is closed; read: everything can be read, only output off and STOP are
+    accepted; control: also setpoints, output, presets, protection, settings and the clock. */
+export type IfMode = 'off' | 'read' | 'control';
+export type IfName = 'scpi' | 'modbus_tcp' | 'rtu_bridge';
+
+export interface RemoteClient {
+  address: string;
+  /** when it connected, in ms since boot (always known) */
+  since_ms: number;
+  /** when it connected; null while the controller's clock is not set */
+  since_utc: Utc;
+  /** SCPI only: the raw socket or VXI-11 */
+  via?: 'socket' | 'vxi11';
+}
+
+/** PUT /api/interfaces: any part of it. */
+export interface InterfacesConfig {
+  scpi?: { mode?: IfMode; vxi11?: boolean };
+  modbus_tcp?: { mode?: IfMode };
+  rtu_bridge?: { mode?: IfMode };
+  /** IPv4 addresses or networks in CIDR form, at most 8; empty means any client */
+  allow?: string[];
+}
+
+/** GET /api/interfaces: the settings and what is live. */
+export interface Interfaces {
+  scpi: { mode: IfMode; vxi11: boolean; port: number; vxi11_port: number; clients: RemoteClient[] };
+  modbus_tcp: { mode: IfMode; port: number; clients: RemoteClient[] };
+  rtu_bridge: { mode: IfMode; port: number; clients: RemoteClient[] };
+  allow: string[];
+  /** SCPI errors and refused Modbus requests since the controller started */
+  errors: number;
+}
+
+/** Connections come and go with every script run: they are in the events list, not toasts. */
+export const REMOTE_QUIET_EVENTS: readonly string[] = ['remote_connected', 'remote_disconnected'];

@@ -41,11 +41,12 @@ src/store/          app.ts (status, supply state, events), live.ts (heartbeat + 
 src/chart/          TimeChart.ts (canvas chart, ported from windtunnel-controller), ChartPanel.tsx
 src/ui/             shell parts: StatusBar (with STOP), Modal, dialogs (confirm, keypad, PIN),
                     ValueInput (slider + ± + keypad), overlays and toasts, waitForReboot
-src/views/          Control, Placeholder (Battery, Automation, Files), settings/ (one page each,
-                    loaded when opened)
+src/views/          Control, battery/, automation/, files/, settings/ (one page each, loaded when
+                    opened)
 src/help/           one Markdown article per screen (<topic>.md), opened by the "?" buttons
 src/styles/         global.css: dark (default) and light themes, colours per quantity
-mock/               device.ts (the simulated controller), plugin.ts (Vite middleware + WebSocket)
+mock/               device.ts (the simulated controller), plugin.ts (Vite middleware + WebSocket),
+                    charge.ts, automation.ts, recorder.ts, interfaces.ts (SCPI, Modbus TCP, bridge)
 test/               Vitest unit tests
 e2e/                Playwright browser tests
 ```
@@ -79,3 +80,13 @@ firmware upload and install (the mock "restarts" for 4 s), and the admin PIN **1
 wrong PINs lock unlocking for 30 s). Its clock starts unset, so the page sends the browser's time
 (`POST /api/time`). `POST /api/_mock {"refuse_ota": true}` is a test hook of the mock only: it
 makes uploads answer 409 before the body, as while a charge runs.
+
+The instrument interfaces (`mock/interfaces.ts`): `GET` and `PUT /api/interfaces` with the admin
+check (401) and the controller's checks (422 for an unknown mode or a bad address in `allow`), and
+`"remote": {"clients": n}` in the state and the status; every change raises `interfaces_changed`
+and a changed allow list disconnects the clients it no longer allows. There are no sockets; fake clients come
+from the test hook `POST /api/_mock {"remote_clients": [{"interface": "scpi", "address":
+"192.168.1.20", "via": "socket"}]}` (the list connected now: new ones raise `remote_connected`,
+missing ones `remote_disconnected`, an address outside `allow` raises `remote_refused`; 409 when
+the interface is off or full). `{"remote_errors": 3}` sets the refused-requests count, and
+`{"interfaces_reset": true}` switches everything off and empties the allow list.

@@ -14,6 +14,8 @@ import type {
   Health,
   History,
   Info,
+  Interfaces,
+  InterfacesConfig,
   LimitsInfo,
   NetworkAdd,
   OtaCheck,
@@ -255,6 +257,10 @@ export const api = {
   /** 409 "The clock is not set." */
   historyLong: (fromUtc: string, toUtc: string, maxPoints: number) =>
     get<LongHistory>(`/api/history/long?from_utc=${encodeURIComponent(fromUtc)}&to_utc=${encodeURIComponent(toUtc)}&max_points=${Math.max(10, Math.round(maxPoints))}`, { timeoutMs: 15000 }),
+  /** SCPI, Modbus TCP and the RTU bridge: the settings and the connected clients */
+  interfaces: () => get<{ interfaces: Interfaces }>('/api/interfaces'),
+  /** any part of the settings; admin (401), 422 with a sentence for a bad mode or address */
+  interfacesWrite: (c: InterfacesConfig) => put<{ interfaces: Interfaces }>('/api/interfaces', c),
   autoOff: () => get<{ auto_off: AutoOff }>('/api/auto_off'),
   autoOffArm: (c: AutoOffConfig) => put<{ auto_off: AutoOff }>('/api/auto_off', c),
   autoOffDisarm: () => del<{ auto_off?: AutoOff } | null>('/api/auto_off'),

@@ -30,6 +30,7 @@ import { BatteryModel, fillProfile, MockCharger, precheck, sortProfiles, type Me
 import type { Program, Profile, RunCheck } from '../src/api/types';
 import { CHARGE_RECORD, dur as recDur, longHistory, MockRecorder, REC_CHANNEL_TABLE, RUN_RECORD, STEPS_S, synthMinute, type Ctx, type MinuteBucket } from './recorder.ts';
 import { CSV_DEFAULTS, csvProblem, type CsvOptions } from './rec.ts';
+import { MockInterfaces } from './interfaces.ts';
 import {
   buildProgram,
   type Caps,
@@ -290,6 +291,8 @@ export class MockDevice {
   probeC: number | null = null;
   autoOff = new MockAutoOff();
   private autoOffWaitMs = 0;
+  /** SCPI, Modbus TCP and the RTU bridge: the settings and fake clients (interfaces.ts) */
+  ifc = new MockInterfaces();
 
   // controller
   private events: DevEvent[] = [];
@@ -361,6 +364,7 @@ export class MockDevice {
     const ao = this.autoOff;
     const aoArmed = ao.state === 'armed' || ao.state === 'watching' || ao.state === 'paused';
     this.adminTokens.clear();
+    this.ifc.restarted();
     this.ota = { state: 'idle', progress: 0, startedAt: 0 };
     this.lastStateJson = '';
     this.event('info', 'boot', `The controller started (start ${this.bootCount}).`);
@@ -409,6 +413,13 @@ export class MockDevice {
     return { t, unix: this.clockSet ? this.now() + this.clockOffset - (this.tMs() - t) : null, model: this.model, firmware: this.fwVersion };
   }
 
+  /** The instrument interfaces' events (clients connected, disconnected, refused). */
+  private flushIfcEvents(): void {
+    const evs = this.ifc.events;
+    this.ifc.events = [];
+    for (const e of evs) this.event(e.level, e.name, e.text);
+  }
+
   /** The recorder's own events (started, stopped, full, low space). */
   private flushRecEvents(): void {
     const evs = this.recorder.events;
@@ -453,6 +464,7 @@ export class MockDevice {
       run: this.liveRun(),
       auto_off: this.autoOff.toAutoOff(this.tMs()),
       recording: this.recorder.state(this.recCtx()),
+      remote: { clients: this.ifc.count() },
     };
   }
 
@@ -487,6 +499,7 @@ export class MockDevice {
       run: s.run ?? null,
       auto_off: s.auto_off ?? null,
       recording: s.recording ?? null,
+      remote: s.remote ?? null,
     };
   }
 
@@ -1487,6 +1500,7 @@ export class MockDevice {
       case 'POST /api/supply/clock/sync': {
         const u = this.utc();
         if (!u) return err(409, 'The controller’s own clock is not set yet, so there is nothing to copy to the supply.');
+        if (this.linkOverride !== 'ok') return err(409, 'The supply is not answering right now; try again when the link is back.');
         this.event('info', 'clock_sync', `The supply’s clock was set to ${u.replace('T', ' ').replace('Z', ' UTC')}.`);
         return ok();
       }
@@ -1545,6 +1559,14 @@ export class MockDevice {
       }
       case 'PUT /api/protection':
         return this.putProtection(b);
+      case 'GET /api/interfaces':
+        return ok({ interfaces: this.ifc.view() });
+      case 'PUT /api/interfaces': {
+        if (!admin) return err(401, 'Changing the instrument interfaces needs the admin PIN.');
+        const problem = this.ifc.put(req.body);
+        this.flushIfcEvents();
+        return problem ? err(422, problem) : ok({ interfaces: this.ifc.view() });
+      }
       case 'POST /api/_mock': {
         // test hooks of the mock only (not in the spec)
         if (typeof b.refuse_ota === 'boolean') this.refuseOta = b.refuse_ota;
@@ -1587,6 +1609,18 @@ export class MockDevice {
           this.recorder.events = [];
         }
         if (b.edit_on_start && typeof b.edit_on_start === 'object') this.editOnStart = b.edit_on_start as { id: string; program: unknown };
+        // instrument interfaces: fake clients, the error count, everything back to off
+        if (b.interfaces_reset === true) {
+          this.ifc.put({ scpi: { mode: 'off', vxi11: true }, modbus_tcp: { mode: 'off' }, rtu_bridge: { mode: 'off' }, allow: [] });
+          this.ifc.errors = 0;
+          this.flushIfcEvents();
+        }
+        if (typeof b.remote_errors === 'number' && b.remote_errors >= 0) this.ifc.errors = b.remote_errors;
+        if (b.remote_clients !== undefined) {
+          const problem = this.ifc.setClients(b.remote_clients, this.utc(), this.tMs());
+          this.flushIfcEvents();
+          if (problem) return err(409, problem);
+        }
         return ok();
       }
       case 'POST /api/admin/lock': {

@@ -8,6 +8,7 @@ export const HELP_TOPICS = {
   'settings-supply': 'Settings: Supply',
   'settings-limits': 'Settings: Limits',
   'settings-wifi': 'Settings: Wi-Fi',
+  'settings-interfaces': 'Settings: Interfaces',
   'settings-device': 'Settings: Device and firmware',
   'settings-appearance': 'Settings: Appearance',
 } as const;

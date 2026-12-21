@@ -1,7 +1,7 @@
 /* The app shell: status bar, banners, tabs (top on a desktop, bottom on a phone), the screen,
    and the dialogs and toasts above everything. */
 import { lazy, Suspense, useEffect } from 'react';
-import { QUIET_EVENTS } from './api/types';
+import { QUIET_EVENTS, REMOTE_QUIET_EVENTS } from './api/types';
 import { Icon, type IconName } from './lib/icons';
 import { onDeviceEvent } from './store/app';
 import { navigate, useRoute, type Tab } from './store/route';
@@ -58,8 +58,9 @@ export function App() {
     () =>
       onDeviceEvent((e) => {
         // a new internal resistance is shown in the running charge, a measured point or a repeat
-        // pass in the running program: no toast for them
-        if (e.name === 'charge_ir' || QUIET_EVENTS.includes(e.name)) return;
+        // pass in the running program, an instrument client connecting or leaving in the status
+        // bar's remote chip: no toast for them
+        if (e.name === 'charge_ir' || QUIET_EVENTS.includes(e.name) || REMOTE_QUIET_EVENTS.includes(e.name)) return;
         toast(e.text, e.level === 'alarm' ? 'alarm' : e.level === 'warning' ? 'warn' : 'info');
       }),
     [],

@@ -22,7 +22,9 @@ Conventions:
     (the parser would run out of stack);
   - after a refused body (400, 408, 413) the server closes the connection, so it does not have to
     read the rest;
-  - 503 means the supply's write queue is full.
+  - 503 means the supply's write queue is full. A request that needs several writes (V and I
+    with the output, several settings) has them queued all or none: when the queue has no room
+    for all of them, none is queued and nothing changes.
 - Every response carries `Cache-Control: no-store`, except hashed static assets.
 - **Against requests from other web sites (CSRF):**
   - **The header:** every request that changes something (`POST`, `PUT`, `DELETE` under `/api`)
@@ -145,7 +147,7 @@ click over WS and REST), raises no second event; the answer is still 200.
 | `PUT /api/supply/settings` | 409 for `boot_power` or `take_out` on while STOP is latched (they would switch the output on later). Partial settings object: `backlight` (0–5), `buzzer`, `boot_power`, `take_ok`, `take_out`, `logo` (booleans), `language` (raw number from register 71: 0 = English, 1 = Chinese; others unverified), and later `max_power`, `update_rate`, `cutoff_current`, `cutoff_temp`, `temp_unit` (once the registers are known) |
 | `PUT /api/supply/presets/<n>` | `{"v", "i", "ovp", "ocp", "name"?}`, n = 1..9 |
 | `POST /api/supply/presets/<n>/recall` | applies preset n through the guard. 409 while a changed preset has not been read back from the supply yet (the guard must check the values that will be recalled) |
-| `POST /api/supply/clock/sync` | sets the supply's clock from the controller's |
+| `POST /api/supply/clock/sync` | sets the supply's clock from the controller's; 409 while the supply is not answering |
 
 ## Limits and admin
 
@@ -618,6 +620,52 @@ that does not answer does.
 | `recording_low_space` | warning | "Recording \"Bench test\": room for only 10 more minutes." |
 | `recording_full` | warning | "Recording \"Bench test\" stopped: the flash is full." |
 | `recording_error` | alarm | "Recording \"Bench test\" stopped: writing to the flash failed (<reason>)." |
+
+## Instrument interfaces (PLAN 8.2, `docs/spec/instruments.md`)
+
+SCPI (raw socket 5025 and VXI-11), Modbus TCP (502) and the RTU bridge (8899). All off by
+default; switching one on needs admin.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/interfaces` | | `{"interfaces": <interfaces>}` |
+| `PUT /api/interfaces` | partial `<interfaces config>` | 200 `{"interfaces"}`; 401 without admin; 422 with a sentence for an unknown mode or a bad address in `allow`; 409 while the interfaces task is not running; 500 when the settings could not be stored |
+
+`<interfaces config>`:
+```json
+{"scpi": {"mode": "off"|"read"|"control", "vxi11": true},
+ "modbus_tcp": {"mode": "off"|"read"|"control"},
+ "rtu_bridge": {"mode": "off"|"read"|"control"},
+ "allow": ["192.168.1.0/24", "10.0.0.5"]}
+```
+- `allow`: IPv4 addresses or IPv4 networks in CIDR form, at most 8; empty means any client.
+  422 with a sentence for: an entry that is not IPv4 (IPv6 is not supported), a network with
+  host bits set (`192.168.1.7/24`: write `192.168.1.0/24` for the network or `192.168.1.7` for the
+  one address; widening it silently would open access nobody asked for), a duplicate, more than
+  8 entries, or an unknown field in the body. `10.0.0.5/32` is listed as `10.0.0.5`.
+- A changed `allow` list disconnects at once the clients it no longer allows.
+
+`<interfaces>` is the config plus what is live:
+```json
+{"scpi": {"mode": "control", "vxi11": true, "port": 5025, "vxi11_port": 9009,
+          "clients": [{"address": "192.168.1.20", "since_ms": 81234, "since_utc": "..." | null,
+                       "via": "socket"|"vxi11"}]},
+ "modbus_tcp": {"mode": "off", "port": 502, "clients": []},
+ "rtu_bridge": {"mode": "off", "port": 8899, "clients": []},
+ "allow": [], "errors": 0}
+```
+- `errors`: SCPI errors and refused Modbus requests since boot, for the screen's "something
+  asked and was refused" hint.
+
+**Events:** `remote_connected`, `remote_disconnected` (info: the interface and the address),
+`remote_refused` (warning, at most one a minute: a client not in `allow` tried to connect),
+`interfaces_changed` (info: what changed, e.g. "SCPI: read only → control; allow list: 2 entries",
+so there is a record of who opened a port).
+Writes from an interface raise the same events as from the web UI, with the source named
+("SCPI 192.168.1.20").
+
+`<state>` and `/api/status` carry `"remote": {"clients": 1}`, the number of connected interface
+clients, so the UI can show that something else may change the setpoints.
 
 ## Wi-Fi (VibraShock's Wi-Fi manager)
 
