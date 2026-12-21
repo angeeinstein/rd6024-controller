@@ -450,3 +450,26 @@ TEST(two_device_writes_coalesced_beyond_a_kilobyte_are_taken_in_chunks) {
   CHECK_NEAR(*l.supply.calls[0].sp.v_set, 5.125, 1e-6);
   CHECK_NEAR(*l.supply.calls[3].sp.v_set, 6.125, 1e-6);
 }
+
+TEST(vxi11_stop_queued_behind_a_waiting_read_runs_when_it_comes_through_the_spill) {
+  // One segment: a write that starts a *OPC? wait, the read that waits for it, and a write with
+  // SYST:STOP behind them. The calls go on being handled while the read waits, so nothing is kept
+  // and STOP runs at once.
+  Link l;
+  REQUIRE(l.create());
+  l.supply.settled = false;
+  std::vector<uint8_t> stream;
+  add_record(stream, call(30, kVxi11CoreProg, 1, 11, {l.lid, 1000, 0, kVxiEnd}, bytes("VOLT 5;*OPC?"), true));
+  add_record(stream, call(31, kVxi11CoreProg, 1, 12, {l.lid, 1024, 5000, 0, 0, 0}));
+  add_record(stream, call(32, kVxi11CoreProg, 1, 11, {l.lid, 1000, 0, kVxiEnd}, bytes("SYST:STOP"), true));
+  VxiSink sink(l);
+  RxSpill spill;
+  CHECK(spill.receive(stream.data(), stream.size(), sink));
+  sink.run();
+  CHECK_EQ(spill.size(), 0u);
+  CHECK(l.core.waiting());
+  REQUIRE(l.supply.calls.size() == 2u);
+  CHECK(l.supply.calls[1].kind == FakeRemote::Kind::stop);
+  const std::vector<uint32_t> want = {12, 9};
+  CHECK(sink.written == want);
+}

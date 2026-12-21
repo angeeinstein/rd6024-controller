@@ -68,7 +68,8 @@ here too. The API is in [`api.md`](api.md#instrument-interfaces).
   a TCP segment longer than 1 KB is fine when the protocol can work through it (two VXI-11
   `device_write`s of 512 bytes that TCP sent as one segment). Only what the protocol cannot take
   yet (a client sending while its `*OPC?` waits) is kept, up to 1 KB per client; more closes the
-  client. On Modbus TCP and the bridge the requests waiting behind a forwarded read are kept as
+  client. `SYST:STOP`, `OUTP OFF` and `*RST` in kept lines still run at once (SCPI, `*OPC?`
+  below). On Modbus TCP and the bridge the requests waiting behind a forwarded read are kept as
   received, up to 1 KB and the frame being received (all of it scanned for output off, below);
   more closes the client. Each segment is copied out of the network stack at once, so no Wi-Fi
   receive buffer is held while a client waits. A client that closes its side still gets what it
@@ -113,7 +114,11 @@ one answer line (or `requestSize` bytes, or up to `termChar`), and waits up to i
 (at most 60 s) for one: for a `*OPC?` to finish, or until it answers error 15 (I/O timeout) when
 nothing was asked. Other calls on the channel are still answered while a read waits (RPC replies
 carry their xid), so a `device_write` with `SYST:STOP` runs at once; a second `device_read`
-answers error 15 at once. The command language is the same as on the raw socket.
+answers error 15 at once. A `device_write` is taken as far as the 512-byte input has room; while a
+`*OPC?` waits and the input is full, it is answered with the number of bytes taken (VXI-11's
+way), and what the client sends again of the rest, a `SYST:STOP` included, runs once there is
+room: a client that fills the input behind a waiting `*OPC?` and then sends `SYST:STOP` in a
+`device_write` of its own has it run when the wait ends (at most 10 s). The command language is the same as on the raw socket.
 
 **Parsing:** keywords in short or long form, any case (`VOLT`, `voltage`, `Volt`); optional
 parts in `[ ]` may be left out; a numeric suffix `1` is accepted on every keyword (`OUTP1`);
@@ -136,7 +141,7 @@ in the queue. `*IDN?` names what is not known yet `unknown`.
 |---|---|
 | `*IDN?` | `RIDEN,RD6024,<serial>,<supply firmware>/<controller firmware>`; model and serial from the supply |
 | `*RST` | output off; setpoints unchanged (a reset must never switch anything on). While a charge or a run owns the output, −221 and nothing changes: VISA drivers send `*RST` when they connect, and that must not end a charge; `OUTP OFF` and `SYST:STOP` are the deliberate ways to end it |
-| `*CLS`, `*ESE`, `*ESE?`, `*ESR?`, `*SRE`, `*SRE?`, `*STB?`, `*OPC`, `*OPC?`, `*WAI`, `*TST?` | IEEE 488.2 status, per client (`*ESR?` answers 128, power on, after connecting); `*TST?` answers 0. `*OPC?` answers 1 (and `*WAI` lets the next command run) once no write is queued or on the wire, every accepted setpoint was read back (or given up), and a status read sent after the last write has arrived (any source's writes count, so the wait is bounded); after 10 s it answers 1 anyway with −240 in the queue. Commands after it wait, except `SYST:STOP`, `OUTP OFF` and `*RST`: those in the waiting line and in lines received while it waits run at once (`SYST:STOP` once; `OUTP OFF` and `*RST` once more in their place, so the end state is the one of the commands in order). |
+| `*CLS`, `*ESE`, `*ESE?`, `*ESR?`, `*SRE`, `*SRE?`, `*STB?`, `*OPC`, `*OPC?`, `*WAI`, `*TST?` | IEEE 488.2 status, per client (`*ESR?` answers 128, power on, after connecting); `*TST?` answers 0. `*OPC?` answers 1 (and `*WAI` lets the next command run) once no write is queued or on the wire, every accepted setpoint was read back (or given up), and a status read sent after the last write has arrived (any source's writes count, so the wait is bounded); after 10 s it answers 1 anyway with −240 in the queue. Commands after it wait, except `SYST:STOP`, `OUTP OFF` and `*RST`: those in the waiting line and in every complete line received while it waits run at once (`SYST:STOP` once; `OUTP OFF` and `*RST` once more in their place, so the end state is the one of the commands in order). That holds for the lines in the 512-byte input and for those kept beyond it on the raw socket (up to 1 KB more, Clients above; a line may start in one and end in the other): 64 lines of `VOLT?` and then `OUTP OFF` switch the output off at once. A line counts once its `\n` has arrived; one longer than 256 bytes is dropped with −363 in its turn, so nothing of it runs early either. |
 | `*RCL <n>` | recall preset 1–9 (as the web UI's Recall) |
 | `[SOURce:]VOLTage[:LEVel][:IMMediate][:AMPLitude] <v>` and `?` (also `? MIN`/`? MAX`) | V set |
 | `[SOURce:]CURRent[:LEVel][:IMMediate][:AMPLitude] <a>` and `?` | I set |
@@ -301,7 +306,7 @@ when the supply is on the bench:
 | `src/core/modbus_view.{h,cpp}` | The register view: which range is served from the copy, which is forwarded, which write maps to which request, the exception for each refusal. Portable, host-tested. |
 | `src/core/modbus_tcp.{h,cpp}`, `src/core/rtu_frame.{h,cpp}` | MBAP and RTU framing (the RTU CRC is the one in `modbus_rtu`), and the scan that takes an output off from anywhere in what was received. |
 | `src/core/modbus_stream.{h,cpp}` | The requests of one Modbus TCP or bridge client in the order they may run: all in order, or while a forwarded read is on its way only output off. Host-tested. |
-| `src/core/rx_spill.{h,cpp}` | Received bytes into a protocol in chunks, running it in between; the rest kept up to 1 KB. Host-tested. |
+| `src/core/rx_spill.{h,cpp}` | Received bytes into a protocol in chunks, running it in between; the rest kept up to 1 KB, where a waiting SCPI session scans it for `SYST:STOP`, `OUTP OFF` and `*RST` (`Session::run_urgent_in`). Host-tested. |
 | `src/core/oncrpc.{h,cpp}` | ONC RPC / XDR for the portmapper and the VXI-11 core channel. |
 | `src/core/netmask.{h,cpp}` | The allowed-clients list (addresses and CIDR networks). |
 | `src/app/instruments.{h,cpp}` | The TCP/UDP servers (one task), the clients, mDNS, the settings, the link to the psu service as source `remote`. ESP-IDF 5.2 allows at most 16 BSD sockets and the web server keeps 10, so the task uses lwIP netconns (not counted against that limit) with an event callback that wakes it: the design of one `select` loop without socket descriptors. Its 12 KB stack (as httpd's: a write runs the same service calls) is in PSRAM (it never writes flash); the high-water mark is logged when the first client leaves. Clients live in PSRAM only (refused when there is none). |

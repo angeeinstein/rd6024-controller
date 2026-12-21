@@ -1093,8 +1093,16 @@ bool run_protocol(Ctx &x, Conn &c, int64_t now) {
     return false;
 }
 
-// Reads everything that has arrived (copying each pbuf out at once) and runs the protocol. Returns
-// true when it waits for time.
+// While a *OPC? or *WAI waits, SYST:STOP, OUTP OFF and *RST in the lines kept in the spill run at
+// once too, not only those in the session's 512-byte input: however much was sent before them,
+// they never wait. Called where the spill is as it stands (not from inside a drain, while its
+// front is being fed into the session).
+void urgent_in_spill(Conn &c, int64_t now) {
+    if (c.kind == Kind::scpi_raw && c.session.busy() && c.spill.size() > 0) {
+        c.session.run_urgent_in(reinterpret_cast<char *>(c.spill.data()), c.spill.size(), now);
+    }
+}
+
 // The client's protocol as the spill feeds it: take what fits, run to make room (and send what the
 // run answered, so a long segment does not fill the send buffer first).
 class Sink : public rdc::ByteSink {
@@ -1115,6 +1123,8 @@ class Sink : public rdc::ByteSink {
     int64_t now_;
 };
 
+// Reads everything that has arrived (copying each pbuf out at once) and runs the protocol. Returns
+// true when it waits for time.
 bool service(Ctx &x, Conn &c, int64_t now) {
     bool waiting = false;
     Sink sink(x, c, now);
@@ -1122,6 +1132,7 @@ bool service(Ctx &x, Conn &c, int64_t now) {
         c.spill.drain(sink);
         waiting = run_protocol(x, c, now);
         c.spill.drain(sink); // running may have made room
+        urgent_in_spill(c, now);
         flush(c);
         if (c.closing || c.rx_closed) {
             break;
@@ -1155,10 +1166,16 @@ bool service(Ctx &x, Conn &c, int64_t now) {
         // Into the protocol in chunks, as far as it takes them (running it in between); only what
         // it cannot take now is kept, and only more than that closes the client.
         if (!fits || !c.spill.receive(x.rx, n, sink)) {
+            // A SCPI session leaves bytes over only while it waits: what it took of this segment
+            // is scanned too, so a STOP in it runs before the client is closed.
+            if (c.kind == Kind::scpi_raw) {
+                c.session.run_urgent_in(reinterpret_cast<char *>(c.spill.data()), c.spill.size(), now);
+            }
             snprintf(c.why, sizeof(c.why), "it sent more than it could be answered");
             c.closing = true;
             break;
         }
+        urgent_in_spill(c, now); // the bytes just kept
     }
     if (c.rx_closed && !c.closing) {
         const bool owed = waiting || c.out_len > 0 || c.spill.size() > 0;

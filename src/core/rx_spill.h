@@ -47,6 +47,10 @@ class RxSpill {
   void drain(ByteSink& sink);
 
   size_t size() const { return len_; }
+  // The kept bytes, oldest first, to be scanned while they wait: a SCPI session runs SYST:STOP,
+  // OUTP OFF and *RST in them at once and blanks a STOP out that ran (scpi.h, run_urgent_in).
+  // Changed in place only; their number stays.
+  uint8_t* data() { return buf_.data(); }
   void clear() { len_ = 0; }
 
  private:

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "fake_remote.h"
+#include "rx_spill.h"
 #include "scpi.h"
 #include "testing.h"
 
@@ -649,4 +650,248 @@ TEST(a_written_clock_fills_in_while_the_clock_is_not_read) {
   CHECK_EQ(b.error_code(), 0);
   REQUIRE(b.supply.calls.size() == 2u);
   CHECK(same_clock(b.supply.calls[1].clock, clock_of(2027, 1, 2, 1, 2, 3)));
+}
+
+// --- urgent commands kept beyond the input (the firmware's RxSpill) -----------------------------
+
+namespace {
+
+// The raw socket as the firmware feeds it (instruments.cpp, service()): received bytes go through
+// an RxSpill into the session, and while it waits the kept ones are scanned too.
+struct RawConn : ByteSink {
+  Bench b;
+  RxSpill spill;
+  size_t take(const uint8_t* data, size_t len) override {
+    return b.s.feed(reinterpret_cast<const char*>(data), len);
+  }
+  bool run() override {
+    b.s.process(b.now);
+    return true;
+  }
+  void urgent() {
+    if (b.s.busy() && spill.size() > 0) {
+      b.s.run_urgent_in(reinterpret_cast<char*>(spill.data()), spill.size(), b.now);
+    }
+  }
+  // The service loop's step: run, feed what was kept, scan what is still kept.
+  void step() {
+    spill.drain(*this);
+    b.s.process(b.now);
+    spill.drain(*this);
+    urgent();
+  }
+  // A segment arrives (and the loop goes round once more, as it does).
+  bool receive(const std::string& text) {
+    const bool ok = spill.receive(reinterpret_cast<const uint8_t*>(text.data()), text.size(), *this);
+    urgent();
+    step();
+    return ok;
+  }
+  // The task wakes every 100 ms or so.
+  void tick() {
+    b.now += 100;
+    step();
+  }
+  std::string take_output() {
+    std::string out(b.s.output(), b.s.output_len());
+    b.s.consume(b.s.output_len());
+    return out;
+  }
+  // The client starts a wait that lasts until settle().
+  void wait() {
+    b.supply.settled = false;
+    REQUIRE(receive("*OPC?\n"));
+    REQUIRE(b.s.busy());
+  }
+  void settle() {
+    b.supply.settled = true;
+    tick();
+    tick();
+    REQUIRE(!b.s.busy());
+    REQUIRE(spill.size() == 0u);
+  }
+  size_t offs() const {
+    size_t n = 0;
+    for (const auto& c : b.supply.calls) {
+      if (c.kind == FakeRemote::Kind::set_output && c.sp.on && !*c.sp.on) ++n;
+    }
+    return n;
+  }
+  size_t stops() const {
+    size_t n = 0;
+    for (const auto& c : b.supply.calls) n += c.kind == FakeRemote::Kind::stop ? 1 : 0;
+    return n;
+  }
+};
+
+std::string queries(size_t n) {
+  std::string q;
+  for (size_t k = 0; k < n; ++k) q += "VOLT?  \n";  // 8 bytes each
+  return q;
+}
+
+std::string answers(size_t n) {
+  std::string a = "1\n";
+  for (size_t k = 0; k < n; ++k) a += "12.000\n";
+  return a;
+}
+
+}  // namespace
+
+TEST(output_off_beyond_the_input_runs_at_once) {
+  // 64 queries fill the 512-byte input while *OPC? waits; OUTP OFF behind them is kept outside it.
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive(queries(64) + "OUTP OFF\n"));
+  REQUIRE(c.b.s.input_len() == scpi::kInputMax);
+  REQUIRE(c.spill.size() == 9u);
+  CHECK_EQ(c.offs(), 1u);  // at once, not after the wait
+  c.tick();
+  c.tick();
+  CHECK_EQ(c.offs(), 1u);  // scanned once
+  c.settle();
+  CHECK_EQ(c.take_output(), answers(64));
+  CHECK_EQ(c.offs(), 2u);  // and once more in its place
+  CHECK_EQ(c.b.error_code(), 0);
+}
+
+TEST(stop_beyond_the_input_runs_at_once_and_only_once) {
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive(queries(64) + "SYST:STOP\n"));
+  REQUIRE(c.spill.size() == 10u);
+  CHECK_EQ(c.stops(), 1u);
+  c.tick();
+  CHECK_EQ(c.stops(), 1u);
+  c.settle();
+  CHECK_EQ(c.take_output(), answers(64));
+  CHECK_EQ(c.stops(), 1u);  // blanked out: not again in its place
+  CHECK_EQ(c.b.error_code(), 0);
+  CHECK(c.b.supply.calls.size() == 1u);
+}
+
+TEST(stop_split_between_the_input_and_the_kept_bytes_runs_at_once) {
+  // 505 bytes of lines, then SYST:STOP: the input ends with "SYST:ST", "OP\n" is kept.
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive("VOLT?   \n" + queries(62) + "SYST:STOP\n"));
+  REQUIRE(c.b.s.input_len() == scpi::kInputMax);
+  REQUIRE(c.spill.size() == 3u);
+  CHECK_EQ(c.stops(), 1u);
+  c.tick();
+  CHECK_EQ(c.stops(), 1u);
+  c.settle();
+  CHECK_EQ(c.take_output(), answers(63));
+  CHECK_EQ(c.stops(), 1u);  // blanked in both parts
+  CHECK_EQ(c.b.error_code(), 0);
+}
+
+TEST(stop_split_over_two_segments_runs_once_its_line_is_complete) {
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive(queries(64) + "SYST:"));
+  CHECK_EQ(c.stops(), 0u);
+  c.tick();
+  REQUIRE(c.receive("STOP\n"));
+  CHECK_EQ(c.stops(), 1u);
+  c.settle();
+  CHECK_EQ(c.stops(), 1u);
+}
+
+TEST(a_kept_line_continues_the_inputs_last_line) {
+  // The input ends with "SOUR:", the kept bytes start with "SYST:STOP": one line, SOUR:SYST:STOP,
+  // which is no STOP (an undefined header when its turn comes).
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive("VOLT?     \n" + queries(62) + "SOUR:SYST:STOP\n"));
+  REQUIRE(c.spill.size() == 10u);
+  CHECK_EQ(c.stops(), 0u);
+  c.settle();
+  CHECK_EQ(c.stops(), 0u);
+  CHECK_EQ(c.take_output(), answers(63));
+  CHECK_EQ(c.b.error_code(), -113);
+}
+
+TEST(output_off_and_rst_beyond_the_input_keep_their_order) {
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive(queries(64) + "OUTP OFF\nOUTP ON\n*RST\nOUTP ON\n"));
+  // Off and *RST at once; the ONs wait.
+  REQUIRE(c.b.supply.calls.size() == 2u);
+  CHECK(!*c.b.supply.calls[0].sp.on);
+  CHECK(!*c.b.supply.calls[1].sp.on);
+  c.tick();
+  CHECK_EQ(c.b.supply.calls.size(), 2u);
+  c.settle();
+  // Then all in order: off, on, off, on. The output ends as the commands say.
+  REQUIRE(c.b.supply.calls.size() == 6u);
+  CHECK(!*c.b.supply.calls[2].sp.on);
+  CHECK(*c.b.supply.calls[3].sp.on);
+  CHECK(!*c.b.supply.calls[4].sp.on);
+  CHECK(*c.b.supply.calls[5].sp.on);
+  CHECK_EQ(c.take_output(), answers(64));
+  CHECK_EQ(c.b.error_code(), 0);
+}
+
+TEST(nothing_ordinary_beyond_the_input_runs_early) {
+  RawConn c;
+  c.wait();
+  std::string overlong = "SYST:STOP;";
+  while (overlong.size() < 300) overlong += "*CLS;";
+  REQUIRE(c.receive(queries(64) + "VOLT 7\nOUTP ON\nSYST:STOP:REL\nOUTP:STAT OFF?\n" + overlong + "\n"));
+  c.tick();
+  CHECK(c.b.supply.calls.empty());  // the overlong line is dropped in its turn: nothing of it early
+  c.settle();
+  REQUIRE(c.b.supply.calls.size() == 3u);
+  CHECK_NEAR(*c.b.supply.calls[0].sp.v_set, 7.0, 1e-6);
+  CHECK(*c.b.supply.calls[1].sp.on);
+  CHECK(c.b.supply.calls[2].kind == FakeRemote::Kind::stop_release);
+}
+
+TEST(a_new_wait_scans_the_kept_bytes_again) {
+  // OUTP OFF ran early for the first wait; the OUTP ON before the second wait switched the output
+  // on again, so the kept OUTP OFF must not wait behind the second wait either.
+  RawConn c;
+  c.wait();
+  REQUIRE(c.receive("OUTP ON;*OPC?\n" + queries(64) + "OUTP OFF\n"));
+  REQUIRE(c.spill.size() == 23u);
+  REQUIRE(c.b.supply.calls.size() == 1u);
+  CHECK_EQ(c.offs(), 1u);
+  // The first wait gives up after 10 s: ON runs, the second *OPC? waits, the input takes 14 bytes.
+  c.b.now += scpi::kOpcTimeoutMs;
+  c.tick();
+  REQUIRE(c.b.s.busy());
+  REQUIRE(c.spill.size() == 9u);
+  REQUIRE(c.b.supply.calls.size() == 3u);
+  CHECK(*c.b.supply.calls[1].sp.on);
+  CHECK(!*c.b.supply.calls[2].sp.on);  // at once again
+  c.tick();
+  CHECK_EQ(c.b.supply.calls.size(), 3u);
+  c.settle();
+  REQUIRE(c.b.supply.calls.size() == 4u);
+  CHECK(!*c.b.supply.calls[3].sp.on);  // in its place
+  CHECK_EQ(c.take_output(), "1\n" + answers(64));
+  CHECK_EQ(c.b.error_code(), -240);
+  CHECK_EQ(c.b.error_code(), 0);
+}
+
+TEST(a_second_wait_on_the_same_line_scans_the_kept_bytes_again) {
+  // The waiting line goes on after its first *OPC? with OUTP ON and a second *OPC?: the input and
+  // the kept bytes stay as they are, and the kept OUTP OFF runs at once again for the second wait.
+  RawConn c;
+  c.b.supply.settled = false;
+  REQUIRE(c.receive("*OPC?;OUTP ON;*OPC?\n" + queries(64) + "OUTP OFF\n"));
+  REQUIRE(c.b.s.busy());
+  REQUIRE(c.b.supply.calls.size() == 1u);
+  CHECK_EQ(c.offs(), 1u);
+  c.b.now += scpi::kOpcTimeoutMs;
+  c.tick();
+  REQUIRE(c.b.s.busy());
+  REQUIRE(c.b.supply.calls.size() == 3u);
+  CHECK(*c.b.supply.calls[1].sp.on);
+  CHECK(!*c.b.supply.calls[2].sp.on);  // at once again
+  c.settle();
+  REQUIRE(c.b.supply.calls.size() == 4u);
+  CHECK(!*c.b.supply.calls[3].sp.on);  // in its place
+  CHECK_EQ(c.take_output(), "1;" + answers(64));
 }

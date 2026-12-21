@@ -28,7 +28,8 @@
 // Writes go through the RemoteSupply's typed requests only (the guard decides). In read mode they
 // are refused with -203, except *RST, OUTP OFF and SYST:STOP. Those three never wait: while a
 // *OPC? or *WAI holds the input, they run at once (STOP once; output off and *RST again in their
-// place, quietly the first time). *RST refuses with -221 while a charge or a run owns the output.
+// place, quietly the first time); also in received lines the caller keeps beyond the input
+// (run_urgent_in). *RST refuses with -221 while a charge or a run owns the output.
 // SYST:DATE and SYST:TIME write the whole clock; the other half comes from this session's last
 // clock write until the readings show it (remote.h, ClockMemo), else from the readings.
 //
@@ -127,6 +128,17 @@ class Session {
   void process(int64_t now_ms);
   // True while a *OPC? or *WAI waits for the writes before it.
   bool busy() const { return wait_ != Wait::none; }
+  // While a wait holds the input: SYST:STOP, OUTP OFF and *RST in `extra` run at once too. `extra`
+  // is what was received after the input and is kept by the caller until the input has room (the
+  // firmware's RxSpill): it continues the input's last line. The rules are the input's: complete
+  // lines only (a line that starts in the input and ends in `extra` counts as one), none longer
+  // than kMaxLine (dropped with -363 when its turn comes, so nothing of it runs early either);
+  // STOP runs once and is blanked out of the text (in `extra`, and in the input for its part of a
+  // line that spans both); output off and *RST run again in their place. How far `extra` was
+  // scanned is remembered until the wait ends; bytes fed from it (kept bytes go in before new
+  // ones) make it scan again from its start. Call it after process() while busy(), with the
+  // caller's buffer as it stands (not while it is being fed).
+  void run_urgent_in(char* extra, size_t len, int64_t now_ms);
   // Bytes in the input that are not executed yet.
   size_t input_len() const { return in_len_; }
 
@@ -157,6 +169,10 @@ class Session {
   // While a wait holds the input: runs SYST:STOP, OUTP OFF and *RST of the waiting line and of
   // the complete lines received since, at once (instruments.md: they never wait).
   void run_urgent(int64_t now_ms);
+  // The urgent commands of the complete lines in buf[0..len) (it ends with '\n'); a line longer
+  // than kMaxLine is left out, and so is the first one when `skip_first` (the rest of a dropped
+  // overlong line).
+  void urgent_lines(char* buf, size_t len, bool skip_first, int64_t now_ms);
   void urgent_units(char* buf, size_t len, int64_t now_ms);
   void exec_unit(const char* text, size_t len, int64_t now_ms);
   void error(int16_t code, const char* detail = nullptr);
@@ -193,6 +209,7 @@ class Session {
   int64_t wait_deadline_ms_ = 0;
   bool urgent_line_done_ = false;  // the waiting line's rest was scanned
   size_t urgent_in_pos_ = 0;       // the input up to here was scanned
+  size_t urgent_extra_pos_ = 0;    // run_urgent_in's `extra` up to here was scanned
   bool quiet_ = false;
   bool opc_armed_ = false;  // *OPC: set ESR bit 0 once the writes are settled
 

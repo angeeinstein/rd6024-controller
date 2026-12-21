@@ -109,3 +109,19 @@ TEST(a_closing_protocol_stops_the_feed) {
   CHECK_EQ(s.runs, 1);
   CHECK_EQ(spill.size(), 0u);
 }
+
+TEST(kept_bytes_can_be_changed_in_place_and_go_in_as_changed) {
+  Sink s(4);
+  s.waiting = true;
+  RxSpill spill;
+  const std::string in = "abcdefgh";
+  CHECK(spill.receive(reinterpret_cast<const uint8_t*>(in.data()), in.size(), s));
+  REQUIRE(spill.size() == 4u);
+  CHECK_EQ(std::string(reinterpret_cast<const char*>(spill.data()), spill.size()), std::string("efgh"));
+  spill.data()[1] = ' ';  // a STOP that ran, blanked out
+  s.waiting = false;
+  s.run();
+  spill.drain(s);
+  s.run();
+  CHECK_EQ(s.consumed, std::string("abcde gh"));
+}

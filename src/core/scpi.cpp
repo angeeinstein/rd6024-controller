@@ -463,6 +463,11 @@ size_t Session::feed(const char* data, size_t len) {
   if (take > 0) {
     std::memcpy(in_.data() + in_len_, data, take);
     in_len_ += take;
+    // Bytes from the front of run_urgent_in's `extra` moved into the input (the caller feeds kept
+    // bytes first): its positions shifted, so it is scanned again from its start. Scanning a line
+    // twice is harmless (STOP is blanked once it ran; output off and *RST are idempotent). While a
+    // wait holds a full input this does not happen; it is the safe answer if it ever does.
+    urgent_extra_pos_ = 0;
   }
   return take;
 }
@@ -510,6 +515,7 @@ void Session::device_clear() {
   failed_query_ = false;
   urgent_line_done_ = false;
   urgent_in_pos_ = 0;
+  urgent_extra_pos_ = 0;
 }
 
 void Session::reset() {
@@ -661,6 +667,18 @@ void Session::urgent_units(char* buf, size_t len, int64_t now_ms) {
   }
 }
 
+void Session::urgent_lines(char* buf, size_t len, bool skip_first, int64_t now_ms) {
+  size_t pos = 0;
+  while (pos < len) {
+    size_t nl = pos;
+    while (nl < len && buf[nl] != '\n') ++nl;
+    // As process() takes lines: one longer than kMaxLine ('\r' counted) is dropped with -363.
+    if (!skip_first && nl - pos <= kMaxLine) urgent_units(buf + pos, nl - pos, now_ms);
+    skip_first = false;
+    pos = nl + 1;
+  }
+}
+
 void Session::run_urgent(int64_t now_ms) {
   if (!urgent_line_done_ && line_active_ && line_pos_ < line_len_) {
     urgent_units(line_.data() + line_pos_, line_len_ - line_pos_, now_ms);
@@ -669,10 +687,46 @@ void Session::run_urgent(int64_t now_ms) {
   // Complete lines received meanwhile (the input is not consumed while a wait holds it).
   size_t last_nl = in_len_;
   while (last_nl > urgent_in_pos_ && in_[last_nl - 1] != '\n') --last_nl;
-  if (last_nl > urgent_in_pos_ && !discarding_) {
-    urgent_units(in_.data() + urgent_in_pos_, last_nl - urgent_in_pos_, now_ms);
+  if (last_nl > urgent_in_pos_) {
+    // While an overlong line is being dropped, the input starts with its rest.
+    urgent_lines(in_.data() + urgent_in_pos_, last_nl - urgent_in_pos_, discarding_ && urgent_in_pos_ == 0, now_ms);
     urgent_in_pos_ = last_nl;
   }
+}
+
+void Session::run_urgent_in(char* extra, size_t len, int64_t now_ms) {
+  if (wait_ == Wait::none) return;
+  run_urgent(now_ms);  // the input first: it came before
+  if (urgent_extra_pos_ > len) urgent_extra_pos_ = 0;  // not the bytes scanned before: all again
+  size_t pos = urgent_extra_pos_;
+  if (pos == 0) {
+    // The first line of `extra` continues the input's last one (from after its last '\n').
+    size_t nl = 0;
+    while (nl < len && extra[nl] != '\n') ++nl;
+    if (nl == len) return;  // not complete yet
+    size_t tail = in_len_;
+    while (tail > 0 && in_[tail - 1] != '\n') --tail;
+    const size_t head = in_len_ - tail;
+    const bool dropped = discarding_ && tail == 0;  // the rest of an overlong line
+    if (!dropped && head + nl <= kMaxLine) {
+      if (head == 0) {
+        urgent_units(extra, nl, now_ms);
+      } else {
+        // One line in two buffers: scanned as one, and written back (STOP blanked in both parts).
+        std::array<char, kMaxLine> joined;
+        std::memcpy(joined.data(), in_.data() + tail, head);
+        std::memcpy(joined.data() + head, extra, nl);
+        urgent_units(joined.data(), head + nl, now_ms);
+        std::memcpy(in_.data() + tail, joined.data(), head);
+        std::memcpy(extra, joined.data() + head, nl);
+      }
+    }
+    pos = nl + 1;
+  }
+  size_t last_nl = len;
+  while (last_nl > pos && extra[last_nl - 1] != '\n') --last_nl;
+  if (last_nl > pos) urgent_lines(extra + pos, last_nl - pos, false, now_ms);
+  urgent_extra_pos_ = last_nl > pos ? last_nl : pos;
 }
 
 void Session::process(int64_t now_ms) {
@@ -694,6 +748,7 @@ void Session::process(int64_t now_ms) {
     wait_ = Wait::none;
     urgent_line_done_ = false;
     urgent_in_pos_ = 0;
+    urgent_extra_pos_ = 0;
   }
   for (;;) {
     if (line_active_) {
