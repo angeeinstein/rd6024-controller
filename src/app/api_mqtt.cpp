@@ -2,6 +2,7 @@
 // GET /api/mqtt, GET /api/notify (anyone) and PUT /api/mqtt, PUT /api/notify, POST /api/notify/test
 // (admin). The services themselves are mqtt_service.cpp and notifier.cpp.
 
+#include "admin.h"
 #include "api.h"
 #include "http_util.h"
 #include "mqtt_service.h"
@@ -43,8 +44,9 @@ esp_err_t mqtt_put_handler(httpd_req_t *req) {
     return answer(req, "mqtt", mqtt_json());
 }
 
+// The ntfy topic and the webhook address are shown with admin only (they work like passwords).
 esp_err_t notify_get(httpd_req_t *req) {
-    return answer(req, "notify", notifier_json());
+    return answer(req, "notify", notifier_json(admin_check(req)));
 }
 
 esp_err_t notify_put_handler(httpd_req_t *req) {
@@ -61,7 +63,7 @@ esp_err_t notify_put_handler(httpd_req_t *req) {
     if (status != 200) {
         return http_send_error(req, status, err);
     }
-    return answer(req, "notify", notifier_json());
+    return answer(req, "notify", notifier_json(true));
 }
 
 // A test message costs a message on the owner's phone: admin, like the settings.
@@ -74,7 +76,7 @@ esp_err_t notify_test_handler(httpd_req_t *req) {
     if (status != 200) {
         return http_send_error(req, status, err);
     }
-    return answer(req, "notify", notifier_json());
+    return answer(req, "notify", notifier_json(true));
 }
 
 } // namespace

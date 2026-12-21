@@ -65,3 +65,14 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_LITTLEFS_ASSERTS=n
 # The caches (about 2 KB) go to PSRAM when it is there: internal RAM is the real limit (CLAUDE.md).
 CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM_PREFER=y
+
+# --- MQTT (esp-mqtt; app/mqtt_service.cpp) ----------------------------------------------------------
+# Every publish goes into esp-mqtt's outbox and esp-mqtt's task sends it, so a stalled socket never
+# blocks the MQTT task (whose STOP runs in esp-mqtt's handler anyway). That task sends one queued
+# message per loop and waits up to the poll timeout for incoming data in between: the default
+# 1000 ms would send about one message a second (27 discovery configs in half a minute), 20 ms
+# sends up to 50. The outbox (messages until the broker acknowledges them) goes to PSRAM: internal
+# RAM is the real limit (CLAUDE.md). The other custom values are esp-mqtt's defaults.
+CONFIG_MQTT_USE_CUSTOM_CONFIG=y
+CONFIG_MQTT_POLL_READ_TIMEOUT_MS=20
+CONFIG_MQTT_OUTBOX_DATA_ON_EXTERNAL_MEMORY=y

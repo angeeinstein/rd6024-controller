@@ -62,12 +62,15 @@ constexpr int64_t kRefusedGapMs = 10000; // mqtt_command_refused: at most one pe
 constexpr size_t kRefusedSlots = 4;
 constexpr int64_t kEventMaxAgeMs = 5 * 60 * 1000; // older events (after a long disconnect) stay in the log only
 constexpr size_t kEventsPerTick = 4;
-// esp-mqtt keeps every QoS 1 message in its outbox (internal RAM) until the broker acknowledges it.
-// Discovery (27 configs of up to ~1 KB) and event bursts are paced so the outbox stays small; the
-// limit is a backstop: a publish beyond it fails and is tried again on a later tick.
+// Every publish waits in esp-mqtt's outbox (PSRAM: CONFIG_MQTT_OUTBOX_DATA_ON_EXTERNAL_MEMORY) until
+// esp-mqtt's task has sent it (QoS 0) or the broker acknowledged it (QoS 1). Discovery (27 configs
+// of up to ~1.2 KB) and event bursts are paced so the outbox stays small; the limit is a backstop:
+// a publish beyond it fails and is tried again on a later tick.
 constexpr int kOutboxPace = 6144;
 constexpr uint64_t kOutboxLimit = 16384;
 constexpr int64_t kDrainMs = 2000; // before a planned disconnect: the removals reach the broker
+constexpr int64_t kRemoveAllMs = 3000; // the whole removal of the discovery, however the broker does
+constexpr int64_t kRefusedGlobalGapMs = 2000; // mqtt_command_refused: at most one per 2 s overall
 // The broker's own CA certificate (PEM), for a self-signed Mosquitto. A chain of two fits.
 constexpr size_t kCaMax = 6144;
 
@@ -256,10 +259,19 @@ Ids g_ids;
 TaskHandle_t g_task = nullptr;
 bool g_started = false;
 
-// From esp-mqtt's handler (under g_mtx).
-bool g_ev_connected = false;     // a CONNECTED to take
-bool g_ev_disconnected = false;  // a DISCONNECTED to take
+// From esp-mqtt's handler (under g_mtx): CONNECTED and DISCONNECTED in the order they came, so the
+// task replays them in order (a connect and a loss within one tick must end as "not connected",
+// or nothing would ever reconnect: esp-mqtt's own reconnect is off). A full list drops the oldest.
+enum class ConnEv : uint8_t { connected, disconnected };
+constexpr size_t kConnEvMax = 8;
+ConnEv g_conn_ev[kConnEvMax];
+size_t g_conn_ev_count = 0;
 char g_ev_error[160] = "";       // the last error's sentence since the last connect
+
+// From esp-mqtt's handler, lock-free.
+std::atomic<uint32_t> g_stops{0};           // STOPs run by the handler (counted as commands)
+std::atomic<bool> g_retained_stop{false};   // one of them came from a retained message
+std::atomic<bool> g_sub_failed{false};      // the broker refused the subscription to set/+
 
 void lock() {
     xSemaphoreTake(g_mtx, portMAX_DELAY);
@@ -274,6 +286,7 @@ constexpr size_t kInTopicMax = 112;
 constexpr size_t kInPayloadMax = 32; // longer payloads are passed as their first 32 bytes: every
                                      // accepted command is shorter, and STOP takes anything
 struct Incoming {
+    int64_t t_ms; // when it arrived (ms since boot): a command that waited too long is refused
     uint16_t topic_len;
     uint16_t len;
     bool retained;
@@ -295,7 +308,16 @@ struct RefusedSlot {
     uint32_t used;
 };
 
+// What esp-mqtt's handler needs of the client it serves, set in create_client() before the client
+// starts and left alone until it is destroyed (the handler's argument).
+struct HandlerCtx {
+    char stop_topic[mq::kTopicBuf] = ""; // "<root>/set/stop": STOP runs in the handler itself
+    size_t stop_len = 0;
+    std::atomic<int> set_sub_id{-1};     // the message id of the set/+ subscription
+};
+
 struct Ctx {
+    HandlerCtx hctx;
     Config cfg;                 // in force
     char *ca = nullptr;         // the client's copy (esp-mqtt keeps the pointer): kCaMax + 1
     uint32_t ca_gen = 0;
@@ -323,6 +345,8 @@ struct Ctx {
     uint32_t ev_cursor = 0;
     RefusedSlot refused[kRefusedSlots] = {};
     uint32_t refused_use = 0;
+    int64_t refused_next_ms = 0;   // the next mqtt_command_refused at all (global limit)
+    uint32_t refused_quiet = 0;    // refusals held back by the global limit since the last event
     PsuMqttView view;
     char ui[64] = "";
     char buf[mq::kChargeMax];      // the largest payload
@@ -410,22 +434,37 @@ void error_sentence(const esp_mqtt_error_codes_t *e, char *out, size_t len) {
     snprintf(out, len, "The connection to the broker failed.");
 }
 
+void push_conn_ev(ConnEv ev) {
+    lock();
+    if (g_conn_ev_count == kConnEvMax) {
+        memmove(g_conn_ev, g_conn_ev + 1, sizeof(g_conn_ev[0]) * (kConnEvMax - 1));
+        g_conn_ev_count--;
+    }
+    g_conn_ev[g_conn_ev_count++] = ev;
+    if (ev == ConnEv::connected) {
+        g_ev_error[0] = '\0';
+    }
+    unlock();
+}
+
 void on_mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
-    (void)arg;
     (void)base;
+    const HandlerCtx *h = static_cast<const HandlerCtx *>(arg);
     const esp_mqtt_event_handle_t e = static_cast<esp_mqtt_event_handle_t>(data);
     switch (static_cast<esp_mqtt_event_id_t>(id)) {
         case MQTT_EVENT_CONNECTED:
-            lock();
-            g_ev_connected = true;
-            g_ev_error[0] = '\0';
-            unlock();
+            push_conn_ev(ConnEv::connected);
             break;
         case MQTT_EVENT_DISCONNECTED:
-            lock();
-            g_ev_disconnected = true;
-            unlock();
+            push_conn_ev(ConnEv::disconnected);
             break;
+        case MQTT_EVENT_SUBSCRIBED:
+            if (h != nullptr && e->msg_id == h->set_sub_id.load() && e->error_handle != nullptr &&
+                e->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED) {
+                g_sub_failed.store(true);
+                break;
+            }
+            return;
         case MQTT_EVENT_ERROR: {
             char text[160];
             error_sentence(e->error_handle, text, sizeof(text));
@@ -438,7 +477,20 @@ void on_mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
             if (e->current_data_offset != 0) {
                 return; // the rest of a long message: its start was taken (or dropped)
             }
+            // STOP runs here, at once: never behind a full queue, a busy task or a change of the
+            // settings (STOP always works). psu_service_stop() is lock-free (atomics and a wake).
+            // Any payload, retained or not, commands on or off (core/mqtt_commands.h).
+            if (h != nullptr && h->stop_len > 0 && e->topic_len > 0 &&
+                static_cast<size_t>(e->topic_len) == h->stop_len && memcmp(e->topic, h->stop_topic, h->stop_len) == 0) {
+                psu_service_stop(PSU_SRC_MQTT);
+                g_stops.fetch_add(1);
+                if (e->retain) {
+                    g_retained_stop.store(true);
+                }
+                break;
+            }
             Incoming in;
+            in.t_ms = time_ms_since_boot();
             const size_t tl = e->topic_len > 0 ? static_cast<size_t>(e->topic_len) : 0;
             in.topic_len = static_cast<uint16_t>(tl < kInTopicMax ? tl : kInTopicMax);
             memcpy(in.topic, e->topic, in.topic_len);
@@ -483,10 +535,10 @@ void destroy_client(Ctx &x) {
     x.client_started = false;
     x.connected = false;
     lock();
-    g_ev_connected = false;
-    g_ev_disconnected = false;
+    g_conn_ev_count = 0;
     unlock();
-    // Messages still queued are taken on the next tick: a STOP that arrived is never dropped.
+    // Messages still queued are taken on the next tick (STOP never waits in the queue: it ran in
+    // the handler).
 }
 
 bool create_client(Ctx &x) {
@@ -533,7 +585,13 @@ bool create_client(Ctx &x) {
         set_status(ConnState::error, "Out of memory for the MQTT client.");
         return false;
     }
-    esp_mqtt_client_register_event(x.client, MQTT_EVENT_ANY, on_mqtt_event, nullptr);
+    // The handler's view of this client: its STOP topic (it runs STOP itself) and, once subscribed,
+    // the id of the set/+ subscription. Set before the client starts; no handler runs before.
+    mq::topic(x.root, mq::Topic::set_stop, x.hctx.stop_topic, sizeof(x.hctx.stop_topic));
+    x.hctx.stop_len = strlen(x.hctx.stop_topic);
+    x.hctx.set_sub_id.store(-1);
+    g_sub_failed.store(false);
+    esp_mqtt_client_register_event(x.client, MQTT_EVENT_ANY, on_mqtt_event, &x.hctx);
     x.client_started = false;
     x.connected = false;
     x.was_connected = false;
@@ -544,16 +602,34 @@ bool create_client(Ctx &x) {
     return true;
 }
 
-// A publish; < 0 when it was not taken (not connected, the outbox is full).
+// A publish; < 0 when it was not taken (not connected, the outbox is full). Never blocks on the
+// network: the message goes into esp-mqtt's outbox (store = true, also for QoS 0) and esp-mqtt's
+// task sends it, so a stalled socket cannot hold this task (and its commands) for the 10 s network
+// timeout. An empty message (len 0) is sent as data nullptr: esp-mqtt takes data with len 0 as a
+// C string and would send whatever the buffer still held (an old config instead of a removal).
 int publish(Ctx &x, const char *topic, const char *data, size_t len, int qos, bool retain) {
     if (x.client == nullptr || !x.connected) {
         return -1;
     }
-    const int r = esp_mqtt_client_publish(x.client, topic, data, static_cast<int>(len), qos, retain ? 1 : 0);
+    if (len == 0) {
+        data = nullptr;
+    }
+    const int r = esp_mqtt_client_enqueue(x.client, topic, data, static_cast<int>(len), qos, retain ? 1 : 0, true);
     if (r >= 0) {
         count(&Status::published);
     }
     return r;
+}
+
+// Still connected, as far as esp-mqtt's handler has said (a loss not yet replayed counts).
+bool still_connected(const Ctx &x) {
+    if (!x.connected) {
+        return false;
+    }
+    lock();
+    const bool lost = g_conn_ev_count > 0 && g_conn_ev[g_conn_ev_count - 1] == ConnEv::disconnected;
+    unlock();
+    return !lost;
 }
 
 bool outbox_has_room(Ctx &x) {
@@ -563,7 +639,8 @@ bool outbox_has_room(Ctx &x) {
 // Waits (up to ms) until the broker acknowledged what waits in the outbox.
 void drain(Ctx &x, int64_t ms) {
     const int64_t end = time_ms_since_boot() + ms;
-    while (x.client != nullptr && esp_mqtt_client_get_outbox_size(x.client) > 0 && time_ms_since_boot() < end) {
+    while (x.client != nullptr && still_connected(x) && esp_mqtt_client_get_outbox_size(x.client) > 0 &&
+           time_ms_since_boot() < end) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
@@ -609,19 +686,22 @@ void discovery_step(Ctx &x) {
     }
     while (x.disc_walking && x.disc_next < ha::kEntityCount && outbox_has_room(x)) {
         const ha::Entity e = ha::entity_at(x.disc_next);
-        size_t n = 0;
         if (!ha::config_topic(e, d.dev, d.opt, x.topic, sizeof(x.topic))) {
             x.disc_next++; // cannot be (a valid id and prefix), but never loop on it
             continue;
         }
-        if (ha::wanted(e, d.opt)) {
-            n = ha::config_payload(e, d.dev, d.opt, x.buf, sizeof(x.buf));
-            if (n == 0) {
+        // ha::plan decides: a config, a removal (an empty retained message, never a payload), or
+        // nothing when the config did not build (the broker keeps the last one).
+        const ha::Plan pl = ha::plan(e, d.dev, d.opt, x.buf, sizeof(x.buf));
+        int r = 0;
+        switch (pl.action) {
+            case ha::Action::publish: r = publish(x, x.topic, x.buf, pl.len, 1, true); break;
+            case ha::Action::remove: r = publish(x, x.topic, nullptr, 0, 1, true); break;
+            case ha::Action::skip:
                 ESP_LOGW(TAG, "discovery config for %s did not build", ha::entity_info(e).object);
-            }
+                break;
         }
-        // n == 0: an empty retained config removes the entity (commands off, numbers without limits)
-        if (publish(x, x.topic, x.buf, n, 1, true) < 0) {
+        if (r < 0) {
             return; // the outbox is full or the connection went: on a later tick
         }
         x.disc_next++;
@@ -633,18 +713,19 @@ void discovery_step(Ctx &x) {
 }
 
 // Every config removed (an empty retained message each), with the settings `c` had: discovery or
-// MQTT switched off, or the prefix moved. Blocking, paced by the outbox (a few hundred ms).
+// MQTT switched off, or the prefix moved. Blocking, paced by the outbox, at most kRemoveAllMs in
+// all, and it stops as soon as the connection is gone.
 void discovery_remove_all(Ctx &x, const Config &c) {
     const DiscoveryInput d = discovery_input(x, c, x.root);
-    for (size_t k = 0; k < ha::kEntityCount && x.connected; k++) {
+    const int64_t end = time_ms_since_boot() + kRemoveAllMs;
+    for (size_t k = 0; k < ha::kEntityCount && still_connected(x) && time_ms_since_boot() < end; k++) {
         if (!ha::config_topic(ha::entity_at(k), d.dev, d.opt, x.topic, sizeof(x.topic))) {
             continue;
         }
-        const int64_t end = time_ms_since_boot() + kDrainMs;
-        while (!outbox_has_room(x) && time_ms_since_boot() < end) {
+        while (!outbox_has_room(x) && still_connected(x) && time_ms_since_boot() < end) {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
-        publish(x, x.topic, "", 0, 1, true);
+        publish(x, x.topic, nullptr, 0, 1, true);
     }
     x.disc_walking = false;
     x.disc_done = false;
@@ -703,15 +784,23 @@ void refused_event(Ctx &x, const char *topic, size_t topic_len, const char *sent
         slot->quiet++;
         return;
     }
-    char text[160];
-    if (slot->quiet > 0) {
-        snprintf(text, sizeof(text), "%s (%lu more refused on %s in the last 10 s.)", sentence,
-                 static_cast<unsigned long>(slot->quiet), slot->topic);
-    } else {
-        snprintf(text, sizeof(text), "%s", sentence);
+    // And at most one event every 2 s in all: topics that change every time cannot get past the
+    // per-topic rule by taking new slots.
+    if (now < x.refused_next_ms) {
+        x.refused_quiet++;
+        return;
     }
+    char more[80] = "";
+    if (slot->quiet > 0 || x.refused_quiet > 0) {
+        snprintf(more, sizeof(more), " (%lu more refused since the last such event.)",
+                 static_cast<unsigned long>(slot->quiet + x.refused_quiet));
+    }
+    char text[200];
+    snprintf(text, sizeof(text), "%s%s", sentence, more);
     slot->quiet = 0;
+    x.refused_quiet = 0;
     slot->next_ms = now + kRefusedGapMs;
+    x.refused_next_ms = now + kRefusedGlobalGapMs;
     event(PSU_EV_WARNING, "mqtt_command_refused", text);
 }
 
@@ -770,8 +859,11 @@ bool take_incoming(Ctx &x, int64_t now) {
             x.rec_timer.reset();
             continue;
         }
-        const mq::CommandResult r =
-            mq::parse_command(x.root, in.topic, in.topic_len, in.payload, in.len, in.retained, x.cfg.commands);
+        // The core's rules, then its age rule: output ON, v_set, i_set and stop_release that waited
+        // over 2 s are not run late; output OFF and STOP always run.
+        const mq::CommandResult r = mq::check_age(
+            mq::parse_command(x.root, in.topic, in.topic_len, in.payload, in.len, in.retained, x.cfg.commands),
+            now - in.t_ms);
         if (r.status == mq::CommandStatus::not_ours) {
             continue;
         }
@@ -781,7 +873,24 @@ bool take_incoming(Ctx &x, int64_t now) {
         }
         count(&Status::commands);
         run_command(r.command);
+        if (in.retained && r.command.kind == mq::CommandKind::output_off) {
+            event(PSU_EV_WARNING, "mqtt_retained",
+                  "Output off from a retained MQTT message (set/output OFF): it repeats at every connect. "
+                  "To clear it, publish an empty retained message to that topic.");
+        }
         // the result shows in the next state at once (a major field) or by the rules
+    }
+    // STOPs the handler ran (they never wait in the queue).
+    const uint32_t stops = g_stops.exchange(0);
+    if (stops > 0) {
+        lock();
+        g_status.commands += stops;
+        unlock();
+    }
+    if (g_retained_stop.exchange(false)) {
+        event(PSU_EV_WARNING, "mqtt_retained",
+              "STOP from a retained MQTT message (set/stop): it repeats at every connect. To clear it, "
+              "publish an empty retained message to that topic (that presses STOP once more).");
     }
     const uint32_t dropped = g_in_dropped.exchange(0);
     if (dropped > 0) {
@@ -844,16 +953,39 @@ bool publish_events(Ctx &x, int64_t now) {
     return n == kEventsPerTick;
 }
 
+// The broker refused the subscription to <root>/set/+ (its access rules): commands and STOP over
+// MQTT cannot arrive. Said in the status and as an event, once per connection.
+void sub_failed(Ctx &x) {
+    char text[256];
+    snprintf(text, sizeof(text),
+             "Connected, but the broker refused the subscription to %s: commands and STOP over MQTT do not "
+             "reach the controller. Check the broker's access rules for this user.",
+             x.t_set_all);
+    set_status(ConnState::connected, text);
+    event(PSU_EV_WARNING, "mqtt_subscribe_failed",
+          "The MQTT broker refused the subscription to set/+: commands and STOP over MQTT do not work. "
+          "Check its access rules.");
+}
+
 // Right after a (re)connect: online, the subscriptions, everything published again at once.
-void on_connected(Ctx &x, int64_t now) {
+// `live` is false when a loss follows in the same batch of events: then only the count and the
+// state change, nothing is sent (esp-mqtt would keep it for a later connection).
+void on_connected(Ctx &x, int64_t now, bool live) {
     x.connected = true;
     x.was_connected = true;
     x.failure_told = false;
     x.backoff_ms = kBackoffMinMs;
-    publish(x, x.t_status, "online", 6, 1, true);
-    esp_mqtt_client_subscribe_single(x.client, x.t_set_all, 1);
-    x.t_ha_status[0] = '\0';
-    subscribe_ha_status(x);
+    if (live) {
+        publish(x, x.t_status, "online", 6, 1, true);
+        g_sub_failed.store(false); // a refusal of an earlier connection does not count now
+        const int id = esp_mqtt_client_subscribe_single(x.client, x.t_set_all, 1);
+        x.hctx.set_sub_id.store(id);
+        if (id < 0) {
+            g_sub_failed.store(true);
+        }
+        x.t_ha_status[0] = '\0';
+        subscribe_ha_status(x);
+    }
     x.state_timer.reset();
     x.charge_timer.reset();
     x.run_timer.reset();
@@ -872,6 +1004,28 @@ void on_connected(Ctx &x, int64_t now) {
     g_status.connects++;
     unlock();
     event(PSU_EV_INFO, "mqtt_connected", text);
+}
+
+void on_disconnected(Ctx &x, int64_t now);
+
+// The connection events in the order esp-mqtt raised them.
+void replay_conn_events(Ctx &x, int64_t now) {
+    ConnEv evs[kConnEvMax];
+    lock();
+    const size_t n = g_conn_ev_count;
+    memcpy(evs, g_conn_ev, sizeof(evs[0]) * n);
+    g_conn_ev_count = 0;
+    unlock();
+    if (x.client == nullptr) {
+        return;
+    }
+    for (size_t k = 0; k < n; k++) {
+        if (evs[k] == ConnEv::connected) {
+            on_connected(x, now, k + 1 == n); // live only when no loss follows it
+        } else {
+            on_disconnected(x, now);
+        }
+    }
 }
 
 void on_disconnected(Ctx &x, int64_t now) {
@@ -956,9 +1110,11 @@ void apply_config(Ctx &x, const Config &next, bool ca_changed) {
             discovery_remove_all(x, prev);
         }
         if (reconnect) {
-            if (!next.enabled) {
-                publish(x, x.t_status, "offline", 7, 1, true); // a clean disconnect sends no last will
-            } else if (strcmp(root_of(prev, g_ids), root_of(next, g_ids)) != 0) {
+            if (!next.enabled || strcmp(root_of(prev, g_ids), root_of(next, g_ids)) == 0) {
+                // MQTT off, or another broker, user or certificate: "offline" on the broker we leave
+                // (a clean disconnect sends no last will), so it does not show "online" for ever.
+                publish(x, x.t_status, "offline", 7, 1, true);
+            } else {
                 // A new root: the retained topics under the old one are cleared.
                 const char *const old[] = {x.t_status, x.t_state, x.t_charge, x.t_run, x.t_rec};
                 for (const char *t : old) {
@@ -994,9 +1150,9 @@ void apply_config(Ctx &x, const Config &next, bool ca_changed) {
 void task(void *arg) {
     (void)arg;
     Ctx &x = *g_ctx;
-    uint32_t last = 0;
-    psu_service_events_since(UINT32_MAX - 1, x.evs, 1, &last); // copies none; events from now on
-    x.ev_cursor = last;
+    // From the oldest event in the ring: those raised at boot (a charge or program not resumed, an
+    // unknown model) are published too; the 5-minute age rule skips anything older.
+    x.ev_cursor = 0;
     int64_t wait_ms = kTickMs;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms > 0 ? wait_ms : 1));
@@ -1022,19 +1178,10 @@ void task(void *arg) {
             apply_config(x, next, ca_changed); // a new certificate always makes a new client
             now = time_ms_since_boot();
         }
-        // Connection events from esp-mqtt's handler.
-        bool connected_ev = false, disconnected_ev = false;
-        lock();
-        connected_ev = g_ev_connected;
-        disconnected_ev = g_ev_disconnected;
-        g_ev_connected = false;
-        g_ev_disconnected = false;
-        unlock();
-        if (disconnected_ev && x.client != nullptr) {
-            on_disconnected(x, now);
-        }
-        if (connected_ev && x.client != nullptr) {
-            on_connected(x, now);
+        // Connection events from esp-mqtt's handler, in their order.
+        replay_conn_events(x, now);
+        if (x.connected && g_sub_failed.exchange(false)) {
+            sub_failed(x);
         }
         connect_step(x, now);
         if (x.connected) {
@@ -1368,24 +1515,51 @@ int mqtt_put(const cJSON *body, char *err, size_t err_len) {
         snprintf(err, err_len, "The topic root and the discovery prefix must differ.");
         return 422;
     }
-    // Secrets first, then the settings: a failure leaves the settings as they were.
+    // The password, the certificate, then the settings. When a later write fails, the earlier ones
+    // are put back as they were, so "nothing was changed" is true (as far as NVS can write at all).
     const bool pw_changed = has_password && strcmp(before.password, c.password) != 0;
-    bool ok = true;
-    if (pw_changed) {
-        ok = c.password[0] != '\0' ? store_set_str(kNs, kKeyPass, c.password) : store_erase(kNs, kKeyPass);
-    }
+    auto save_password = [](const char *pw) {
+        return pw[0] != '\0' ? store_set_str(kNs, kKeyPass, pw) : store_erase(kNs, kKeyPass);
+    };
+    auto save_ca = [](const char *pem) {
+        return pem[0] != '\0' ? store_set_blob(kNs, kKeyCa, pem, strlen(pem)) : store_erase(kNs, kKeyCa);
+    };
     bool ca_changed = false;
-    if (ok && has_ca) {
+    char *old_ca = nullptr; // PSRAM copy of the stored certificate, for the roll-back
+    if (has_ca) {
         lock();
         ca_changed = strcmp(g_ca, ca) != 0;
         unlock();
         if (ca_changed) {
-            ok = ca[0] != '\0' ? store_set_blob(kNs, kKeyCa, ca, strlen(ca)) : store_erase(kNs, kKeyCa);
+            old_ca = static_cast<char *>(mem_calloc_ext(1, kCaMax + 1));
+            if (old_ca == nullptr) {
+                snprintf(err, err_len, "Out of memory.");
+                return 500;
+            }
+            lock();
+            memcpy(old_ca, g_ca, kCaMax + 1);
+            unlock();
         }
+    }
+    bool ok = !pw_changed || save_password(c.password);
+    const bool pw_written = pw_changed && ok;
+    bool ca_written = false;
+    if (ok && ca_changed) {
+        ok = save_ca(ca);
+        ca_written = ok;
     }
     if (ok) {
         ok = save_config(c);
     }
+    if (!ok) {
+        if (pw_written) {
+            save_password(before.password);
+        }
+        if (ca_written) {
+            save_ca(old_ca);
+        }
+    }
+    free(old_ca);
     if (!ok) {
         snprintf(err, err_len, "The settings could not be saved (NVS); nothing was changed.");
         return 500;

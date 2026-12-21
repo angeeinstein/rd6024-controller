@@ -26,8 +26,9 @@ bool notifier_start(void);
 
 // GET /api/notify: the <notify> object (api.md): both channels with their settings (no secrets:
 // "token_set", "secret_set"), counts and test results, the MQTT event topic, and every known event
-// with its title, level, default and whether it is sent. NULL without memory.
-cJSON *notifier_json(void);
+// with its title, level, default and whether it is sent. The ntfy topic and the webhook address are
+// credentials: only with `admin`, else null with "topic_set"/"url_set". NULL without memory.
+cJSON *notifier_json(bool admin);
 
 // PUT /api/notify (the caller checked admin): a partial <notify config>. 200; 422 with a sentence
 // in err; 500 when NVS could not save it (nothing changed).
@@ -38,8 +39,9 @@ int notifier_put(const cJSON *body, char *err, size_t err_len);
 int notifier_test(char *err, size_t err_len);
 
 // The settings for the /api/config backup: what PUT /api/notify takes, without the token and the
-// secret. NULL without memory.
-cJSON *notifier_backup_json(void);
+// secret; without `admin` also without the ntfy topic and the webhook address (and their "on").
+// NULL without memory.
+cJSON *notifier_backup_json(bool admin);
 
 #ifdef __cplusplus
 }

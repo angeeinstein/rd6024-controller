@@ -286,8 +286,10 @@ void task(void *arg) {
     (void)arg;
     Ctx &x = *g_ctx;
     uint32_t last = 0;
-    psu_service_events_since(UINT32_MAX - 1, x.evs, 1, &last); // copies none: events from now on
-    x.ev_cursor = last;
+    // From the oldest event in the ring: what was raised at boot (a charge or program not resumed,
+    // an unknown model) is notified too. The queue gives up on anything not sent within 10 min.
+    x.ev_cursor = 0;
+    bool first_read = true;
     int64_t wait_ms = 0;
     for (;;) {
         if (wait_ms > 0) {
@@ -301,6 +303,16 @@ void task(void *arg) {
         const size_t n = psu_service_events_since(x.ev_cursor, x.evs, kEventsPerTick, &last);
         if (n > 0) {
             lock();
+            // The ring moved on past events not read yet (a long send, a burst): they never reached
+            // the queue. Counted as dropped on every channel that is on, so the next message says so.
+            if (!first_read && x.evs[0].id > x.ev_cursor + 1) {
+                const uint32_t gap = x.evs[0].id - x.ev_cursor - 1;
+                for (size_t c = 0; c < nt::kChannels; c++) {
+                    if (g_n->channel_on(static_cast<nt::Channel>(c))) {
+                        g_n->queue().lost(static_cast<nt::Channel>(c), gap);
+                    }
+                }
+            }
             for (size_t k = 0; k < n; k++) {
                 char utc[32];
                 utc_of(x.evs[k].t_ms, now, utc, sizeof(utc));
@@ -310,6 +322,7 @@ void task(void *arg) {
             unlock();
             more_events = n == kEventsPerTick;
         }
+        first_read = false;
         // The next message that is due.
         nt::Job job;
         bool have = false;
@@ -350,16 +363,18 @@ void task(void *arg) {
         lock();
         const nt::Outcome o = g_n->queue().done(now, job, ok);
         ChannelStatus &cs = g_ch[static_cast<size_t>(job.channel)];
-        if (ok) {
+        if (o == nt::Outcome::stale) {
+            // the channel was switched off (or changed) while this was on its way: nothing to record
+        } else if (ok) {
             cs.last_error[0] = '\0';
         } else {
             snprintf(cs.last_error, sizeof(cs.last_error), "%s", err);
         }
-        if (x.msg.kind == nt::MessageKind::test) {
+        if (o != nt::Outcome::stale && x.msg.kind == nt::MessageKind::test) {
             snprintf(cs.test_error, sizeof(cs.test_error), "%s", ok ? "" : err);
         }
         unlock();
-        if (!ok) {
+        if (!ok && o != nt::Outcome::stale) {
             ESP_LOGW(TAG, "%s: %s (%s)", nt::channel_name(job.channel), err,
                      o == nt::Outcome::retry ? "tried again later" : "given up");
         }
@@ -498,7 +513,7 @@ bool notifier_start(void) {
     return true;
 }
 
-cJSON *notifier_json(void) {
+cJSON *notifier_json(bool admin) {
     cJSON *o = cJSON_CreateObject();
     if (o == nullptr) {
         return nullptr;
@@ -515,11 +530,23 @@ cJSON *notifier_json(void) {
     const Config c = g_cfg;
     cJSON_AddBoolToObject(ntfy, "on", c.ntfy_on);
     cJSON_AddStringToObject(ntfy, "server", c.ntfy_server);
-    cJSON_AddStringToObject(ntfy, "topic", c.ntfy_topic);
+    // The ntfy topic and the webhook address work like passwords (anyone who knows a topic on
+    // ntfy.sh can read it; a Home Assistant webhook id is its only key): admin only.
+    if (admin) {
+        cJSON_AddStringToObject(ntfy, "topic", c.ntfy_topic);
+    } else {
+        cJSON_AddNullToObject(ntfy, "topic");
+    }
+    cJSON_AddBoolToObject(ntfy, "topic_set", c.ntfy_topic[0] != '\0');
     cJSON_AddBoolToObject(ntfy, "token_set", c.ntfy_token[0] != '\0');
     add_counts(ntfy, nt::Channel::ntfy, now);
     cJSON_AddBoolToObject(wh, "on", c.webhook_on);
-    cJSON_AddStringToObject(wh, "url", c.webhook_url);
+    if (admin) {
+        cJSON_AddStringToObject(wh, "url", c.webhook_url);
+    } else {
+        cJSON_AddNullToObject(wh, "url");
+    }
+    cJSON_AddBoolToObject(wh, "url_set", c.webhook_url[0] != '\0');
     cJSON_AddBoolToObject(wh, "secret_set", c.webhook_secret[0] != '\0');
     add_counts(wh, nt::Channel::webhook, now);
     for (size_t k = 0; k < nt::known_event_count(); k++) {
@@ -543,7 +570,7 @@ cJSON *notifier_json(void) {
     return o;
 }
 
-cJSON *notifier_backup_json(void) {
+cJSON *notifier_backup_json(bool admin) {
     cJSON *o = cJSON_CreateObject();
     if (o == nullptr || !g_started) {
         return o;
@@ -556,13 +583,21 @@ cJSON *notifier_backup_json(void) {
         *f = g_n->filter();
     }
     unlock();
+    // Without admin the topic and the address are left out, and so is "on": a channel restored
+    // without them could not work (the restore keeps what the controller has).
     cJSON *ntfy = cJSON_AddObjectToObject(o, "ntfy");
-    cJSON_AddBoolToObject(ntfy, "on", c.ntfy_on);
+    if (admin) {
+        cJSON_AddBoolToObject(ntfy, "on", c.ntfy_on);
+    }
     cJSON_AddStringToObject(ntfy, "server", c.ntfy_server);
-    cJSON_AddStringToObject(ntfy, "topic", c.ntfy_topic);
+    if (admin) {
+        cJSON_AddStringToObject(ntfy, "topic", c.ntfy_topic);
+    }
     cJSON *wh = cJSON_AddObjectToObject(o, "webhook");
-    cJSON_AddBoolToObject(wh, "on", c.webhook_on);
-    cJSON_AddStringToObject(wh, "url", c.webhook_url);
+    if (admin) {
+        cJSON_AddBoolToObject(wh, "on", c.webhook_on);
+        cJSON_AddStringToObject(wh, "url", c.webhook_url);
+    }
     cJSON *ev = cJSON_AddObjectToObject(o, "events");
     if (f) {
         for (size_t k = 0; k < nt::known_event_count(); k++) {
@@ -671,27 +706,54 @@ int notifier_put(const cJSON *body, char *err, size_t err_len) {
             events_changed = true;
         }
     }
-    // Save: the secrets, the choices, then the settings.
-    bool ok = true;
+    // Save: the token, the secret, the choices, then the settings. When a later write fails, the
+    // earlier ones are put back as they were, so "nothing was changed" is true.
     const bool token_changed = token_given && strcmp(before.ntfy_token, c.ntfy_token) != 0;
     const bool secret_changed = secret_given && strcmp(before.webhook_secret, c.webhook_secret) != 0;
-    if (token_changed) {
-        ok = c.ntfy_token[0] != '\0' ? store_set_str(kNs, kKeyToken, c.ntfy_token) : store_erase(kNs, kKeyToken);
+    auto save_token = [](const char *t) { return t[0] != '\0' ? store_set_str(kNs, kKeyToken, t) : store_erase(kNs, kKeyToken); };
+    auto save_secret = [](const char *t) { return t[0] != '\0' ? store_set_str(kNs, kKeySecret, t) : store_erase(kNs, kKeySecret); };
+    auto save_events = [](const nt::Filter &f) {
+        char *text = static_cast<char *>(mem_calloc_ext(1, kEventsTextMax + 1));
+        if (text == nullptr) {
+            return false;
+        }
+        f.to_text(text, kEventsTextMax + 1);
+        const bool r = text[0] != '\0' ? store_set_str(kNs, kKeyEvents, text) : store_erase(kNs, kKeyEvents);
+        free(text);
+        return r;
+    };
+    ext_ptr<nt::Filter> old_filter = ext_new<nt::Filter>();
+    if (!old_filter) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
     }
+    lock();
+    *old_filter = g_n->filter();
+    unlock();
+    bool ok = !token_changed || save_token(c.ntfy_token);
+    const bool token_written = token_changed && ok;
+    bool secret_written = false, events_written = false;
     if (ok && secret_changed) {
-        ok = c.webhook_secret[0] != '\0' ? store_set_str(kNs, kKeySecret, c.webhook_secret) : store_erase(kNs, kKeySecret);
+        ok = save_secret(c.webhook_secret);
+        secret_written = ok;
     }
     if (ok && events_changed) {
-        char *text = static_cast<char *>(mem_calloc_ext(1, kEventsTextMax + 1));
-        ok = text != nullptr;
-        if (ok) {
-            filter->to_text(text, kEventsTextMax + 1);
-            ok = text[0] != '\0' ? store_set_str(kNs, kKeyEvents, text) : store_erase(kNs, kKeyEvents);
-            free(text);
-        }
+        ok = save_events(*filter);
+        events_written = ok;
     }
     if (ok) {
         ok = save_config(c);
+    }
+    if (!ok) {
+        if (token_written) {
+            save_token(before.ntfy_token);
+        }
+        if (secret_written) {
+            save_secret(before.webhook_secret);
+        }
+        if (events_written) {
+            save_events(*old_filter);
+        }
     }
     if (!ok) {
         snprintf(err, err_len, "The settings could not be saved (NVS); nothing was changed.");

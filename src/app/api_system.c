@@ -216,16 +216,14 @@ static esp_err_t handler_config_get(httpd_req_t *req) {
     }
     // The instrument interfaces, MQTT and the notifications, as their PUTs take them. No secrets:
     // the MQTT password and certificate, the ntfy token and the webhook secret are not in a backup.
-    const struct {
-        const char *key;
-        cJSON *(*fn)(void);
-    } parts[] = {{"interfaces", instruments_backup_json}, {"mqtt", mqtt_backup_json}, {"notify", notifier_backup_json}};
-    for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) {
-        cJSON *p = parts[k].fn();
-        if (p != NULL) {
-            cJSON_AddItemToObject(o, parts[k].key, p);
+    // The ntfy topic and the webhook address only in a backup taken with admin.
+    cJSON *parts[3] = {instruments_backup_json(), mqtt_backup_json(), notifier_backup_json(admin_check(req))};
+    const char *keys[3] = {"interfaces", "mqtt", "notify"};
+    for (size_t k = 0; k < 3; k++) {
+        if (parts[k] != NULL) {
+            cJSON_AddItemToObject(o, keys[k], parts[k]);
         } else {
-            cJSON_AddNullToObject(o, parts[k].key);
+            cJSON_AddNullToObject(o, keys[k]);
         }
     }
     return http_send_cjson(req, 200, o);
