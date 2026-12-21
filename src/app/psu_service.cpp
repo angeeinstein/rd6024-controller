@@ -465,6 +465,11 @@ void invalidate_slow_cache_locked() {
         p.reset();
     }
     g_svc->state.settings.reset();
+    // The register copy too: until they are read again, no remote client sees the old presets or
+    // settings as fresh, and no partial preset or settings write is completed with them (a front
+    // panel change in Local mode would be undone).
+    g_svc->group_read_ms[static_cast<size_t>(GroupId::presets)] = -1;
+    g_svc->group_read_ms[static_cast<size_t>(GroupId::settings)] = -1;
 }
 
 // Applies a pending STOP. Caller holds g_mtx.
