@@ -146,6 +146,9 @@ export class TimeChart {
   private pinch0: { dist: number; span: number; tMid: number } | null = null;
   private dirty = true;
   private dead = false;
+  // every listener bind() adds, removed at once by destroy(): a chart made again on the same
+  // canvas (another range) must not leave the old one's handlers and data alive
+  private readonly listeners = new AbortController();
   private ro: ResizeObserver;
   private lastDraw = 0;
   private seenVersion = -1;
@@ -188,6 +191,7 @@ export class TimeChart {
 
   destroy(): void {
     this.dead = true;
+    this.listeners.abort();
     this.ro.disconnect();
     clearTimeout(this.needTimer);
   }
@@ -309,6 +313,7 @@ export class TimeChart {
     // Touch: the canvas has touch-action: pan-y. A vertical swipe scrolls the page; a sideways
     // drag moves through time; two fingers zoom. Mouse: drag, wheel, double-click for live.
     const cv = this.cv;
+    const signal = this.listeners.signal;
     cv.addEventListener('pointerdown', (e) => {
       cv.setPointerCapture?.(e.pointerId);
       if (this.ptr.size === 0) {
@@ -318,7 +323,7 @@ export class TimeChart {
       this.ptr.set(e.pointerId, { x: e.offsetX, x0: e.offsetX, y0: e.offsetY, t: performance.now(), touch: e.pointerType === 'touch' });
       this.panT1 = this.end();
       this.pinch0 = null;
-    });
+    }, { signal });
     cv.addEventListener('pointermove', (e) => {
       const p = this.ptr.get(e.pointerId);
       if (!p) {
@@ -357,7 +362,7 @@ export class TimeChart {
         this.t1 = this.pinch0.tMid + (1 - frac) * ns;
         this.changed();
       }
-    });
+    }, { signal });
     const up = (e: PointerEvent) => {
       const p = this.ptr.get(e.pointerId);
       this.ptr.delete(e.pointerId);
@@ -389,23 +394,23 @@ export class TimeChart {
         this.panning = true;
       }
     };
-    cv.addEventListener('pointerup', up);
-    cv.addEventListener('pointercancel', up);
+    cv.addEventListener('pointerup', up, { signal });
+    cv.addEventListener('pointercancel', up, { signal });
     cv.addEventListener('pointerleave', (e) => {
       if (e.pointerType === 'mouse') {
         this.cursor = null;
         this.dirty = true;
       }
-    });
+    }, { signal });
     cv.addEventListener(
       'wheel',
       (e) => {
         e.preventDefault();
         this.zoom(e.deltaY > 0 ? 1.2 : 1 / 1.2, this.tOf(e.offsetX));
       },
-      { passive: false },
+      { passive: false, signal },
     );
-    cv.addEventListener('dblclick', () => this.goLive());
+    cv.addEventListener('dblclick', () => this.goLive(), { signal });
   }
 
   private draw(): void {

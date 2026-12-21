@@ -222,6 +222,21 @@ test('the Control chart shows the last 2 days and 30 days from the long history'
   await expect(chart.getByTestId('chart-long-note')).toContainText('(its 10-minute tier)');
   await chart.getByTestId('chart-range-live').click();
   await expect(chart.locator('.pill.live')).toBeVisible();
+  // Each range makes a new chart on the same canvas: the old one's handlers must be gone, or every
+  // switch keeps another chart (and its data) alive. One chart binds 7 listeners.
+  const cdp = await page.context().newCDPSession(page);
+  const listeners = async () => {
+    const { result } = await cdp.send('Runtime.evaluate', { expression: 'document.querySelector("[data-testid=chart] canvas")' });
+    const { listeners: l } = await cdp.send('DOMDebugger.getEventListeners', { objectId: result.objectId! });
+    return l.length;
+  };
+  const one = await listeners();
+  expect(one).toBe(7);
+  for (const r of ['chart-range-2d', 'chart-range-30d', 'chart-range-live', 'chart-range-2d', 'chart-range-live']) {
+    await chart.getByTestId(r).click();
+    await page.waitForTimeout(150);
+  }
+  expect(await listeners()).toBe(one);
   expect(errors).toEqual([]);
 });
 
