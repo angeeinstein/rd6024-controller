@@ -58,7 +58,9 @@
 #include "pins.h"
 #include "poll_scheduler.h"
 #include "psu_charge.h"
+#include "psu_events.h"
 #include "psu_run.h"
+#include "recorder.h"
 #include "rd_models.h"
 #include "sim_rd60xx.h"
 #include "store.h"
@@ -1082,10 +1084,26 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
         st.temp_int_c.value_or(kNaN),
         st.temp_ext_c.value_or(kNaN),
     };
-    HistLock h;
-    if (g_history != nullptr) {
-        g_history->append(t_ms, v);
+    {
+        HistLock h;
+        if (g_history != nullptr) {
+            g_history->append(t_ms, v);
+        }
     }
+    // The recorder (named recordings and the long history): a copy into its ring, never blocking.
+    // A value is fresh when this read (the status block) or its own group's read, at most 5 s old,
+    // brought it; a cached temperature older than that is missing, never 0.
+    const auto group_fresh = [&](GroupId g) {
+        const int64_t at = s.group_read_ms[static_cast<size_t>(g)];
+        return at >= 0 && t_ms - at <= rdc::kAutoTempMaxAgeMs;
+    };
+    bool fresh[kChannelCount];
+    for (size_t c = 0; c < 7; c++) {
+        fresh[c] = std::isfinite(v[c]); // the status block: out1.*, in.v
+    }
+    fresh[7] = std::isfinite(v[7]) && group_fresh(GroupId::temperature);
+    fresh[8] = std::isfinite(v[8]) && group_fresh(GroupId::battery) && v[8] >= rdc::kProbeMinC && v[8] <= rdc::kProbeMaxC;
+    recorder_push(t_ms, v, fresh);
 }
 
 // Link supervision events. Holds g_mtx.
@@ -1360,6 +1378,9 @@ void charge_poll_locked(int64_t now, bool status_read) {
         s.orphan_stored = false;
         add_event_locked(rdc::EventLevel::alarm, "charge_resume_refused",
                          "The charge was not resumed: the controller has no memory for the charge engine.");
+        // The charge ended here as any refused resume does: its recording records 60 s more and
+        // ends (the normal path is the session's mode turning idle, below).
+        recorder_session_ended(1);
         const Setpoints cur = current_locked();
         if (!cur.on || *cur.on) {
             stop_write_locked();
@@ -1393,6 +1414,9 @@ void charge_poll_locked(int64_t now, bool status_read) {
     x.session.poll(g_port, snapshot_locked(now), s.guard.owner() == rdc::Source::charger, status_read);
     if (x.session.mode() != before || x.session.charger().status().elapsed_ms != elapsed) {
         s.state_seq++;
+    }
+    if (before != rdc::ChargeSession::Mode::idle && x.session.mode() == rdc::ChargeSession::Mode::idle) {
+        recorder_session_ended(1); // its recording ends 60 s later
     }
 }
 
@@ -1844,6 +1868,9 @@ void run_poll_locked(int64_t now, bool status_read) {
     if (x.session.mode() != before || x.session.status().elapsed_ms != elapsed) {
         s.state_seq++;
     }
+    if (before != rdc::AutomationSession::Mode::idle && x.session.mode() == rdc::AutomationSession::Mode::idle) {
+        recorder_session_ended(2); // its recording ends 60 s later
+    }
     if (x.started_unix_ms <= 0 && x.session.running() && x.session.status().end != rdc::AutoEnd::reboot) {
         const int64_t unix_now = time_unix_ms();
         if (unix_now > 0) {
@@ -2212,6 +2239,7 @@ struct Snap {
     ChargeView charge; // present only while a session runs (state.charge)
     RunView run;       // present only while a run owns the output (state.run)
     AutoOffView auto_off;
+    recorder_status_t rec{}; // state.recording (a lock-free copy)
 };
 
 // Caller holds g_mtx.
@@ -2243,6 +2271,7 @@ void snap_locked(Snap &o) {
         s.chg->session.any()) {
         charge_view_locked(o.charge);
     }
+    recorder_status(&o.rec);
     // state.run: the run while it owns the output (running, finishing, ending); then null, as for
     // the charge (GET /api/run keeps the last one).
     if (s.run != nullptr) {
@@ -2316,6 +2345,22 @@ void status_members(cJSON *o, const Snap &s) {
         cJSON_AddItemToObject(o, "auto_off", auto_off_object(s.auto_off));
     } else {
         cJSON_AddNullToObject(o, "auto_off"); // no memory for the automation engines
+    }
+    if (s.rec.active) {
+        cJSON *r = cJSON_AddObjectToObject(o, "recording");
+        cJSON_AddStringToObject(r, "id", s.rec.id);
+        cJSON_AddStringToObject(r, "name", s.rec.name);
+        cJSON_AddStringToObject(r, "source", s.rec.source == 1 ? "charge" : s.rec.source == 2 ? "run" : "manual");
+        cJSON_AddNumberToObject(r, "elapsed_s", round_to(static_cast<float>(s.rec.elapsed_s), 1));
+        cJSON_AddNumberToObject(r, "bytes", static_cast<double>(s.rec.bytes));
+        if (s.rec.left_s >= 0) {
+            cJSON_AddNumberToObject(r, "left_s", static_cast<double>(s.rec.left_s));
+        } else {
+            cJSON_AddNullToObject(r, "left_s");
+        }
+        cJSON_AddNumberToObject(r, "step_s", s.rec.step_s);
+    } else {
+        cJSON_AddNullToObject(o, "recording");
     }
 }
 
@@ -2509,6 +2554,7 @@ bool psu_service_start(void) {
         } else {
             ESP_LOGW(TAG, "no memory for the charge engine: charging is not available");
         }
+        recorder_boot_charge_pending(stored != StoredSession::none); // its recording goes on only if it resumes
         if (stored != StoredSession::none) {
             s->guard.take_ownership(rdc::Source::charger);
             s->sched.set_battery_fast(true, 0);
@@ -4733,4 +4779,20 @@ cJSON *psu_auto_off_delete(void) {
     }
     wake_task();
     return auto_off_answer_locked();
+}
+
+// ================================================================================================
+// The event ring for the recorder (psu_events.h)
+
+size_t psu_service_events_since(uint32_t after_id, rdc::Event *out, size_t max, uint32_t *last) {
+    xSemaphoreTake(main_mtx(), portMAX_DELAY);
+    if (after_id + 1 < g_events.oldest_id() && g_events.oldest_id() > 0) {
+        after_id = g_events.oldest_id() - 1; // missed some: what the ring still holds
+    }
+    const size_t n = g_events.since(after_id, out, max);
+    if (last != nullptr) {
+        *last = g_events.last_id();
+    }
+    xSemaphoreGive(main_mtx());
+    return n;
 }

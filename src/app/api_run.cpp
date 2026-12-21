@@ -22,6 +22,7 @@
 #include "program_lib.h"
 #include "psu_run.h"
 #include "psu_service.h"
+#include "recorder.h"
 #include "regulator.h"
 #include "timeutil.h"
 
@@ -354,8 +355,8 @@ int parse_run_request(const cJSON *o, RunRequest *r, bool start, char *err, size
     const cJSON *builder = cJSON_GetObjectItemCaseSensitive(o, "builder");
     const cJSON *power = cJSON_GetObjectItemCaseSensitive(o, "power");
     const int given = (prog != nullptr) + (pid != nullptr) + (builder != nullptr) + (power != nullptr);
-    const char *const keys[] = {"program", "program_id", "revision", "builder", "power"};
-    if (!only_keys(o, "A run request", keys, 5, err, len)) {
+    const char *const keys[] = {"program", "program_id", "revision", "builder", "power", "record"};
+    if (!only_keys(o, "A run request", keys, 6, err, len)) {
         return 422;
     }
     const cJSON *rev = cJSON_GetObjectItemCaseSensitive(o, "revision");
@@ -419,6 +420,7 @@ struct RunJob {
     RunRequest *r = nullptr;    // PSRAM
     bool start = false;
     http_async_token_t *token = nullptr; // cancelled when the client's connection closed
+    RecordRequest record;                // "record" (default off)
 };
 
 constexpr size_t kJobQueue = 2;
@@ -433,8 +435,7 @@ void finish_job(RunJob *j, int status, cJSON *out, const char *err) {
     } else {
         send_status(j->req, status, out, err);
     }
-    http_async_token_release(j->token);
-    httpd_req_async_handler_complete(j->req);
+    http_async_finish(j->req, j->token); // never touches a reused socket slot
     if (j->r != nullptr) {
         j->r->~RunRequest();
         free(j->r);
@@ -451,7 +452,11 @@ void run_worker(void *arg) {
         }
         char err[kErrLen] = "";
         cJSON *out = nullptr;
+        const uint32_t seq = recorder_session_seq(2);
+        const uint32_t events_from = recorder_events_mark(); // a later bump is this run's end
         const int st = psu_run_check(*j->r, j->start, &out, err, sizeof(err));
+        const char *src = j->r->power ? j->r->regulator.name : j->r->program.name;
+        recorder_annotate(out, j->start, st, j->record, rdc::rec::Source::run, src[0] ? src : "Constant power", seq, events_from);
         finish_job(j, st, out, err);
     }
 }
@@ -489,7 +494,12 @@ esp_err_t run_check_or_start(httpd_req_t *req, bool start) {
     }
     r->generation = generation;
     char err[kErrLen] = "";
-    const int st = parse_run_request(body, r.get(), start, err, sizeof(err));
+    int st = parse_run_request(body, r.get(), start, err, sizeof(err));
+    RecordRequest record; // runs record nothing unless asked (recording.md)
+    if (st == 200) {
+        st = recorder_parse_request(cJSON_GetObjectItemCaseSensitive(body, "record"), RecordRequest(), &record, err,
+                                    sizeof(err));
+    }
     cJSON_Delete(body);
     if (st != 200) {
         return http_send_error(req, st, err);
@@ -501,6 +511,7 @@ esp_err_t run_check_or_start(httpd_req_t *req, bool start) {
     }
     new (j) RunJob();
     j->start = start;
+    j->record = record;
     j->token = http_async_token_new(req);
     if (httpd_req_async_handler_begin(req, &j->req) != ESP_OK) {
         http_async_token_release(j->token);

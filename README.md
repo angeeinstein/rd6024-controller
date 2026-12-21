@@ -10,7 +10,10 @@ tested, the charger in simulation; the firmware builds but has not been started 
 The automation engines of phase 4 (programs with ramps, holds, waits, repeats and sweeps;
 constant power; auto-off for manual mode) are built in the core and tested in simulation; the
 firmware runs them through the API (`/api/programs`, `/api/run`, `/api/auto_off`), with the
-example programs in `programs/` built in as the built-in programs.
+example programs in `programs/` built in as the built-in programs. Recording in the firmware:
+named recordings on the controller's flash (by hand, or with a charge or a run; they go on after
+a restart), the always-on long history (2 days at 1 min, 30 days at 10 min) and the CSV export,
+through `/api/recordings` and `/api/history/long` (`docs/spec/recording.md`).
 Phase 0 measurements are pending. The simulated supply (Settings › Device) can have a resistor or
 a battery as its load, so everything can be tried without hardware.
 

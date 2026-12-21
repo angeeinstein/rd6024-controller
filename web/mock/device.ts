@@ -28,6 +28,8 @@ import type {
 } from '../src/api/types';
 import { BatteryModel, fillProfile, MockCharger, precheck, sortProfiles, type Meas, type Rest } from './charge.ts';
 import type { Program, Profile, RunCheck } from '../src/api/types';
+import { CHARGE_RECORD, dur as recDur, longHistory, MockRecorder, REC_CHANNEL_TABLE, RUN_RECORD, STEPS_S, synthMinute, type Ctx, type MinuteBucket } from './recorder.ts';
+import { CSV_DEFAULTS, csvProblem, type CsvOptions } from './rec.ts';
 import {
   buildProgram,
   type Caps,
@@ -91,6 +93,8 @@ export interface MockResponse {
   headers?: Record<string, string>;
   /** a body that is not JSON (the CSV), sent as it is with its own Content-Type header */
   text?: string;
+  /** a binary body (a part file) */
+  bin?: Uint8Array;
 }
 
 /** A request body (a program to save, or a run request) may be up to 48 KB, so that the API
@@ -266,6 +270,16 @@ export class MockDevice {
   private autoAcc = 0;
   private autoEndWaitMs = 0;
   private showEndedRun = false;
+  /** recordings, markers and the space (recorder.ts) */
+  recorder = new MockRecorder();
+  /** test hook: false as if the file system could not be mounted (recordings: 503) */
+  recFsOk = true;
+  /** test hook: the controller has not scanned its recordings yet (stats and covers null) */
+  recScanning = false;
+  /** test hook: a download holds this recording (DELETE answers 409) */
+  recDownloading: string | null = null;
+  /** test hook: the next N /data requests answer 503 (another download is running) */
+  recBusy = 0;
   /** the id of the next run (u32) */
   private nextRunId = (Math.random() * 2 ** 32) >>> 0;
   /** test hook: change this saved program when the next start arrives */
@@ -329,6 +343,7 @@ export class MockDevice {
     return this.now() < this.downUntil;
   }
   private reboot(): void {
+    const wallBefore = this.clockSet ? this.now() + this.clockOffset : null;
     this.downUntil = this.now() + REBOOT_MS;
     this.rebootAt = 0;
     this.bootCount++;
@@ -349,6 +364,9 @@ export class MockDevice {
     this.ota = { state: 'idle', progress: 0, startedAt: 0 };
     this.lastStateJson = '';
     this.event('info', 'boot', `The controller started (start ${this.bootCount}).`);
+    // a running recording goes on as a new part from the moment the controller is up
+    this.recorder.restarted({ unix: wallBefore }, { t: 0, unix: this.clockSet ? this.downUntil + this.clockOffset : null, model: this.model, firmware: this.fwVersion });
+    this.flushRecEvents();
     if (wasRun) {
       // a run is never resumed after a restart: the output is switched off
       const text = `A ${wasRun.kind === 'power' ? 'constant-power run' : 'program'} ("${wasRun.name}") was running when the controller restarted. Runs do not resume after a restart; the output is switched off.`;
@@ -381,7 +399,21 @@ export class MockDevice {
     this.events.push(e);
     if (this.events.length > 200) this.events.shift();
     this.pending.push({ type: 'event', event: e });
+    // a recording keeps every event as a marker
+    this.recorder.event(level, name, text, this.recCtx());
     return e;
+  }
+
+  /** The recorder's context: the time since boot, the wall clock. */
+  recCtx(t = this.tMs()): Ctx {
+    return { t, unix: this.clockSet ? this.now() + this.clockOffset - (this.tMs() - t) : null, model: this.model, firmware: this.fwVersion };
+  }
+
+  /** The recorder's own events (started, stopped, full, low space). */
+  private flushRecEvents(): void {
+    const evs = this.recorder.events;
+    this.recorder.events = [];
+    for (const e of evs) this.event(e.level, e.name, e.text);
   }
 
   // ------------------------------------------------------------------ state
@@ -420,6 +452,7 @@ export class MockDevice {
       charge: this.liveCharge(),
       run: this.liveRun(),
       auto_off: this.autoOff.toAutoOff(this.tMs()),
+      recording: this.recorder.state(this.recCtx()),
     };
   }
 
@@ -453,6 +486,7 @@ export class MockDevice {
       charge: s.charge ?? null,
       run: s.run ?? null,
       auto_off: s.auto_off ?? null,
+      recording: s.recording ?? null,
     };
   }
 
@@ -503,6 +537,7 @@ export class MockDevice {
       this.lastSampleT += SAMPLE_MS;
       if (t0 < 0) t0 = this.lastSampleT;
       const frame = this.frame();
+      this.recorder.feed(frame, this.recCtx(this.lastSampleT));
       this.hT.push(this.lastSampleT);
       for (const c of CHANNELS) {
         ch[c.name].push(frame[c.name]);
@@ -515,6 +550,7 @@ export class MockDevice {
       for (const c of CHANNELS) this.hV[c.name].splice(0, drop);
     }
     if (t0 >= 0) this.pending.push({ type: 'samples', t0_ms: t0, dt_ms: SAMPLE_MS, ch });
+    if (this.recorder.events.length) this.flushRecEvents();
   }
 
   private frame(): Record<string, number | null> {
@@ -700,6 +736,7 @@ export class MockDevice {
   private endCharge(): void {
     const ch = this.charger;
     if (!ch) return;
+    this.recorder.sessionEnded(this.recCtx());
     this.flushChargeEvents();
     this.out.on = false;
     if (this.owner === 'charger') this.owner = 'manual';
@@ -797,6 +834,7 @@ export class MockDevice {
 
   /** The end was confirmed: the output is manual again (on, after a "hold" end). */
   private endRun(): void {
+    this.recorder.sessionEnded(this.recCtx());
     const run = this.auto;
     if (!run) return;
     run.confirm(this.utc());
@@ -839,6 +877,173 @@ export class MockDevice {
     this.flushAutoEvents();
   }
 
+  // ------------------------------------------------------------------ recording
+  /** The record choice of a charge or a run: false; null/undefined (the default: on for a charge,
+      off for a run); or {channels, step_s, name}. */
+  private recordChoice(raw: unknown, def: { channels: string[]; step_s: number }, defaultOn: boolean): { error: MockResponse } | { opts: { channels: string[]; step_s: number; name: string | null } | null } {
+    if (raw === false) return { opts: null };
+    if (raw === undefined || raw === null) return { opts: defaultOn ? { ...def, name: null } : null };
+    if (typeof raw !== 'object') return { error: err(422, '"record" must be false or {"channels", "step_s", "name"}.') };
+    const r = raw as Record<string, unknown>;
+    for (const k of Object.keys(r)) if (!['channels', 'step_s', 'name'].includes(k)) return { error: err(422, `The recording does not know the setting "${k}".`) };
+    const channels = (r.channels ?? def.channels) as unknown;
+    if (!Array.isArray(channels) || !channels.length || channels.some((c) => typeof c !== 'string' || !REC_CHANNEL_TABLE[c])) return { error: err(422, 'Choose at least one channel.') };
+    const step = r.step_s ?? def.step_s;
+    if (typeof step !== 'number' || !STEPS_S.includes(step)) return { error: err(422, 'The time step must be 0 (every reading), 1, 2, 5, 10, 30 or 60 s.') };
+    const name = typeof r.name === 'string' && r.name.trim() ? r.name.trim().slice(0, 48) : null;
+    return { opts: { channels: channels as string[], step_s: step, name } };
+  }
+
+  /** The check's record_note: a recording already runs, or room for less than 10 min; else null. */
+  private recordNote(opts: { channels: string[]; step_s: number }, what: string): string | null {
+    const run = this.recorder.running;
+    if (run) return `Recording "${run.name}" is already running; ${what}'s events are marked in it.`;
+    const room = this.recorder.estimate(opts.channels.length, opts.step_s);
+    if (room < 600) return `There is room for only ${recDur(room)} of recording; ${what} starts without one.`;
+    return null;
+  }
+
+  /** The recording of a charge or a run that just started: its id, or the note why there is none. */
+  private sessionRecording(opts: { channels: string[]; step_s: number; name: string | null } | null, source: 'charge' | 'run', sourceName: string, defName?: string): { recording: string | null; record_note?: string } {
+    if (!opts) return { recording: null };
+    const what = source === 'charge' ? 'the charge' : 'the run';
+    const run = this.recorder.running;
+    if (run) {
+      this.recorder.event('info', `${source}_started`, `${source === 'charge' ? 'Charge' : 'Run'} "${sourceName}" started.`, this.recCtx());
+      return { recording: null, record_note: `Recording "${run.name}" is already running; ${what}'s events are marked in it.` };
+    }
+    const room = this.recorder.estimate(opts.channels.length, opts.step_s);
+    if (room < 600) return { recording: null, record_note: `There is room for only ${recDur(room)} of recording; ${what} starts without one.` };
+    const r = this.recorder.start({ name: opts.name ?? defName ?? null, channels: opts.channels, step_s: opts.step_s, max_duration_s: null }, this.recCtx(), source, sourceName);
+    this.flushRecEvents();
+    return { recording: r.id };
+  }
+
+  private routeRecording(method: string, path: string, b: Record<string, unknown>, q: Record<string, string>): MockResponse | null {
+    const rec = this.recorder;
+    const ctx = this.recCtx();
+    const key = `${method} ${path}`;
+    if (path.startsWith('/api/recordings') && !this.recFsOk) return err(503, "Recording is not available: the controller's flash file system is not mounted.");
+    if (key === 'GET /api/recordings') return ok({ recordings: rec.recs.map((r) => (this.recScanning ? rec.unscanned(r) : rec.toRecording(r))), running: rec.running?.id ?? null, space: rec.space() });
+    if (key === 'POST /api/recordings/start') {
+      const bad = rec.refuse(b);
+      if (bad) return err(bad.status, bad.text);
+      const r = rec.start({ name: (b.name as string | null) ?? null, channels: (b.channels as string[]) ?? undefined, step_s: (b.step_s as number) ?? undefined, max_duration_s: (b.max_duration_s as number | null) ?? null }, ctx);
+      this.flushRecEvents();
+      return ok({ recording: rec.toRecording(r) });
+    }
+    if (key === 'POST /api/recordings/stop') {
+      const r = rec.stop('stopped', 'Stopped.', ctx);
+      this.flushRecEvents();
+      return ok({ recording: r ? rec.toRecording(r) : null });
+    }
+    if (key === 'GET /api/history/long') {
+      if (!this.clockSet) return err(409, 'The clock is not set.');
+      const now = this.now() + this.clockOffset;
+      const f = q.from_utc ? Date.parse(q.from_utc) : null;
+      const t = q.to_utc ? Date.parse(q.to_utc) : null;
+      if ((f !== null && !Number.isFinite(f)) || (t !== null && !Number.isFinite(t))) return err(422, 'from_utc and to_utc must be times (ISO 8601).');
+      const max = Math.max(10, Math.min(5000, Number(q.max_points ?? 2000) || 2000));
+      return ok(longHistory(now, f, t, Math.min(5000, max), this.minuteSource(now)));
+    }
+    const m = /^\/api\/recordings\/([^/]+)(\/.*)?$/.exec(path);
+    if (!m) return null;
+    const r = rec.find(decodeURIComponent(m[1]));
+    if (!r) return err(404, 'There is no recording with this id.');
+    const sub = m[2] ?? '';
+    if (sub === '' && method === 'GET') return ok({ recording: rec.toRecording(r) });
+    if (sub === '' && method === 'PATCH') {
+      const name = typeof b.name === 'string' ? b.name.trim() : '';
+      if (!name || [...name].length > 48) return err(422, 'The name must be 1 to 48 characters.');
+      r.name = name;
+      return ok({ recording: rec.toRecording(r) });
+    }
+    if (sub === '' && method === 'DELETE') {
+      if (rec.running === r) return err(409, 'Stop the recording first.');
+      if (this.recDownloading === r.id) return err(409, 'The recording is being downloaded. Try again when that is done.');
+      rec.recs = rec.recs.filter((x) => x !== r);
+      return ok();
+    }
+    if (sub === '/data' && method === 'GET') {
+      const num = (x: string | undefined) => (x === undefined || x === '' ? null : Number(x));
+      const ch = q.channels ? q.channels.split(',').filter(Boolean) : null;
+      const missing = ch?.find((c) => !r.channels.includes(c));
+      if (missing) return err(422, `The recording has no channel "${missing.slice(0, 20)}".`);
+      const twice = ch?.find((c, k) => ch.indexOf(c) !== k);
+      if (twice) return err(422, `The channel ${twice} is named twice.`);
+      if (this.recBusy > 0) {
+        this.recBusy--;
+        return err(503, 'Another download is running. Try again in a moment.');
+      }
+      return ok(rec.data(r, num(q.from_s), num(q.to_s), Math.min(5000, Math.max(10, Number(q.max_points ?? 2000) || 2000)), ch));
+    }
+    if (sub === '/markers' && method === 'GET') return ok({ markers: rec.markers(r) });
+    if (sub === '/markers' && method === 'POST') {
+      const bad = rec.note(r, b.text, b.t_s, ctx);
+      return bad ? err(bad.status, bad.text) : ok();
+    }
+    if (sub === '/csv' && method === 'GET') {
+      const pick = <T extends string>(k: string, list: readonly T[], def: T): T | null => (q[k] === undefined ? def : list.includes(q[k] as T) ? (q[k] as T) : null);
+      const bool = (k: string, def: boolean) => (q[k] === undefined ? def : q[k] === 'true' ? true : q[k] === 'false' ? false : null);
+      const o = {
+        delimiter: pick('delimiter', ['comma', 'semicolon', 'tab'] as const, 'comma'),
+        decimal: pick('decimal', ['point', 'comma'] as const, 'point'),
+        time: pick('time', ['utc', 'local', 'seconds'] as const, r.parts[0]?.header.start_unix_ms ? 'utc' : 'seconds'),
+        tz_offset_min: q.tz_offset_min === undefined ? 0 : Number(q.tz_offset_min),
+        values: pick('values', ['mean', 'all'] as const, 'mean'),
+        markers: bool('markers', true),
+        bom: bool('bom', true),
+      };
+      if (Object.values(o).some((v) => v === null) || !Number.isInteger(o.tz_offset_min)) return err(422, 'A choice is not in the list.');
+      const opts = { ...CSV_DEFAULTS, ...o } as CsvOptions;
+      const problem = csvProblem(opts);
+      if (problem) return err(422, problem);
+      const num = (x: string | undefined) => (x === undefined || x === '' ? null : Number(x));
+      const c = rec.csv(r, opts, num(q.from_s), num(q.to_s));
+      return { status: 200, text: c.text, headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${c.name}"` } };
+    }
+    const pm = /^\/parts\/(\d+)\.rec$/.exec(sub);
+    if (pm && method === 'GET') {
+      const bytes = rec.partFile(r, Number(pm[1]));
+      if (!bytes) return err(404, `The recording has no part ${pm[1]}.`);
+      return { status: 200, bin: bytes, headers: { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="p${pm[1]}.rec"` } };
+    }
+    return null;
+  }
+
+  /** The long history's minutes: the mock's own readings (the RAM history) where it has them,
+      plausible generated ones before its start. */
+  private minuteSource(nowWall: number): (m: number) => MinuteBucket | null {
+    const bootWall = nowWall - this.tMs();
+    const bootMin = Math.floor(bootWall / 60000);
+    const nowMin = Math.floor(nowWall / 60000);
+    const acc = new Map<number, { n: number; v: number[]; i: number[]; p: number[]; on: number; t: number[]; e: number[] }>();
+    this.hT.forEach((t, k) => {
+      const v = this.hV['out1.v'][k];
+      const i = this.hV['out1.i'][k];
+      if (v === null || i === null) return;
+      const m = Math.floor((bootWall + t) / 60000);
+      let a = acc.get(m);
+      if (!a) acc.set(m, (a = { n: 0, v: [], i: [], p: [], on: 0, t: [], e: [] }));
+      a.n++;
+      a.v.push(v);
+      a.i.push(i);
+      a.p.push(this.hV['out1.p'][k] ?? v * i);
+      a.on += this.hV['out1.on'][k] ? 1 : 0;
+      const ti = this.hV['temp.int'][k];
+      const te = this.hV['temp.ext'][k];
+      if (ti !== null) a.t.push(ti);
+      if (te !== null) a.e.push(te);
+    });
+    const mean = (x: number[]) => x.reduce((s, y) => s + y, 0) / x.length;
+    return (m) => {
+      const a = acc.get(m);
+      if (a) return { count: a.n, v: [Math.min(...a.v), Math.max(...a.v), mean(a.v)], i: [Math.min(...a.i), Math.max(...a.i), mean(a.i)], p: [mean(a.p), Math.max(...a.p)], on: a.on / a.n, tint: a.t.length ? mean(a.t) : 25, text: a.e.length ? mean(a.e) : null };
+      if (m >= bootMin) return null; // the controller ran, but no reading is left of that minute
+      return synthMinute(m, nowMin);
+    };
+  }
+
   /** Why no run can start now (409), or null. */
   private runBusy(): string | null {
     const a = this.auto;
@@ -865,7 +1070,7 @@ export class MockDevice {
   private autoCheck(b: Record<string, unknown>): { error: MockResponse } | { check: RunCheck; start: () => MockRun | null } {
     const keys = ['program', 'program_id', 'builder', 'power'].filter((k) => b[k] !== undefined && b[k] !== null);
     // "revision" goes only with "program_id"
-    const extra = Object.keys(b).filter((k) => !(keys[0] === 'program_id' && k === 'revision'));
+    const extra = Object.keys(b).filter((k) => !(keys[0] === 'program_id' && k === 'revision') && k !== 'record');
     if (keys.length !== 1 || extra.length !== 1) return { error: err(422, 'Give exactly one of "program", "program_id", "builder" and "power".') };
     if (keys[0] === 'builder') {
       const e = builderRequestError(b.builder);
@@ -982,6 +1187,12 @@ export class MockDevice {
         const c = this.autoCheck(b);
         if ('error' in c) return c.error;
         c.check.revision = typeof b.program_id === 'string' ? revisionOf(this.findProgram(b.program_id)!.program) : null;
+        const rec = this.recordChoice(b.record, RUN_RECORD, false);
+        if ('error' in rec) return rec.error;
+        if (rec.opts) {
+          c.check.record_estimate_s = Math.round(this.recorder.estimate(rec.opts.channels.length, rec.opts.step_s));
+          c.check.record_note = this.recordNote(rec.opts, 'the run');
+        }
         if (key === 'POST /api/run/check') return ok({ check: c.check });
         if (typeof b.revision === 'string' && b.revision !== c.check.revision) return { status: 409, body: { error: 'The program was changed since the check: check it again.', check: c.check } };
         if (!c.check.ok) return { status: 422, body: { error: c.check.message, check: c.check } };
@@ -999,7 +1210,8 @@ export class MockDevice {
         this.owner = 'sequence';
         this.flushAutoEvents();
         this.simulate(0);
-        return ok({ run: run.toRun() });
+        const started = this.sessionRecording(rec.opts, 'run', run.name);
+        return ok({ run: run.toRun(), ...started });
       }
       case 'POST /api/run/stop': {
         if (this.auto?.active) {
@@ -1363,6 +1575,17 @@ export class MockDevice {
         if (b.clear_run === true && !this.auto?.active) this.auto = null;
         if (b.autooff_disarm === true) this.autoOff.disarm();
         if (b.reboot === true) this.rebootAt = this.now();
+        if (b.rec_free_bytes === null || typeof b.rec_free_bytes === 'number') this.recorder.freeOverride = b.rec_free_bytes;
+        if (typeof b.rec_fs_ok === 'boolean') this.recFsOk = b.rec_fs_ok;
+        if (typeof b.rec_scanning === 'boolean') this.recScanning = b.rec_scanning;
+        if (b.rec_downloading === null || typeof b.rec_downloading === 'string') this.recDownloading = b.rec_downloading;
+        if (typeof b.rec_busy === 'number') this.recBusy = b.rec_busy;
+        if (typeof b.rec_damage === 'number' && this.recorder.running) this.recorder.damageNext = b.rec_damage;
+        if (b.clear_recordings === true) {
+          this.recorder.stop('stopped', 'Stopped.', this.recCtx());
+          this.recorder.recs = [];
+          this.recorder.events = [];
+        }
         if (b.edit_on_start && typeof b.edit_on_start === 'object') this.editOnStart = b.edit_on_start as { id: string; program: unknown };
         return ok();
       }
@@ -1507,6 +1730,8 @@ export class MockDevice {
     if (charging) return charging;
     const automation = this.routeAutomation(method, path, b);
     if (automation) return automation;
+    const recording = this.routeRecording(method, path, b, req.query);
+    if (recording) return recording;
     if ((m = /^\/api\/supply\/presets\/(\d+)$/.exec(path)) && method === 'PUT') {
       const n = Number(m[1]);
       if (n < 1 || n > 9) return err(404, 'Presets are M1 to M9.');
@@ -1658,6 +1883,12 @@ export class MockDevice {
         const busy = this.chargeBusy();
         if (busy) return err(409, busy);
         const { check, plan } = this.runCheck(q.bat, q.prof, q.opts);
+        const rec = this.recordChoice((b.options as Record<string, unknown> | undefined)?.record, CHARGE_RECORD, true);
+        if ('error' in rec) return rec.error;
+        if (rec.opts) {
+          check.record_estimate_s = Math.round(this.recorder.estimate(rec.opts.channels.length, rec.opts.step_s));
+          check.record_note = this.recordNote(rec.opts, 'the charge');
+        }
         if (key === 'POST /api/charge/check') return ok({ check });
         if (!check.ok || !plan) return { status: 422, body: { error: check.message, check } };
         const opts = { ...q.opts };
@@ -1678,7 +1909,8 @@ export class MockDevice {
         this.out.on = true;
         this.flushChargeEvents();
         this.simulate(0);
-        return ok({ charge: ch.toCharge(this.budgetNow()) });
+        const started = this.sessionRecording(rec.opts, 'charge', q.bat.name, `${q.bat.name}, ${this.utc()?.slice(0, 16).replace('T', ' ') ?? 'no clock'}`);
+        return ok({ charge: ch.toCharge(this.budgetNow()), ...started });
       }
       case 'POST /api/charge/stop': {
         const ch = this.charger;

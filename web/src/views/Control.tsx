@@ -361,7 +361,7 @@ export function ControlView() {
     <div className="control">
       <ReadoutCard />
       <SetpointCard />
-      <ChartPanel />
+      <ChartPanel longRanges />
     </div>
   );
 }

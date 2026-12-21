@@ -2077,6 +2077,56 @@ input[aria-invalid='true'] {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* "Record this charge / run" (ui/RecordOptions.tsx) */
+.recopt-more {
+  margin: 0 0 8px;
+}
+.recopt-more summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--accent-hi);
+  padding: 4px 0;
+}
+/* a running recording: a red dot in the status bar's chip and the phone's line */
+.recdot {
+  width: 9px;
+  height: 9px;
+  border-radius: 99px;
+  background: var(--bad);
+  flex: none;
+  animation: recblink 1.6s ease-in-out infinite;
+}
+@keyframes recblink {
+  50% {
+    opacity: 0.35;
+  }
+}
+.pill.rec {
+  gap: 6px;
+  display: inline-flex;
+  align-items: center;
+}
+.banner.recbar .lr-main {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chart-range {
+  margin: 0 0 8px;
+}
+
+/* a recording's chip, line and figures while not current: greyed, as stale values */
+.pill.rec.stale,
+.banner.recbar.stale,
+.ao-stale .rec-figures b {
+  opacity: 0.5;
+  filter: grayscale(1);
+}
+.pill.rec.stale .recdot,
+.banner.recbar.stale .recdot {
+  animation: none;
+}
+
 /* auto-off not current (offline, the supply link down): greyed as stale values are */
 .ao-stale .pill,
 .ao-stale .sess-text,

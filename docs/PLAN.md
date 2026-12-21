@@ -643,20 +643,21 @@ to LittleFS, with a smaller history.
 - **Interface:** SDMMC 4-bit on free GPIOs of the S3, or SPI for a simple breakout. The pins go
   in `pins.h` (D1). Card-detect, if present, is polled every 200 ms, with debounce and remount,
   plus a Remount button.
-- **Layout:**
-  - recordings in `/sdcard/rd/rec/`, charge sessions in `/sdcard/rd/charge/`
-  - base name `YYYY-MM-DD_HHMMSS[_name]` in UTC
-  - per recording: `.csv` (data), `.log` (start, stop, rotate, error, with device ID and firmware),
-    `.mark` (markers)
-  - a `FORMAT.md` on the card, kept in step with the firmware (VibraShock rule)
+- **Layout (D16):** the same recordings as on the flash ([`docs/spec/recording.md`](spec/recording.md)),
+  in `/sdcard/rd/rec/r<n>/`: `info.json`, the part files `p<k>.rec` and `marks.bin`, in the format
+  of [`docs/spec/recording-format.md`](spec/recording-format.md).
+  - charge sessions in `/sdcard/rd/charge/`
+  - a `FORMAT.md` on the card (that page), kept in step with the firmware (VibraShock rule), and
+    `tools/rec2csv.py` to turn a part into CSV on a PC
 - **Writing:**
   - One writer task owns the files. Other tasks append whole lines to a PSRAM ring.
   - fsync every 5 s; `.log` and `.mark` at once.
   - Rotation below the FAT32 limit.
   - A full card is a clean stop with a notice, not an error.
   - Dropped lines are counted and shown, never silent.
-- **Data rate:** about 5 lines/s (the poll rate) is tiny. CSV is enough, and no binary format is
-  needed (unlike VibraShock's 26 kHz accelerometer data).
+- **Data rate:** about 5 readings/s (the poll rate) is small. The binary format (D16) is not
+  for speed: it keeps the flash and the card in one format with one reader, a CRC per record,
+  and minimum/maximum/mean per time step.
 - **Download:** an async worker streams one file at a time and rejects paths with `..`.
 
 ### 9.3 Expansions (D11)
@@ -712,7 +713,7 @@ changing the core.
 | 1 | Built: core (tested on the PC), web UI (tested against a mock), firmware (builds with 0 warnings, includes a simulated supply). **The firmware has not been started on a board yet.** |
 | 2 | Partly built with phase 1: Control and Supply screens, live chart, presets, settings, limits. Waits for phase 0 for the transport (TTL/RS485), the speed and the new settings registers. |
 | 3 | Not started; after phases 4–6 (D14) |
-| 4 | Automation built in the core and tested in simulation (programs with ramps, holds, conditions, repeats and measurements; sweeps; constant power; auto-off), sharing the charger's session safety; spec in `docs/spec/automation.md`. In the firmware (runs, program library, auto-off re-armed after a reboot, D15) and the web UI (Automation screen), tested against the simulated supply and the mock. Never run on a real supply. Recording not started. |
+| 4 | Automation built in the core and tested in simulation (programs with ramps, holds, conditions, repeats and measurements; sweeps; constant power; auto-off), sharing the charger's session safety; spec in `docs/spec/automation.md`. In the firmware (runs, program library, auto-off re-armed after a reboot, D15) and the web UI (Automation screen), tested against the simulated supply and the mock. Never run on a real supply. Recording in the firmware: named recordings in `/data/rec/` (by hand, with a charge or a run; continued after a restart as a new part), the long history in `/data/hist/` (one file per flash block), markers from the event stream, the CSV export and the chart data (`docs/spec/recording.md`); the recorder's lifecycle tested on the PC with an in-memory file layer (`test_host/test_rec_session.cpp`), the rest built only. |
 | 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot. In the firmware (supply task, battery library and session history on LittleFS, resume from NVS, simulated battery load) and the web UI (Battery screen), tested against the simulated supply and the mock. Never run on a real supply or battery. Max Power and the supply's battery cut-off are not set yet (registers unknown until phase 0). |
 | 6 | Not started |
 
@@ -736,6 +737,7 @@ changing the core.
 | D13 | 2026-12-18 | Nickel faster than C/10 always needs the temperature probe; the profile format cannot allow more | A constant current does not stop by itself; the review showed a 1 C charge on the timer alone overheating the model battery |
 | D14 | 2026-12-20 | The supply's own features (automation, recording, extras) come before the benchlink integration; phase 3 moves after phases 4–6 | Owner: benchlink will probably need changes to expose everything the supply offers, so it is easier to do once those features exist |
 | D15 | 2026-12-20 | An armed auto-off (manual mode) is re-armed after a controller reboot, but only when the output is still on with the same setpoints as before; otherwise it is not, and an event says so | Owner: without it a reboot would silently drop "off after 2 h" and leave the output on |
+| D16 | 2026-12-20 | Recordings are stored in a compact binary format (fixed-size records with a CRC-16 each; per time step the minimum, maximum and mean), on the flash and later on the SD card alike; CSV is made on download (`/api/recordings/<id>/csv`) and by `tools/rec2csv.py` from the raw files. This replaces the CSV files on the card that section 9.2 first planned. | The flash has 1.8 MB: a value takes 4 bytes instead of about 8 as text, so a recording lasts about twice as long. A fixed record size lets the chart read any time range by arithmetic instead of scanning, and a torn write loses one record, which the CRC finds. One format and one reader for the flash and the card. The cost: a card file does not open in Excel without the export or the tool. |
 
 These move to `docs/decisions.md` with the first code.
 

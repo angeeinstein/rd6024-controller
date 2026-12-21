@@ -23,6 +23,12 @@ import type {
   Profile,
   Program,
   ProgramInfo,
+  LongHistory,
+  RecData,
+  RecMarker,
+  RecSpace,
+  Recording,
+  RecordingRequest,
   Run,
   RunCheck,
   RunRequest,
@@ -204,7 +210,7 @@ export const api = {
   /** the firmware waits up to 2 s for a fresh battery reading */
   chargeCheck: (r: ChargeRequest) => post<{ check: ChargeCheck }>('/api/charge/check', r, { timeoutMs: 10000 }),
   /** a refused check answers 422 with {"error", "check"} (ApiError.data) */
-  chargeStart: (r: ChargeRequest) => post<{ charge: Charge }>('/api/charge/start', r, { timeoutMs: 10000 }),
+  chargeStart: (r: ChargeRequest) => post<{ charge: Charge; recording?: string | null; record_note?: string | null }>('/api/charge/start', r, { timeoutMs: 10000 }),
   /** always accepted, like STOP but without the latch */
   chargeStop: () => post<{ charge: Charge | null }>('/api/charge/stop', undefined, { timeoutMs: 3000 }),
 
@@ -220,12 +226,35 @@ export const api = {
   /** 200 also when check.ok is false; 409 when nothing could start now */
   runCheck: (r: RunRequest) => post<{ check: RunCheck }>('/api/run/check', r, { timeoutMs: 10000 }),
   /** a refused check answers 422 with {"error", "check"} (ApiError.data) */
-  runStart: (r: RunRequest) => post<{ run: Run }>('/api/run/start', r, { timeoutMs: 10000 }),
+  runStart: (r: RunRequest) => post<{ run: Run; recording?: string | null; record_note?: string | null }>('/api/run/start', r, { timeoutMs: 10000 }),
   /** always accepted, like STOP but without the latch */
   runStop: () => post<{ run: Run | null }>('/api/run/stop', undefined, { timeoutMs: 3000 }),
   runResults: () => get<RunResults>('/api/run/results'),
   /** the program the running or last run executes, as it runs; 404 for constant power or none */
   runProgram: () => get<{ run_id: number; program: Program }>('/api/run/program'),
+  recordings: () => get<{ recordings: Recording[]; running: string | null; space: RecSpace }>('/api/recordings'),
+  recording: (id: string) => get<{ recording: Recording }>(`/api/recordings/${encodeURIComponent(id)}`),
+  // start, stop, note and rename go through the recorder's worker on the controller: they may
+  // take a moment, so they wait up to 12 s
+  recordingRename: (id: string, name: string) => request<{ recording: Recording }>('PATCH', `/api/recordings/${encodeURIComponent(id)}`, { body: { name }, timeoutMs: 12000 }),
+  recordingDelete: (id: string) => del<unknown>(`/api/recordings/${encodeURIComponent(id)}`),
+  recordingStart: (r: RecordingRequest) => post<{ recording: Recording }>('/api/recordings/start', r, { timeoutMs: 12000 }),
+  /** always accepted */
+  recordingStop: () => post<{ recording: Recording | null }>('/api/recordings/stop', undefined, { timeoutMs: 12000 }),
+  recordingData: (id: string, fromS: number | null, toS: number | null, maxPoints: number, channels?: string[], signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (fromS !== null) q.set('from_s', String(Math.max(0, Math.floor(fromS * 1000) / 1000)));
+    if (toS !== null) q.set('to_s', String(Math.ceil(toS * 1000) / 1000));
+    if (channels?.length) q.set('channels', channels.join(','));
+    q.set('max_points', String(Math.min(5000, Math.max(10, Math.round(maxPoints)))));
+    return get<RecData>(`/api/recordings/${encodeURIComponent(id)}/data?${q.toString()}`, { timeoutMs: 15000, signal });
+  },
+  recordingMarkers: (id: string) => get<{ markers: RecMarker[] }>(`/api/recordings/${encodeURIComponent(id)}/markers`),
+  /** without t_s: a note now, only while it records */
+  recordingNote: (id: string, text: string, tS?: number) => post<unknown>(`/api/recordings/${encodeURIComponent(id)}/markers`, tS === undefined ? { text } : { text, t_s: tS }, { timeoutMs: 12000 }),
+  /** 409 "The clock is not set." */
+  historyLong: (fromUtc: string, toUtc: string, maxPoints: number) =>
+    get<LongHistory>(`/api/history/long?from_utc=${encodeURIComponent(fromUtc)}&to_utc=${encodeURIComponent(toUtc)}&max_points=${Math.max(10, Math.round(maxPoints))}`, { timeoutMs: 15000 }),
   autoOff: () => get<{ auto_off: AutoOff }>('/api/auto_off'),
   autoOffArm: (c: AutoOffConfig) => put<{ auto_off: AutoOff }>('/api/auto_off', c),
   autoOffDisarm: () => del<{ auto_off?: AutoOff } | null>('/api/auto_off'),

@@ -1,7 +1,7 @@
 /* The app's live state: the heartbeat (/api/status), the supply state and events (WebSocket),
    the connection. Components read it with useApp(selector). */
 import { create } from 'zustand';
-import type { AutoOff, Channel, Charge, DevEvent, Run, Status, SupplyState } from '../api/types';
+import type { AutoOff, Channel, Charge, DevEvent, RecState, Run, Status, SupplyState } from '../api/types';
 
 /** The connection dot turns "offline" after this long without a good heartbeat (VibraShock). */
 export const OFFLINE_AFTER_MS = 3500;
@@ -58,6 +58,7 @@ export function applyStatus(s: Status, at: number): { reload: boolean } {
         ...(s.charge !== undefined ? { charge: s.charge } : {}),
         ...(s.run !== undefined ? { run: s.run } : {}),
         ...(s.auto_off !== undefined ? { auto_off: s.auto_off } : {}),
+        ...(s.recording !== undefined ? { recording: s.recording } : {}),
       }
     : null;
   const uiHash = st.uiHash ?? s.fw.ui_hash;
@@ -126,6 +127,11 @@ export function selectCharge(s: Pick<AppStore, 'supply' | 'status'>): Charge | n
     heartbeat copy. */
 export function selectRun(s: Pick<AppStore, 'supply' | 'status'>): Run | null {
   return s.supply ? (s.supply.run ?? null) : (s.status?.run ?? null);
+}
+
+/** The running recording (state.recording), as for the run: the WebSocket state wins. */
+export function selectRecording(s: Pick<AppStore, 'supply' | 'status'>): RecState | null {
+  return s.supply ? (s.supply.recording ?? null) : (s.status?.recording ?? null);
 }
 
 /** The auto-off watcher; null when the firmware has none (or nothing was received yet). */

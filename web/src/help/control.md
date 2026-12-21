@@ -44,6 +44,8 @@ At the bottom of *Setpoints*, **Auto-off** switches the output off once, when a 
 * Tap the chips to show voltage, current, power, the setpoints (dashed), input voltage or temperature.
 * Thin dashed lines are events (warnings in yellow, alarms in red); tap near one to read it.
 * The **⋯** menu exports the visible range as CSV or as a picture.
+* **Live**, **2 days** and **30 days** above the chart. **Live** follows the newest readings at full rate (5 a second); it shows the last 5 minutes at first, and the span buttons choose 1 min to 2 h (the controller keeps the last 30 minutes at full rate, older ones as min/max/mean). The other two show the **long history**, which the controller keeps always, without a recording: one point a minute for the last 2 days, one every 10 minutes for the last 30 days, of the voltage, current, power, output on and the two temperatures. The line is the mean, the band the lowest to highest of each point. Times without readings (the controller was off, the supply did not answer) are gaps, never 0. It needs the controller's clock. Drag and zoom as in live; double-tap shows all again.
+* A recording with every channel and its own time step is on the Files screen; **REC 12:34** in the status bar means one is running.
 
 ## Available power
 

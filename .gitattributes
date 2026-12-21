@@ -1,0 +1,3 @@
+# The golden recordings and expected CSV files are compared byte for byte: no line-ending
+# conversion (the CSV files have CRLF on purpose).
+tools/tests/data/** -text

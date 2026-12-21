@@ -10,7 +10,9 @@ import { BACKSTOP_TEXT, fmtIr, fmtMs, fmtSoc, outcomeWords, phaseStrip, profileO
 import { DASH, fmt, fmtLocal, fmtU, isNum } from '../../lib/format';
 import { Icon } from '../../lib/icons';
 import { modelInfo } from '../../lib/models';
-import { applyState, isStale, useApp } from '../../store/app';
+import { applyState, isStale, selectRecording, useApp } from '../../store/app';
+import { navigate } from '../../store/route';
+import { fmtLength } from '../../lib/recording';
 import { dismissLast, loadLast, useBattery } from '../../store/battery';
 import { Row } from '../../ui/Card';
 import { HelpButton } from '../../ui/HelpButton';
@@ -62,6 +64,7 @@ function stopCharge(): void {
 /** `ending`: the live state says nothing runs, but this session's result is not fetched yet. */
 export function SessionView({ charge: c, ending = false }: { charge: Charge; ending?: boolean }) {
   const stale = useApp(isStale);
+  const rec = useApp(selectRecording);
   const model = useApp((s) => modelInfo(s.supply?.psu.model ?? s.status?.psu.model));
   const batteries = useBattery((s) => s.batteries);
   const profiles = useBattery((s) => s.profiles);
@@ -183,6 +186,13 @@ export function SessionView({ charge: c, ending = false }: { charge: Charge; end
           ) : null}
           <Row k="Terminal">{c.options.terminal === 'battery' ? 'green battery terminal' : 'red output terminal'}</Row>
           <Row k="Started">{c.started_utc ? fmtLocal(Date.parse(c.started_utc), false) : 'clock not set'}</Row>
+          {rec && rec.source === 'charge' ? (
+            <Row k="Recording">
+              <button className="linkbtn" onClick={() => navigate({ tab: 'files' })} data-testid="sess-recording">
+                {rec.name} · {fmtLength(rec.elapsed_s)} ›
+              </button>
+            </Row>
+          ) : null}
         </div>
         {/* only while it runs: after the end the supply's own OVP and OCP are back */}
         {bs && running ? (

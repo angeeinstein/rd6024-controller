@@ -50,7 +50,7 @@ export function SoftStartCard() {
           <DurationInput value={ramp} onChange={setRamp} label="Ramp time" testId="q-soft-t" />
         </Field>
       </div>
-      <CheckStart request={req} problem={problem} testId="q-soft-run" />
+      <CheckStart recordable request={req} problem={problem} testId="q-soft-run" />
     </QuickCard>
   );
 }
@@ -79,7 +79,7 @@ export function TimedCard() {
           <DurationInput value={on} onChange={setOn} label="On for" testId="q-timed-t" />
         </Field>
       </div>
-      <CheckStart request={req} problem={problem} testId="q-timed-run" />
+      <CheckStart recordable request={req} problem={problem} testId="q-timed-run" />
     </QuickCard>
   );
 }
@@ -183,7 +183,7 @@ export function SweepCard() {
           </Field>
         </div>
       </details>
-      <CheckStart request={b ? { builder: b } : null} problem={problem} testId="q-sweep-run" />
+      <CheckStart recordable request={b ? { builder: b } : null} problem={problem} testId="q-sweep-run" />
     </QuickCard>
   );
 }
@@ -259,7 +259,7 @@ export function PowerCard() {
         <span className="label">Abort when</span>
         <ConditionList list={abortIf} onChange={setAbortIf} testId="q-power-abort" empty="No abort conditions. The limits above and the supply’s own protection still apply." addLabel="Add an abort condition" />
       </details>
-      <CheckStart request={req ? { power: req } : null} problem={problem} testId="q-power-run" />
+      <CheckStart recordable request={req ? { power: req } : null} problem={problem} testId="q-power-run" />
     </QuickCard>
   );
 }

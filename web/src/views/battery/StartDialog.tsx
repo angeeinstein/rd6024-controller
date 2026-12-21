@@ -4,7 +4,9 @@
    "Start". */
 import { useState } from 'react';
 import { api, ApiError, errorMessage } from '../../api/client';
-import type { Battery, BatteryInput, ChargeCheck, ChargeOptions, ChargeRequest, Profile } from '../../api/types';
+import type { Battery, BatteryInput, ChargeCheck, ChargeOptions, ChargeRequest, Profile, RecordOptions } from '../../api/types';
+import { CHARGE_CHANNELS, CHARGE_STEP_S } from '../../lib/recording';
+import { RecordOptionsField } from '../../ui/RecordOptions';
 import { modelInfo } from '../../lib/models';
 import { fmtU, isNum } from '../../lib/format';
 import { finalVCell, localInputToUtc, phaseWord, profileCurrent, profileMaxCurrent, utcToLocalInput } from '../../lib/charge';
@@ -12,7 +14,7 @@ import { applyState, useApp } from '../../store/app';
 import { loadLast } from '../../store/battery';
 import { Toggle } from '../../ui/Card';
 import { Modal } from '../../ui/Modal';
-import { openOverlay, type Close } from '../../ui/overlay-store';
+import { openOverlay, toast, type Close } from '../../ui/overlay-store';
 
 /** `inline`: the battery's values for this charge only (the library is unavailable). */
 export function openStartDialog(b: Battery, p: Profile, inline: BatteryInput | null = null): void {
@@ -42,6 +44,11 @@ export function CheckResult({ c, cells, method, iDig = 2 }: { c: ChargeCheck; ce
       <p className="lead">
         <b>{c.ok ? 'Ready to charge.' : 'Refused.'}</b> {c.message}
       </p>
+      {c.record_note ? (
+        <p className="note warn small" data-testid="check-record-note">
+          {c.record_note}
+        </p>
+      ) : null}
       {c.notes.length ? (
         <ul className="checknotes">
           {c.notes.map((n) => (
@@ -113,6 +120,8 @@ function StartDialog({ b, p, inline, close }: { b: Battery; p: Profile; inline: 
   const [storage, setStorage] = useState(false);
   const [equalize, setEqualize] = useState(false);
   const [maintain, setMaintain] = useState(true);
+  // a charge records by default: 4 channels every 10 s (recording.md)
+  const [record, setRecord] = useState<RecordOptions | false>({ channels: CHARGE_CHANNELS, step_s: CHARGE_STEP_S, name: null });
   const [check, setCheck] = useState<{ key: string; c: ChargeCheck } | null>(null);
   const [busy, setBusy] = useState<'check' | 'start' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -152,6 +161,7 @@ function StartDialog({ b, p, inline, close }: { b: Battery; p: Profile; inline: 
             storage: canStorage && storage,
             equalize: canEqualize && equalize,
             maintain: maintainWhat ? maintain : true,
+            record,
           },
         }
       : null;
@@ -183,6 +193,7 @@ function StartDialog({ b, p, inline, close }: { b: Battery; p: Profile; inline: 
       (r) => {
         close();
         showSession();
+        if (r.record_note) toast(r.record_note, 'warn');
         void loadLast();
         // the live state follows within a second; show the session at once
         const st = useApp.getState().supply;
@@ -320,6 +331,9 @@ function StartDialog({ b, p, inline, close }: { b: Battery; p: Profile; inline: 
           Nickel batteries are the exception: a constant current does not stop by itself when they are full. The voltage cap, the supply’s OVP, OCP and cut-off temperature, the timer and the Ah limit stand in for it, and charging faster than C/10 needs the probe on the battery.
         </p>
       ) : null}
+
+      <span className="label">Recording</span>
+      <RecordOptionsField value={record} onChange={setRecord} defaults={{ channels: CHARGE_CHANNELS, step_s: CHARGE_STEP_S }} label="Record this charge" what="the charge" serverEstimate={fresh ? (check?.c.record_estimate_s ?? null) : null} testId="charge-record" />
 
       <p className="small muted">
         Before the check: the output is off, the battery is connected with a fuse in the line, and nothing else charges or loads it. The check measures the battery at rest and applies every rule of the profile; nothing is switched on.

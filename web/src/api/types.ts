@@ -70,6 +70,8 @@ export interface Status {
   charge?: Charge | null;
   /** the running program or constant power, or null (absent from firmware without automation) */
   run?: Run | null;
+  /** the running recording, or null (absent from firmware without recording) */
+  recording?: RecState | null;
   /** the auto-off watcher of manual mode (absent from firmware without automation) */
   auto_off?: AutoOff | null;
 }
@@ -112,6 +114,8 @@ export interface SupplyState {
   charge?: Charge | null;
   /** the running program or constant power, or null (absent from firmware without automation) */
   run?: Run | null;
+  /** the running recording, or null (absent from firmware without recording) */
+  recording?: RecState | null;
   /** the auto-off watcher of manual mode (absent from firmware without automation) */
   auto_off?: AutoOff | null;
 }
@@ -525,6 +529,8 @@ export interface ChargeOptions {
   storage: boolean;
   equalize: boolean;
   maintain: boolean;
+  /** record the charge: false, null (the default: on, 4 channels every 10 s) or the choices */
+  record?: RecordOptions | false | null;
 }
 
 export interface ChargeRequest {
@@ -550,6 +556,10 @@ export interface ChargeCheck {
   term_a: number | null;
   term_raised: boolean;
   v_measured: number | null;
+  /** how long a recording at the chosen rate fits into the space (s) */
+  record_estimate_s?: number | null;
+  /** a sentence when there is room for less than 10 min, or a recording already runs */
+  record_note?: string | null;
 }
 
 export interface Backstop {
@@ -716,7 +726,10 @@ export interface PowerRequest {
 
 /** Exactly one of these. `revision` (of the passed check) makes the start refuse a program that
     was changed since (409, with the check of the current version). */
-export type RunRequest = { program: Program } | { program_id: string; revision?: string } | { builder: Builder } | { power: PowerRequest };
+export type RunRequest = ({ program: Program } | { program_id: string; revision?: string } | { builder: Builder } | { power: PowerRequest }) & {
+  /** record the run: false (the default) or the choices */
+  record?: RecordOptions | false;
+};
 
 export interface RunCheck {
   ok: boolean;
@@ -733,6 +746,10 @@ export interface RunCheck {
   envelope: { v_max: number; i_max: number; p_max: number } | null;
   /** the checked program's revision, for a program_id request; null otherwise */
   revision?: string | null;
+  /** how long a recording at the chosen rate fits into the space (s) */
+  record_estimate_s?: number | null;
+  /** a sentence when there is room for less than 10 min, or a recording already runs */
+  record_note?: string | null;
 }
 
 export type RunOutcome = 'running' | 'finishing' | 'ending' | 'done' | 'aborted';
@@ -842,4 +859,127 @@ export interface AutoOff {
   missed_ms: number | null;
   /** re-armed after a controller reboot (D15), until it fires or is changed */
   rearmed: boolean;
+}
+
+// ------------------------------------------------------------------ recording
+/* docs/spec/api.md "Recording"; the behaviour is docs/spec/recording.md, the files
+   docs/spec/recording-format.md. */
+
+/** What to record with a charge or a run; name null gives the default. */
+export interface RecordOptions {
+  channels: string[];
+  step_s: number;
+  name: string | null;
+}
+
+export type RecEnd = 'stopped' | 'session_ended' | 'full' | 'max_duration' | 'error' | 'parts';
+
+export interface Recording {
+  id: string;
+  name: string;
+  state: 'recording' | 'done';
+  source: 'manual' | 'charge' | 'run';
+  /** the battery or program name, or null */
+  source_name: string | null;
+  channels: Channel[];
+  /** 0: every reading */
+  step_s: number;
+  started_utc: Utc;
+  /* The stats and the cover are null until the controller has scanned its recordings after a
+     boot: shown as "…", never as 0. */
+  /** the parts' lengths; restart gaps do not count */
+  duration_s: number | null;
+  bytes: number | null;
+  parts: number | null;
+  gaps: number | null;
+  gap_s: number | null;
+  bad_records: number | null;
+  dropped_readings: number | null;
+  markers: number | null;
+  end: RecEnd | null;
+  text: string;
+  max_duration_s: number | null;
+  /** only while recording: the time left at this rate */
+  left_s: number | null;
+  /** 64 means of the first channel; null for gaps; null itself until scanned */
+  cover: (number | null)[] | null;
+}
+
+/** total, used and free_for_recordings are null before the controller's first measurement. */
+export interface RecSpace {
+  total: number | null;
+  used: number | null;
+  reserve: number;
+  free_for_recordings: number | null;
+  long_history: number;
+}
+
+export interface RecordingRequest {
+  name: string | null;
+  channels: string[];
+  step_s: number;
+  max_duration_s: number | null;
+}
+
+/** state.recording while one runs. */
+export interface RecState {
+  id: string;
+  name: string;
+  source: Recording['source'];
+  elapsed_s: number;
+  bytes: number;
+  left_s: number | null;
+  step_s: number;
+}
+
+export interface RecMarker {
+  t_s: number;
+  part: number;
+  kind: 'note' | 'event';
+  level: EventLevel;
+  name: string;
+  text: string;
+}
+
+export interface MinMaxMean {
+  min?: (number | null)[];
+  max?: (number | null)[];
+  mean?: (number | null)[];
+}
+
+/** One part of GET /api/recordings/<id>/data, only parts that overlap the range. t0_s is the time
+    of the part's first point in this answer, on the recording's time line; point (or bucket) i is
+    at t0_s + i × dt_s. Not bucketed "every reading" parts give "t" (from t0_s) and "v". */
+export interface RecDataPart {
+  k: number;
+  t0_s: number;
+  start_utc: Utc;
+  /** null for an every-reading part that is not bucketed (its points carry t) */
+  dt_s: number | null;
+  count: number;
+  bucketed: boolean;
+  t?: number[];
+  ch: Record<string, MinMaxMean & { v?: (number | null)[] }>;
+}
+
+export interface RecData {
+  parts: RecDataPart[];
+  markers: RecMarker[];
+}
+
+export interface LongHistory {
+  tier: 'fine' | 'coarse';
+  t0_utc: string;
+  dt_s: number;
+  count: number;
+  ch: Record<string, MinMaxMean>;
+}
+
+export interface CsvChoices {
+  delimiter: 'comma' | 'semicolon' | 'tab';
+  decimal: 'point' | 'comma';
+  time: 'utc' | 'local' | 'seconds';
+  values: 'mean' | 'all';
+  markers: boolean;
+  bom: boolean;
 }

@@ -442,7 +442,7 @@ function Editor({ initial, id, close }: { initial: Program; id: string | null; c
         </p>
       ) : null}
       <span className="label">Check it, or run it without saving</span>
-      <CheckStart request={cur ? { program: cur } : null} problem={cur ? null : parsed.error} testId="ed-run" onCheck={onCheck} onStarted={close} startLabel="Run without saving" showProblems={false} />
+      <CheckStart recordable request={cur ? { program: cur } : null} problem={cur ? null : parsed.error} testId="ed-run" onCheck={onCheck} onStarted={close} startLabel="Run without saving" showProblems={false} />
     </Modal>
   );
 }

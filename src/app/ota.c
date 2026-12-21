@@ -3,6 +3,7 @@
 // check, sequential erase (esp_ota_begin returns at once instead of erasing 3 MB first).
 
 #include "ota.h"
+#include "recorder.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -301,12 +302,24 @@ void ota_mark_valid(void) {
     }
 }
 
+// The reboot task's stack (internal RAM). Its deepest path is esp_restart(): the shutdown
+// handlers run on this task (esp_wifi_stop among them, with its event posting and logging), and
+// the log line below (vprintf, about 1 KB). The recorder flush itself only queues a preallocated
+// command and waits (a few hundred bytes). 2,048 B left no margin for the log line and Wi-Fi's
+// shutdown together; 4,096 B does. The high-water mark is logged before the restart.
+#define REBOOT_TASK_STACK 4096
+
 static void reboot_task(void *arg) {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(1500)); // let the HTTP answer reach the browser first
+    // A clean reboot: the running recording and the long history write what they hold (at most a
+    // few blocks; the recorder task does the writing, this task only waits).
+    recorder_flush_for_reboot(5000);
+    ESP_LOGI(TAG, "reboot task stack: %u of %u bytes never used", (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)REBOOT_TASK_STACK);
     esp_restart();
 }
 
 void ota_schedule_reboot(void) {
-    xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);
+    xTaskCreate(reboot_task, "reboot", REBOOT_TASK_STACK, NULL, 5, NULL);
 }

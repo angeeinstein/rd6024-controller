@@ -95,6 +95,11 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
         host,
       });
       res.statusCode = r.status;
+      if (r.bin !== undefined) {
+        for (const [k, v] of Object.entries(r.headers ?? {})) res.setHeader(k, v);
+        res.end(Buffer.from(r.bin));
+        return;
+      }
       if (r.text !== undefined) {
         // a file (the result CSV): its own Content-Type and Content-Disposition
         for (const [k, v] of Object.entries(r.headers ?? {})) res.setHeader(k, v);

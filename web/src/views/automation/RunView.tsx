@@ -194,7 +194,7 @@ export function RunView({ run: r, fetching = false }: { run: Run; fetching?: boo
         {ended && r.program_id ? (
           <details className="again">
             <summary>Run it again</summary>
-            <CheckStart request={{ program_id: r.program_id }} testId="run-again" version={saved ? JSON.stringify(saved) : ''} refresh={() => refreshProgram(r.program_id as string)} />
+            <CheckStart recordable request={{ program_id: r.program_id }} testId="run-again" version={saved ? JSON.stringify(saved) : ''} refresh={() => refreshProgram(r.program_id as string)} />
           </details>
         ) : null}
         <div className={`kv-grid sess-kv${grey ? ' stale' : ''}`}>

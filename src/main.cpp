@@ -20,6 +20,7 @@
 #include <stdio.h>
 
 #include "app/admin.h"
+#include "app/api.h"
 #include "app/battery_lib.h"
 #include "app/button.h"
 #include "app/charge_store.h"
@@ -30,6 +31,7 @@
 #include "app/mem.h"
 #include "app/ota.h"
 #include "app/program_lib.h"
+#include "app/recorder.h"
 #include "app/psu_service.h"
 #include "app/web_server.h"
 #include "app/wifi_manager.h"
@@ -130,6 +132,10 @@ extern "C" void app_main(void) {
     if (!program_lib_start()) {
         printf("main: saved programs not available -- continuing with the built-in ones\n");
     }
+    // The recorder's list and its reading ring (before the psu service, which feeds the ring).
+    if (!recorder_init()) {
+        printf("main: recording not available -- continuing without it\n");
+    }
     if (!charge_store_start()) {
         printf("main: charge store not available -- a charge is not kept over a reboot\n");
     }
@@ -141,6 +147,15 @@ extern "C" void app_main(void) {
     }
     ota_set_blocker(psu_service_owns_output_engine);
     health_mark("psu");
+
+    // 5b. The recorder task: recordings and the long history (a recording left running goes on).
+    if (!recorder_start()) {
+        printf("main: recorder not started -- continuing without recording\n");
+    }
+    if (!api_rec_start()) {
+        printf("main: recording API workers not started -- continuing\n");
+    }
+    health_mark("recorder"); // the heap after the recorder task and its API workers
 
     // 6. STOP buttons
     if (!button_start()) {
