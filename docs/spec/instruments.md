@@ -225,6 +225,10 @@ over the network.
   be framed (Modbus TCP: the connection closes there anyway). Values are scaled with the model
   from the copy's identity (register 0; register 20 on range models); without a current
   identity, 0x0B.
+- **Replies are sent before more requests are taken:** a client that sends many requests at once
+  gets them answered as it reads. While the client's 1,400-byte reply buffer has no room for the
+  largest reply (260 bytes), its ordinary requests wait, and only output off is taken, as above.
+  A client that reads nothing fills its 1 KB of requests and is then closed.
 - **A write is answered once it is accepted** (queued for the supply), as the supply itself
   answers before the value applies; a write that fails later shows in the events (`write_failed`).
 - **Exceptions for refusals:** `read` mode → 0x01 (illegal function), except register 18 = 0

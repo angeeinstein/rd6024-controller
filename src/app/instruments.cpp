@@ -99,6 +99,11 @@ constexpr UBaseType_t kTaskPriority = 5; // as httpd: below the psu task (10)
 // lwIP can hand over: a client cannot send more than the receive window before it is read.
 constexpr size_t kRxBuf = TCP_WND;
 constexpr size_t kOutBuf = 1400; // bytes waiting to be sent per client (a VXI-11 read of 1 KB fits)
+// The largest Modbus reply (TCP: 7-byte MBAP + 253-byte PDU; RTU replies are at most 256 bytes),
+// and the room an output-off reply needs (12 bytes, kept free below the largest reply).
+constexpr size_t kMaxReply = 260;
+constexpr size_t kUrgentReply = 16;
+static_assert(kOutBuf >= kMaxReply + kUrgentReply, "a Modbus reply must always fit");
 
 // --- configuration (NVS remote/cfg) -------------------------------------------------------------
 
@@ -987,8 +992,18 @@ bool run_modbus(Ctx &x, Conn &c, int64_t now) {
             forward_step(c, now);
         }
         const bool forwarding = c.fwd != Conn::Fwd::none;
+        // Send what is queued before taking another request. While there is no room for the
+        // largest reply, ordinary requests wait (the client reads, SENDPLUS wakes the task, and
+        // they go on); only output off is still taken, as while forwarding, so it never waits.
+        // Without this, a batch of pipelined reads would overflow the output buffer and be
+        // mistaken for a client that does not read.
+        flush(c);
+        if (c.closing) {
+            return false;
+        }
+        const bool room = sizeof(c.out) - c.out_len >= kMaxReply + kUrgentReply;
         rdc::modbus::Request r;
-        const Next n = c.mb.next(forwarding, now, r);
+        const Next n = c.mb.next(forwarding || !room, now, r);
         if (n == Next::bad) {
             snprintf(c.why, sizeof(c.why), "it sent something that is not Modbus TCP");
             c.closing = true;
