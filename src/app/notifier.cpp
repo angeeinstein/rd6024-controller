@@ -678,6 +678,10 @@ int notifier_put(const cJSON *body, char *err, size_t err_len) {
             return 422;
         }
     }
+    // The server address is shown without admin, so it never holds credentials, on or off.
+    if (!nt::check_ntfy_server_private(c.ntfy_server, err, err_len)) {
+        return 422;
+    }
     // A channel that is on must work: the core's rules, with its sentences.
     if (c.ntfy_on && !nt::check_ntfy(ntfy_of(c), err, err_len)) {
         return 422;

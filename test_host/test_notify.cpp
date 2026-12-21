@@ -464,6 +464,14 @@ TEST(ntfy_settings_are_checked) {
   CHECK_EQ(err, "The ntfy server must be an http:// or https:// address of at most 190 characters, without spaces, ? or #.");
   c.server = "https://ntfy.sh/?x=1";
   CHECK(!check_ntfy(c, err, sizeof err));
+  // Codex review: no credentials in the server address (it is shown without admin).
+  for (const char* s : {"https://alice:private@example.org", "https://alice@example.org/ntfy", "http://example.org/a@b"}) {
+    c.server = s;
+    CHECK(!check_ntfy(c, err, sizeof err));
+    CHECK_EQ(err, "The ntfy server address may not hold a user name or password (an @): it is shown without the admin PIN. Put the credential in the access token.");
+    CHECK(!check_ntfy_server_private(s, err, sizeof err));
+  }
+  CHECK(check_ntfy_server_private("https://ntfy.example.org:8443/base", err, sizeof err));
   c.server = "https://ntfy.sh";
   c.topic = "";
   CHECK(!check_ntfy(c, err, sizeof err));

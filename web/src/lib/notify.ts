@@ -26,6 +26,7 @@ function httpUrl(url: string, max: number, plain: boolean): boolean {
 /** Why the ntfy settings cannot work, or null (notify::check_ntfy). */
 export function ntfyProblem(c: { server: string; topic: string; token?: string }): string | null {
   if (!httpUrl(c.server, SERVER_MAX, true)) return 'The ntfy server must be an http:// or https:// address of at most 190 characters, without spaces, ? or #.';
+  if (c.server.includes('@')) return 'The ntfy server address may not hold a user name or password (an @): it is shown without the admin PIN. Put the credential in the access token.';
   if (!c.topic) return 'The ntfy topic is missing.';
   if (c.topic.length > TOPIC_MAX || !/^[A-Za-z0-9_-]+$/.test(c.topic)) return 'The ntfy topic may have at most 64 letters, digits, - and _ (as ntfy allows).';
   if (c.token && !visibleAscii(c.token, TOKEN_MAX)) return 'The ntfy access token must be plain text without spaces, at most 128 characters.';

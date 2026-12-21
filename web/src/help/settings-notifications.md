@@ -18,7 +18,7 @@ Every change and the test need the admin PIN.
 2. Here, tap **Make up a topic**: a name such as `rd6024-k3v9…` that nobody can guess. On ntfy.sh **anyone who knows a topic can read it**, so do not use a simple word. Subscribe to the same topic in the app.
 3. Switch **ntfy on**, then **Send a test**.
 
-The server is `https://ntfy.sh` unless you run your own (an `http://` or `https://` address, at most 190 characters, without `?` or `#`). The topic has at most 64 letters, digits, `-` and `_`. An **access token** (`tk_…`) is only needed for a protected topic; it is stored on the controller and never shown again. The topic itself is shown only with the admin PIN: on ntfy.sh it is the key to your messages.
+The server is `https://ntfy.sh` unless you run your own (an `http://` or `https://` address, at most 190 characters, without `?` or `#`, and without a user name or password in it: the address is shown without the admin PIN, so the access token is the place for a credential). The topic has at most 64 letters, digits, `-` and `_`. An **access token** (`tk_…`) is only needed for a protected topic; it is stored on the controller and never shown again. The topic itself is shown only with the admin PIN: on ntfy.sh it is the key to your messages.
 
 A message has the title "RD6024 (1a2b3c): Charge done", the event's sentence as its text, a priority (high for an alarm, default for a warning, low for a note) and an icon. Tapping it opens this web page while the controller is on your Wi-Fi.
 

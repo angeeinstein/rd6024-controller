@@ -503,6 +503,8 @@ export class MockNotify {
     }
     // a channel that is on must work (core/notify.cpp check_ntfy, check_webhook)
     const plainUrl = (u: string, max: number, noQuery: boolean) => /^https?:\/\/[^/\s]/.test(u) && /^[\x21-\x7e]+$/.test(u) && u.length <= max && !(noQuery && /[?#]/.test(u));
+    // the server address is shown without admin: never credentials in it, on or off
+    if (ntfy.server.includes('@')) return 'The ntfy server address may not hold a user name or password (an @): it is shown without the admin PIN. Put the credential in the access token.';
     if (ntfy.on) {
       if (!plainUrl(ntfy.server, 190, true)) return 'The ntfy server must be an http:// or https:// address of at most 190 characters, without spaces, ? or #.';
       if (!ntfy.topic) return 'The ntfy topic is missing.';

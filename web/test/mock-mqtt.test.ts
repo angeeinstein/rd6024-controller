@@ -290,4 +290,15 @@ describe('mock: notifications', () => {
     const changed = notifyAdmin().events.filter((e) => e.on !== e.default).map((e) => e.name);
     expect(changed).toEqual(['stop']);
   });
+
+  // Codex review: the server address is shown without admin, so no credentials in it, on or off.
+  it('refuses a user name or password in the ntfy server address, also with the channel off', () => {
+    const { putNotify, notify } = device();
+    for (const on of [false, true]) {
+      const r = putNotify({ ntfy: { on, server: 'https://alice:private@example.org', topic: 'rd6024-test' } });
+      expect(r.status).toBe(422);
+      expect(errorOf(r)).toMatch(/^The ntfy server address may not hold a user name or password/);
+    }
+    expect(JSON.stringify(notify())).not.toContain('private');
+  });
 });

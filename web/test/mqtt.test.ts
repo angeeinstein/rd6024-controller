@@ -123,6 +123,7 @@ describe('notification channels', () => {
   it('checks ntfy as the controller does', () => {
     expect(ntfyProblem({ server: 'https://ntfy.sh', topic: 'rd6024-abc_1' })).toBeNull();
     expect(ntfyProblem({ server: 'http://ntfy.local:8080/base', topic: 'x', token: 'tk_abc' })).toBeNull();
+    expect(ntfyProblem({ server: 'https://alice:private@example.org', topic: 'x' })).toMatch(/^The ntfy server address may not hold a user name or password/);
     const server = 'The ntfy server must be an http:// or https:// address of at most 190 characters, without spaces, ? or #.';
     expect(ntfyProblem({ server: 'ntfy.sh', topic: 'x' })).toBe(server);
     expect(ntfyProblem({ server: 'https://ntfy.sh?x=1', topic: 'x' })).toBe(server);

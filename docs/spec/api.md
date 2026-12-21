@@ -762,7 +762,9 @@ unavailable (`docs/spec/mqtt-notify.md`).
 - A channel that is **on** must pass the core's check (`notify::check_ntfy`,
   `notify::check_webhook`), with its sentence; an off channel keeps what was typed (within the
   lengths: server 190, topic 64, token 128, url 255, secret 128). A `server` of `""` is
-  `https://ntfy.sh`.
+  `https://ntfy.sh`. The `server` is sent back without admin, so it may never hold a user name or
+  password: an `@` in it is refused with 422 whether the channel is on or off
+  (`notify::check_ntfy_server_private`); the access token is for that.
 - `token` and `secret` are never sent back: left out keeps them, `""` removes them.
 - `events`: per known event `true` (send), `false` (do not), or `null` (the default). A choice
   equal to the default is stored as the default. At most 64 events can differ from the defaults.

@@ -788,6 +788,15 @@ bool header_text(const char* text, char* out, size_t size) {
   return true;
 }
 
+bool check_ntfy_server_private(const char* server, char* err, size_t err_size) {
+  if (err != nullptr && err_size > 0) err[0] = '\0';
+  if (server != nullptr && std::strchr(server, '@') != nullptr) {
+    say(err, err_size, "The ntfy server address may not hold a user name or password (an @): it is shown without the admin PIN. Put the credential in the access token.");
+    return false;
+  }
+  return true;
+}
+
 bool check_ntfy(const NtfyConfig& c, char* err, size_t err_size) {
   if (err != nullptr && err_size > 0) err[0] = '\0';
   if (!http_url(c.server, 190, true)) {
@@ -796,6 +805,7 @@ bool check_ntfy(const NtfyConfig& c, char* err, size_t err_size) {
         "without spaces, ? or #.");
     return false;
   }
+  if (!check_ntfy_server_private(c.server, err, err_size)) return false;
   if (empty(c.topic)) {
     say(err, err_size, "The ntfy topic is missing.");
     return false;

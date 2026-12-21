@@ -292,6 +292,10 @@ struct NtfyConfig {
 };
 // The owner's settings. False and a sentence in err when they cannot work.
 bool check_ntfy(const NtfyConfig& c, char* err, size_t err_size);
+// The server address alone, checked whether or not the channel is on: no '@' (a user name or
+// password in it would be readable without admin; the access token is for that). False and a
+// sentence in err.
+bool check_ntfy_server_private(const char* server, char* err, size_t err_size);
 
 // POST <server>/<topic>, the text as the body (text/plain; charset=utf-8), and the headers
 // X-Title ("<device name>: <title>"; RFC 2047 "=?UTF-8?B?...?=" when it is not plain ASCII),
