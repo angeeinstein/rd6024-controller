@@ -106,7 +106,7 @@ for (const theme of THEMES) {
       await page.goto('/control');
       await waitLive(page);
       await page.getByRole('button', { name: 'Help: Control' }).click();
-      await expect(page.getByTestId('help-sheet').locator('table')).toBeVisible();
+      await expect(page.getByTestId('help-sheet').locator('table').first()).toBeVisible();
       await shot(page, `${size.name}-${theme}-help`);
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('help-sheet')).toHaveCount(0);
@@ -386,5 +386,31 @@ test('security reminder until the PIN and the access point password are changed'
   await pin.getByRole('button', { name: 'Unlock' }).click();
   await expect(page.getByTestId('security-notice')).toHaveCount(0);
   await expect(page.locator('[data-testid="quick-menu"] .badge-dot')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('help: getting started from the menu, links between articles, back and the index', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto('/control');
+  await waitLive(page);
+  await page.getByTestId('quick-menu').click();
+  await page.getByTestId('menu-help').click();
+  const sheet = page.getByTestId('help-sheet');
+  await expect(sheet).toContainText('Help: Getting started');
+  await expect(sheet.getByTestId('help-index')).toHaveCount(0);
+  // a link to another article opens it in the same sheet
+  await sheet.locator('article a[href="help:battery"]').first().click();
+  await expect(sheet).toContainText('Help: Battery');
+  await expect(sheet).toContainText('Charge a battery');
+  await sheet.getByTestId('help-back').click();
+  await expect(sheet).toContainText('Help: Getting started');
+  await expect(sheet.getByTestId('help-back')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  // every article ends with the way to all topics
+  await page.getByRole('button', { name: 'Help: Control' }).click();
+  await sheet.getByTestId('help-index').click();
+  await expect(sheet).toContainText('Help: Getting started');
+  await expect(sheet.getByTestId('help-back')).toContainText('Back to Control');
   expect(errors).toEqual([]);
 });
