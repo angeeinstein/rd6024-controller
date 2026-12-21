@@ -68,6 +68,13 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `lfs_layout` | Where LittleFS's blocks begin inside a file (its CTZ skip-list), so writes end on a block |
 | `rec_session` | One recording's life on a `RecFiles` layer: start, writes, space, limits, the tail after a session, restart parts, markers, failures |
 | `rec_csv` | The CSV export: header, rows, markers, file name, the streaming of a part (the same bytes as `tools/rec2csv.py`) |
+| `json_writer` | Builds JSON in a caller's buffer (no heap): escaping, U+FFFD for bad UTF-8, rounded numbers, null for missing values |
+| `sha256` | SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104), for the webhook signature |
+| `mqtt_topics` | The MQTT topic tree, the default root and client id, the root rules |
+| `mqtt_payloads` | The MQTT payloads (state, charge, run, recording, event) and when each is due (`PublishTimer`) |
+| `mqtt_commands` | An incoming `set/...` message as a typed request or a refusal with a sentence |
+| `ha_discovery` | Home Assistant discovery: every entity's config topic and payload, what is published, the digest |
+| `notify` | Notifications: the event filter, the messages, the rate limit and fold, the delivery queue, the ntfy and webhook requests |
 
 ### `modbus_rtu.h` (`rdc::modbus`)
 
@@ -448,3 +455,33 @@ Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold 
   `csv_iso_time()`, `csv_header()`, `csv_row()`, `csv_file_name()`; `build_mark_index()`;
   `CsvPartRows` (`begin(options, reader, t0_ms, from_ms, to_ms, marks, refs, n)`,
   `fill(buf, size)` in pieces of at most `kCsvMaxPiece`).
+
+### MQTT, Home Assistant and notifications (`docs/spec/mqtt-notify.md`)
+
+- `json_writer.h`: `JsonWriter(buf, size)`; `begin_object(key)`, `begin_array(key)`, `end()`,
+  `str`, `str_n`, `num(key, optional<double>, decimals)`, `integer`, `uinteger`,
+  `boolean(key, optional<bool>)`, `null`; `ok()`, `length()`. Overflow or misuse: `ok()` false.
+- `sha256.h`: `Sha256` (`reset`, `update`, `finish`), `sha256()`; `HmacSha256` (`init`, `update`,
+  `finish`), `hmac_sha256()`; `to_hex()`.
+- `mqtt_topics.h` (`rdc::mqtt`): `Topic`, `topic_suffix()`, `topic(root, Topic, out, size)`,
+  `device_id_ok()`, `default_root()`, `client_id()`, `check_root(root, err, size, what)`.
+- `mqtt_payloads.h` (`rdc::mqtt`): `State` and `state_from(SupplyState, link, owner, stop, local,
+  limits)`, `Charge`, `Run`, `Recording`; `build_state/charge/run/recording/event(..., out, size)`
+  (0 when it did not fit) and `state/charge/run/recording_major()`; `PublishRule`
+  (`kStateRule` 2 s/30 s, `kSummaryRule` 5 s), `PublishTimer` (`due`, `published`, `reset`,
+  `next_check_ms`), `payload_digest()`.
+- `mqtt_commands.h` (`rdc::mqtt`): `parse_command(root, topic, len, payload, len, retained,
+  commands_on)` → `CommandResult` (`accepted`/`refused` with a sentence/`not_ours`, `Command`);
+  `to_setpoints(Command)` for `Guard::check()`.
+- `ha_discovery.h` (`rdc::ha`): `Entity` (27), `entity_info()`, `Device`, `Options`; `wanted(e,
+  options)`, `config_topic()`, `config_payload()`, `discovery_digest()`, `status_topic()`,
+  `is_birth()`, `default_device_name()`.
+- `notify.h` (`rdc::notify`): `Channel` (ntfy, webhook); `known_event()` table, `default_on()`,
+  `Filter` (`wants`, `set`, `reset`, `to_text`/`from_text`); `Message`, `event_message()`,
+  `more_message()`, `test_message()`, `priority_name()`, `tags()`; `RateLimit` (6 a minute,
+  `admit`, `take_more`); `Queue` (16 entries, back-off 2 s/10 s/60 s, 10 min, `push`, `push_test`,
+  `take` → `Job`, `done` → `Outcome`, `expire`, `cancel`, `next_due_ms`, `counts`,
+  `unreported_drops`, `test_state`); `Notifier` (filter + rate limits + queue: `set_channel`,
+  `on_event`, `poll`, `test`); `Request`, `NtfyConfig`/`check_ntfy()`/`ntfy_request()`,
+  `WebhookConfig`/`check_webhook()`/`webhook_body()`/`webhook_signature()`/`webhook_request()`,
+  `header_text()` (RFC 2047).
