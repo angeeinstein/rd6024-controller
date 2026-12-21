@@ -24,12 +24,20 @@ struct Ev {
 struct MemFiles final : RecFiles {
   std::vector<RecInfo> infos;  // every info.json written
   std::map<int, std::vector<uint8_t>> parts;
-  std::vector<std::vector<uint8_t>> appends;  // the size of each append
-  std::vector<size_t> append_sizes;
-  std::vector<Marker> markers;
+  std::vector<size_t> append_sizes;  // the size of each write that worked
+  std::vector<uint8_t> marks;        // marks.bin
+  std::vector<Marker> markers;       // its whole, good markers
   std::vector<Ev> events;
   int64_t free_bytes = 1'000'000;
-  int fail_appends = 0;  // the next n appends fail
+  // Failures of the next part writes, as LittleFS can fail (first match wins):
+  int fail_writes = 0;     // nothing written
+  int torn_writes = 0;     // torn_bytes of the data written (a torn write), then false
+  size_t torn_bytes = 1;
+  int sync_fails = 0;      // all of it written, then false (the fsync failed)
+  bool cuts_fail = false;  // a cut (n = 0) fails
+  int marker_torn = 0;     // the next marker writes leave 10 bytes, then false
+  bool past_end = false;   // a write was asked past the file's end (never)
+  int cuts = 0;
 
   bool write_info(const RecInfo& info) override {
     infos.push_back(info);
@@ -39,22 +47,54 @@ struct MemFiles final : RecFiles {
     parts[k].assign(header, header + kHeaderSize);
     return true;
   }
-  bool append_part(const RecInfo&, uint16_t k, const uint8_t* data, size_t n) override {
-    if (fail_appends > 0) {
-      --fail_appends;
+  bool write_part(const RecInfo&, uint16_t k, uint64_t offset, const uint8_t* data, size_t n) override {
+    std::vector<uint8_t>& p = parts[k];
+    if (offset > p.size()) {
+      past_end = true;
       return false;
     }
-    parts[k].insert(parts[k].end(), data, data + n);
-    append_sizes.push_back(n);
+    if (n == 0) {
+      if (cuts_fail) return false;
+      ++cuts;
+    } else if (fail_writes > 0) {
+      --fail_writes;
+      return false;
+    }
+    free_bytes += static_cast<int64_t>(p.size() - offset);
+    p.resize(offset);
+    if (n > 0 && torn_writes > 0) {
+      --torn_writes;
+      const size_t m = torn_bytes < n ? torn_bytes : n;
+      p.insert(p.end(), data, data + m);
+      free_bytes -= static_cast<int64_t>(m);
+      return false;
+    }
+    p.insert(p.end(), data, data + n);
     free_bytes -= static_cast<int64_t>(n);
+    if (n > 0 && sync_fails > 0) {
+      --sync_fails;
+      return false;
+    }
+    if (n > 0) append_sizes.push_back(n);
     return true;
   }
   uint64_t part_bytes(const RecInfo&, uint16_t k) override { return parts[k].size(); }
-  bool append_marker(const RecInfo&, const uint8_t* rec) override {
-    Marker m;
-    if (!decode_marker(rec, m)) return false;
-    markers.push_back(m);
-    return true;
+  bool write_marker(const RecInfo&, uint32_t index, const uint8_t* rec) override {
+    const size_t at = static_cast<size_t>(index) * kMarkerSize;
+    if (at > marks.size()) {
+      past_end = true;
+      return false;
+    }
+    marks.resize(at);
+    const bool torn = marker_torn > 0;
+    if (torn) --marker_torn;
+    marks.insert(marks.end(), rec, rec + (torn ? 10 : kMarkerSize));
+    markers.clear();
+    for (size_t k = 0; k + kMarkerSize <= marks.size(); k += kMarkerSize) {
+      Marker m;
+      if (decode_marker(marks.data() + k, m)) markers.push_back(m);
+    }
+    return !torn;
   }
   int64_t free_for_recordings() override { return free_bytes; }
   void event(uint8_t level, const char* name, const char* text) override { events.push_back({level, name, text}); }
@@ -91,8 +131,10 @@ struct Run {
   int64_t now = 10'000;
   int64_t unix0 = 1'800'000'000'000LL;
 
+  int64_t start_boot = 0;
   bool start(const RecInfo& i) {
     char why[160];
+    start_boot = now;
     PartHeader h;
     set_text(h.model, "RD6024");
     return s.start(f, i, h, now, unix0 + now, why, sizeof why);
@@ -111,6 +153,21 @@ struct Run {
       s.poll(f, now, unix0 + now);
     }
   }
+  // Readings every 200 ms whose every value is the time since the part's start in seconds: a
+  // record's values then say which step it holds (a shifted or repeated record shows).
+  void ramp(int64_t ms) {
+    float v[kChannelCount];
+    bool fr[kChannelCount];
+    for (int64_t t = 0; t < ms; t += 200) {
+      now += 200;
+      for (size_t c = 0; c < kChannelCount; ++c) {
+        v[c] = static_cast<float>(now - s.part().start_boot_ms) / 1000.0f;
+        fr[c] = true;
+      }
+      s.add(f, now, v, fr, now, unix0 + now);
+      s.poll(f, now, unix0 + now);
+    }
+  }
   void silence(int64_t ms) {
     for (int64_t t = 0; t < ms; t += 200) {
       now += 200;
@@ -118,6 +175,25 @@ struct Run {
     }
   }
 };
+
+// Every record of part k (time steps of step_ms, written by ramp()) is whole and good, holds the
+// readings of its own step only, and the file has no bytes after the last whole record. Returns
+// the number of records (-1 when one is not right).
+long ramp_part_ok(MemFiles& f, int k, uint32_t step_ms, bool tail_allowed = false) {
+  MemorySource src(f.parts[k].data(), f.parts[k].size());
+  RecReader r;
+  if (!r.open(src)) return -1;
+  if (r.partial_tail() && !tail_allowed) return -1;
+  for (uint64_t i = 0; i < r.record_count(); ++i) {
+    Record rec;
+    if (!r.read(i, rec)) return -1;
+    if (rec.count == 0) continue;  // a gap (no reading in the step)
+    const double lo = static_cast<double>(i) * step_ms / 1000.0;
+    const double hi = static_cast<double>(i + 1) * step_ms / 1000.0;
+    if (!(rec.v[0].min >= lo - 1e-3 && rec.v[0].max < hi - 1e-3)) return -1;
+  }
+  return static_cast<long>(r.record_count());
+}
 
 }  // namespace
 
@@ -213,11 +289,11 @@ TEST(a_full_flash_is_a_clean_stop_with_a_low_space_warning_first) {
 TEST(three_failed_writes_in_a_row_end_it_with_an_error) {
   Run r;
   REQUIRE(r.start(info_of(1000)));
-  r.f.fail_appends = 2;
+  r.f.fail_writes = 2;
   r.readings(40'000);  // the 30 s write fails twice, then works
   CHECK(r.s.active());
   CHECK(!r.f.append_sizes.empty());
-  r.f.fail_appends = 100;
+  r.f.fail_writes = 100;
   r.readings(40'000);
   CHECK(!r.s.active());
   CHECK_EQ(r.f.last_info().end, RecEnd::error);
@@ -244,7 +320,7 @@ TEST(after_a_restart_it_goes_on_as_a_new_part_until_the_16th) {
   Run r;
   REQUIRE(r.start(info_of(1000)));
   r.readings(10'000);
-  r.s.flush_now(r.f, r.now);
+  r.s.flush_for_reboot(r.f, r.now);
   RecInfo stored = r.f.last_info();
   ClosedParts closed;
   closed.bytes = r.f.parts[1].size();
@@ -344,7 +420,7 @@ TEST(a_failed_write_at_the_49_7_day_change_is_tried_again) {
   bool fr[kChannelCount];
   fives(v, fr);
   const int64_t t = r.s.part().start_boot_ms + kMaxReadingsPartMs + 1;
-  r.f.fail_appends = 1;
+  r.f.fail_writes = 1;
   r.s.add(r.f, t, v, fr, t, r.unix0 + t);
   CHECK(r.s.active());
   CHECK_EQ(r.s.info().part_count, 1);  // the old part could not be closed yet
@@ -375,7 +451,7 @@ TEST(the_49_7_day_change_ends_after_three_failed_writes) {
   bool fr[kChannelCount];
   fives(v, fr);
   const int64_t t = r.s.part().start_boot_ms + kMaxReadingsPartMs + 1;
-  r.f.fail_appends = 3;
+  r.f.fail_writes = 3;
   r.s.add(r.f, t, v, fr, t, r.unix0 + t);
   r.s.poll(r.f, t + 2000, r.unix0 + t + 2000);
   CHECK(r.s.active());
@@ -465,4 +541,244 @@ TEST(markers_keep_the_space_rule_and_a_part_gets_its_clock_later) {
   CHECK_EQ(b.f.infos.size(), infos + 1);
   b.s.fill_part_clock(1'800'000'000'000LL, b.f);  // once
   CHECK_EQ(b.f.infos.size(), infos + 1);
+}
+
+// ---- a failed write and its retry ----------------------------------------------------------------
+// RecFiles::write_part may fail after writing part of the data (a torn write) or all of it (the
+// fsync failed). The retry goes to the committed length, so no record is shifted or repeated.
+
+// A torn write of 1 byte, then the retry: every record whole, in its own step.
+TEST(a_torn_write_is_overwritten_by_its_retry) {
+  Run r;
+  REQUIRE(r.start(info_of(1000)));
+  r.ramp(25'000);
+  CHECK(r.f.append_sizes.empty());
+  r.f.torn_writes = 1;
+  r.f.torn_bytes = 1;
+  r.ramp(15'000);  // the 30 s write leaves 1 byte, the retry 2 s later works
+  CHECK(r.s.active());
+  CHECK_EQ(r.f.torn_writes, 0);
+  REQUIRE(!r.f.append_sizes.empty());
+  r.ramp(40'000);
+  r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);
+  CHECK(!r.f.past_end);
+  CHECK_EQ(ramp_part_ok(r.f, 1, 1000), 81);  // 80 s of 1 s steps, and the step the last reading opened
+  const PartStats st = r.f.scan(1);
+  CHECK_EQ(st.bad_records, 0u);
+  CHECK_EQ(st.gaps, 0u);
+  CHECK_EQ(r.f.parts[1].size(), kHeaderSize + 81 * record_size(Kind::steps, 2));
+  CHECK_EQ(r.s.bytes(), r.f.parts[1].size());
+}
+
+// The same in "every reading": a torn write of a record and a half, then the retry.
+TEST(a_torn_write_in_every_reading_is_overwritten_by_its_retry) {
+  Run r;
+  REQUIRE(r.start(info_of(0)));
+  r.f.torn_writes = 1;
+  r.f.torn_bytes = record_size(Kind::readings, 2) * 3 / 2;
+  r.readings(40'000);
+  r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);
+  MemorySource src(r.f.parts[1].data(), r.f.parts[1].size());
+  RecReader rd;
+  REQUIRE(rd.open(src));
+  CHECK(!rd.partial_tail());
+  CHECK_EQ(rd.record_count(), 200u);  // 40 s at 5 per s
+  for (uint64_t i = 0; i < rd.record_count(); ++i) {
+    Record rec;
+    CHECK(rd.read(i, rec));
+    CHECK_EQ(rec.t_ms, static_cast<int64_t>((i + 1) * 200));
+  }
+}
+
+// The write went through but its fsync failed: the retry writes the same records at the same place,
+// not a second time after them.
+TEST(a_write_whose_sync_failed_is_not_repeated_by_its_retry) {
+  Run r;
+  REQUIRE(r.start(info_of(1000)));
+  r.f.sync_fails = 1;
+  r.ramp(40'000);
+  CHECK_EQ(r.f.sync_fails, 0);
+  r.f.sync_fails = 1;
+  r.ramp(40'000);
+  r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);
+  CHECK(!r.f.past_end);
+  CHECK_EQ(ramp_part_ok(r.f, 1, 1000), 81);
+  CHECK_EQ(r.f.scan(1).records, 81u);
+  CHECK_EQ(r.s.bytes(), r.f.parts[1].size());
+}
+
+// Three torn writes in a row end it with end error; the file is cut back to the last write that
+// worked. When the cut fails too, what stays after it holds only true records in their own steps.
+TEST(repeated_failed_writes_end_with_error_and_leave_no_wrong_record) {
+  for (bool cut_fails : {false, true}) {
+    Run r;
+    REQUIRE(r.start(info_of(1000)));
+    r.ramp(35'000);  // the first 30 s write works
+    REQUIRE(!r.f.append_sizes.empty());
+    const size_t committed = r.f.parts[1].size();
+    const size_t rs = record_size(Kind::steps, 2);
+    r.f.torn_writes = 3;
+    r.f.torn_bytes = 2 * rs + 7;  // two whole records and a part of the third
+    r.f.cuts_fail = cut_fails;
+    r.ramp(40'000);
+    CHECK(!r.s.active());
+    CHECK_EQ(r.f.last_info().end, RecEnd::error);
+    CHECK(!r.f.past_end);
+    if (!cut_fails) {
+      CHECK_EQ(r.f.parts[1].size(), committed);
+      CHECK_EQ(r.f.cuts, 1);
+      CHECK(ramp_part_ok(r.f, 1, 1000) > 0);
+    } else {
+      CHECK_EQ(r.f.parts[1].size(), committed + 2 * rs + 7);
+      CHECK(ramp_part_ok(r.f, 1, 1000, true) > 0);  // the 2 records are the true next ones
+    }
+    CHECK_EQ(r.f.scan(1).bad_records, 0u);
+  }
+}
+
+// A marker whose write was torn is overwritten by the next one: marks.bin stays aligned.
+TEST(a_torn_marker_write_is_overwritten_by_the_next_marker) {
+  Run r;
+  REQUIRE(r.start(info_of(1000)));
+  CHECK_EQ(r.s.note(r.f, "one", r.now), 200);
+  r.f.marker_torn = 1;
+  CHECK_EQ(r.s.note(r.f, "lost", r.now), 500);
+  CHECK_EQ(r.s.note(r.f, "two", r.now), 200);
+  CHECK_EQ(r.f.marks.size(), 2 * kMarkerSize);
+  REQUIRE(r.f.markers.size() == 2u);
+  CHECK_EQ(std::string(r.f.markers[1].text.data()), "two");
+  CHECK_EQ(r.s.markers(), 2u);
+}
+
+// ---- a clean reboot -------------------------------------------------------------------------------
+
+// 60 s steps, 20 s of readings, then OTA or Restart: the open step is written with its 100 reads,
+// info.json gets the part's 20 s, and after the boot part 2 starts at the boot; the time recorded
+// counts the 20 s once.
+TEST(a_reboot_flush_writes_the_open_step_and_the_resume_goes_on_with_part_2) {
+  Run r;
+  RecInfo i = info_of(60'000);
+  i.max_duration_ms = 60'000;
+  REQUIRE(r.start(i));
+  r.readings(20'000);
+  CHECK(r.f.append_sizes.empty());
+  r.s.flush_for_reboot(r.f, r.now);
+  REQUIRE(r.f.scan(1).records == 1u);
+  {
+    MemorySource src(r.f.parts[1].data(), r.f.parts[1].size());
+    RecReader rd;
+    REQUIRE(rd.open(src));
+    Record rec;
+    REQUIRE(rd.read(0, rec));
+    CHECK_EQ(rec.count, 100u);  // 20 s at 5 per s
+    CHECK_NEAR(rec.v[0].mean, 12.0f, 1e-6);
+    CHECK_NEAR(rec.v[1].min, 12.001f, 1e-6);
+  }
+  RecInfo stored = r.f.last_info();
+  CHECK(stored.recording);
+  CHECK_EQ(stored.parts[0].length_ms, 20'000);
+  CHECK(r.s.active());
+  CHECK_EQ(r.s.elapsed_ms(r.now), 20'000);
+  // Until the reboot nothing more is written, and nothing ends it but stop().
+  const size_t size1 = r.f.parts[1].size();
+  r.readings(3000);
+  CHECK_EQ(r.f.parts[1].size(), size1);
+  CHECK_EQ(r.s.elapsed_ms(r.now), 20'000);
+  CHECK(r.s.active());
+
+  // The boot after: what the recorder reads from the files and info.json.
+  const PartStats st1 = r.f.scan(1);
+  ClosedParts closed;
+  closed.bytes = size1;
+  closed.length_ms = st1.length_ms;  // 60 s: the step is a whole record
+  closed.elapsed_ms = part_ran_ms(stored.parts[0], st1.length_ms);
+  CHECK_EQ(closed.elapsed_ms, 20'000);
+  const int64_t prev_end = stored.parts[0].start_unix_ms + part_ran_ms(stored.parts[0], st1.length_ms);
+  Run b;
+  b.f = r.f;
+  b.now = 4000;
+  b.unix0 = r.unix0 + r.now + 30'000 - b.now;  // back 30 s after the flush, 3 s of it after the flush
+  PartHeader h;
+  REQUIRE(b.s.resume(b.f, stored, h, closed, b.now, b.unix0 + b.now, prev_end, true));
+  CHECK_EQ(b.s.info().part_count, 2);
+  CHECK_EQ(b.s.part().start_boot_ms, 4000);
+  CHECK_EQ(b.s.part().start_unix_ms, b.unix0 + 4000);
+  REQUIRE(!b.f.markers.empty());
+  CHECK(std::strstr(b.f.markers.back().text.data(), "was off for 33 s.") != nullptr);
+  CHECK_EQ(b.s.elapsed_ms(b.now), 20'000);
+  // The set 60 s: 20 s were recorded before the reboot, so part 2 ends after 40 s.
+  b.readings(39'800);
+  CHECK(b.s.active());
+  b.readings(400);
+  CHECK(!b.s.active());
+  CHECK_EQ(b.f.last_info().end, RecEnd::max_duration);
+  CHECK_EQ(b.f.last_info().parts[1].length_ms, 40'000);
+  CHECK_EQ(b.f.scan(2).records, 1u);  // one 60 s step, 40 s of it: 200 reads
+  CHECK_EQ(b.f.scan(1).records, 1u);  // part 1 as it was
+  CHECK_EQ(b.f.parts[1].size(), size1);
+}
+
+// ---- the maximum duration's clock ------------------------------------------------------------------
+
+// 60 s steps and a 60 s limit: it does not end at the first reading (the open step's length is
+// 60 s), and it ends at 60 s with the one step.
+TEST(the_maximum_duration_is_the_time_recorded_not_the_open_step) {
+  Run r;
+  RecInfo i = info_of(60'000);
+  i.max_duration_ms = 60'000;
+  REQUIRE(r.start(i));
+  r.readings(200);
+  CHECK(r.s.active());
+  r.readings(59'600);
+  CHECK(r.s.active());
+  CHECK_EQ(r.s.elapsed_ms(r.now), 59'800);
+  r.readings(200);
+  CHECK(!r.s.active());
+  CHECK_EQ(r.f.last_info().end, RecEnd::max_duration);
+  CHECK_EQ(std::string(r.f.last_info().end_text), "Stopped after the set 60 s.");
+  CHECK_EQ(r.f.scan(1).records, 1u);
+  CHECK_EQ(r.f.last_info().parts[0].length_ms, 60'000);
+}
+
+// The supply stops answering: the clock goes on, the recording ends at its limit with the silent
+// steps as gaps, also when the loop comes late.
+TEST(the_maximum_duration_ends_a_recording_whose_supply_is_silent) {
+  Run r;
+  RecInfo i = info_of(1000);
+  i.max_duration_ms = 20'000;
+  REQUIRE(r.start(i));
+  r.readings(5000);
+  r.readings(5000, false);  // readings without a fresh value
+  r.silence(5000);          // no readings at all
+  CHECK(r.s.active());
+  r.now += 30'000;          // the recorder task was held up: the next loop comes late
+  r.s.poll(r.f, r.now, r.unix0 + r.now);
+  CHECK(!r.s.active());
+  CHECK_EQ(r.f.last_info().end, RecEnd::max_duration);
+  const PartStats st = r.f.scan(1);
+  CHECK_EQ(st.records, 20u);  // up to the limit, not up to the late loop
+  CHECK_EQ(st.gaps, 1u);
+  CHECK_EQ(st.gap_ms, 14'000);  // steps 6 to 19: the fresh reading at 5 s opened step 5
+  CHECK_EQ(r.f.last_info().ended_unix_ms, r.unix0 + r.start_boot + 20'000);
+}
+
+// The set length was used up before a restart (it ended in the last moments): no new part.
+TEST(a_resume_with_the_maximum_duration_used_up_ends_without_a_part) {
+  RecInfo stored = info_of(1000);
+  stored.recording = true;
+  stored.max_duration_ms = 60'000;
+  stored.part_count = 1;
+  stored.parts[0].k = 1;
+  stored.parts[0].length_ms = 60'000;
+  ClosedParts closed;
+  closed.elapsed_ms = part_ran_ms(stored.parts[0], 61'000);
+  Run r;
+  PartHeader h;
+  CHECK(!r.s.resume(r.f, stored, h, closed, r.now, r.unix0 + r.now, 0, true));
+  CHECK(!r.s.active());
+  CHECK_EQ(r.f.last_info().part_count, 1);
+  CHECK(r.f.parts.find(2) == r.f.parts.end());
+  CHECK_EQ(r.f.last_info().end, RecEnd::max_duration);
+  CHECK_EQ(std::string(r.f.last_info().end_text), "Stopped after the set 60 s.");
+  CHECK(r.f.saw("recording_stopped"));
 }

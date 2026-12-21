@@ -49,6 +49,9 @@ another runs adds markers to the running one instead and says so (below).
 | `error` | a write failed 3 times in a row | "The recording stopped: writing to the flash failed (<reason>)." |
 | `parts` | a 16th restart would start part 17 | "Stopped after 16 restarts of the controller." |
 
+**The maximum duration** counts the time the controller was recording, whether the supply answered
+or not; the time between parts, while the controller was off or restarting, does not count.
+
 The 60 s after a session's end show the voltage settling with the output off. That matters for a
 battery's rest voltage.
 
@@ -75,9 +78,10 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   `/sdcard/rd/rec/`.
 - **Layout:** one directory per recording, `/data/rec/r<n>/`, holding:
   - `info.json`: name, channels, time step, source, state, end and part list. It is written
-    atomically (temporary file, then rename) at the start, at a rename, at a new part and at the
-    end. It is never written per sample.
-  - `p<k>.rec`: the data of part k, from 1 (format below). It is append-only.
+    atomically (temporary file, then rename) at the start, at a rename, at a new part, at a clean
+    reboot and at the end. It is never written per sample.
+  - `p<k>.rec`: the data of part k, from 1 (format below). It is append-only (a failed write is
+    the one exception: it is cut off and written again, "Writing" below).
   - `marks.bin`: the markers, append-only.
 - **Ids:** `r<n>`, counting up and never reused while the directory exists.
 - **At most 64 recordings.** Listing reads 64 small `info.json` files. More would make the list
@@ -115,6 +119,12 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   4 bytes, so with 4 KB blocks the data of blocks 1, 2, 3, 4 begins at 4,096, 8,188, 12,276 and
   16,368 bytes (`src/core/lfs_layout.h`). A write of the 30 s rule that reaches no such place is
   written whole.
+- **A failed write** is tried again 2 s later at the same place: every write goes to the end of
+  the last write that worked, and the file is cut back to there first. A write that broke off
+  half way, or whose `fsync` failed after all the data was written, therefore leaves no record
+  shifted or written twice. The third failure in a row ends the recording (`end: error`), and the
+  file is cut back the same way. Markers are written the same way, each at its own place in
+  `marks.bin`.
 - **Stacks:** the recorder task and the two download workers (`rec_dl`, `rec_js`) have their stacks
   in internal RAM, because they read or write the flash: while the flash is written its cache is
   off, and a task whose stack is in PSRAM cannot run then. The control worker (`rec_ctl`) never
@@ -129,7 +139,9 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   append. Writing every 5 s would erase a 4 KB block about 17,000 times a day. Writing in whole
   blocks, or at most every 30 s, keeps that below 3,000 a day, spread over the free blocks by
   LittleFS's wear levelling. The cost: a power cut loses at most the last 30 s. A clean reboot
-  (OTA, the Restart button) flushes first.
+  (OTA, the Restart button) flushes first, the open time step included: it is written with the
+  reads it has so far (its sample count says how many), and `info.json` gets the part's real
+  length (`parts[].length_ms`). After the boot the recording goes on as the next part.
 - **Each record carries a CRC-16.** A write torn by a power cut damages at most the records of the
   last write. A reader skips records whose CRC fails and counts them (`bad_records`). Their time
   steps show as gaps.
@@ -143,7 +155,8 @@ without anyone noticing.
 
 - The marker "The controller restarted." is added at the start of the new part, with the gap's
   length when the clock was set before and after the restart. Otherwise it says the length is not
-  known.
+  known. The gap starts where the old part ended: at the clean reboot's flush
+  (`parts[].length_ms`), or after a power cut at the end of its data.
 - A recording that belongs to a charge or a run goes on only if that session goes on after the
   reboot. Runs do not resume, so a run's recording ends with `end: session_ended` and the 60 s tail
   is recorded. A charge that resumes (`charging.md`) keeps its recording going.

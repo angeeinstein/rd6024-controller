@@ -437,7 +437,8 @@ Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold 
   parameter), `block_start(i, block_size)`, `next_block_start(size, block_size)`.
 - `rec_session.h`: `RecInfo` (info.json in memory), `RecFiles` (the file layer), `ClosedParts`,
   `RecSession` (`start`, `resume`, `add`, `poll`, `event_marker`, `note`, `session_ended`, `stop`,
-  `flush_now`, live `bytes/duration_ms/gaps/gap_ms/left_s`); `rec_bytes_per_s()`,
+  `flush_for_reboot`, live `bytes/duration_ms/elapsed_ms/gaps/gap_ms/left_s`); `part_ran_ms()`,
+  `rec_bytes_per_s()`,
   `rec_end_key()`/`parse_rec_end()`, `rec_source_key()`/`parse_rec_source()`. `RecWriter` counts its
   gaps as `scan_part()` does (`gap_runs()`, `gap_ms()`), so the running recording's statistics need
   no read-back.

@@ -30,14 +30,14 @@ change). The reader of record is [`tools/rec2csv.py`](../../tools/rec2csv.py).
  "source": "manual|charge|run", "source_name": null, "max_duration_s": null,
  "state": "recording|done", "end": null | "stopped" | "session_ended" | "full" | "max_duration" | "error" | "parts",
  "end_text": null, "ended_unix_ms": null,
- "parts": [{"k": 1, "start_unix_ms": 1766239380000, "start_boot_ms": 52000}],
+ "parts": [{"k": 1, "start_unix_ms": 1766239380000, "start_boot_ms": 52000, "length_ms": 3600000}],
  "dropped_readings": 0, "markers_dropped": 0}
 ```
 
 - `step_ms` is 0 for "every reading".
 - `dropped_readings`: readings lost because the recorder's ring was full, or late ones.
   `markers_dropped`: events after 1,000 markers, counted but not stored. Both are written with the
-  rest of the file (at the start, a new part and the end), so a running recording's counts on the
+  rest of the file (at the start, a new part, a clean reboot and the end), so a running recording's counts on the
   flash lag behind; the API shows the live ones.
 - A reader takes a missing field as its default (0, `null`).
 - `*_unix_ms` is 0 when the controller's clock was not set.
@@ -45,6 +45,10 @@ change). The reader of record is [`tools/rec2csv.py`](../../tools/rec2csv.py).
   seconds after a restart) gets its start here once the clock is known; its part header keeps 0.
   **When the part header's `start_unix_ms` is 0, this value wins**: readers place the part and
   give its rows a UTC time from it. When the header has a time, the header's is used.
+- `parts[].length_ms`: how long the part ran, in ms from its time 0, written when it ended in
+  order (the recording's end, a clean reboot, the 49.7-day change). Missing after a power cut;
+  the part file's length then stands in. A part closed by a clean reboot holds its last time step
+  as a whole record (with the reads it had), so its file's length can be up to one step longer.
 - The file is replaced as a whole (a temporary file, then a rename), never edited in place.
 
 ## `p<k>.rec`: header

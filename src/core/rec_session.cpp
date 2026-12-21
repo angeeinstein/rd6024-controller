@@ -77,7 +77,11 @@ void RecSession::begin_part(int64_t start_boot, int64_t start_unix) {
   header_.part = p.k;
   header_.start_boot_ms = p.start_boot_ms;
   header_.start_unix_ms = p.start_unix_ms;
+  p.length_ms = 0;
   part_bytes_ = 0;
+  tail_dirty_ = false;
+  part_end_ = -1;
+  parked_ = false;
 }
 
 bool RecSession::start(RecFiles& f, const RecInfo& info, const PartHeader& header, int64_t now_boot,
@@ -108,9 +112,11 @@ bool RecSession::start(RecFiles& f, const RecInfo& info, const PartHeader& heade
     return false;
   }
   closed_ = ClosedParts();
+  closed_elapsed_ = 0;
   markers_ = 0;
   tail_until_ = -1;
   failures_ = 0;
+  retry_at_ = 0;
   part_change_ = false;
   low_warned_ = false;
   full_ = false;
@@ -147,6 +153,18 @@ bool RecSession::start(RecFiles& f, const RecInfo& info, const PartHeader& heade
   return true;
 }
 
+void RecSession::end_at_resume(RecFiles& f, RecEnd end, const char* text, const char* what, int64_t now_unix) {
+  info_.recording = false;
+  info_.end = end;
+  copy_text(info_.end_text, sizeof info_.end_text, text);
+  info_.ended_unix_ms = now_unix > 0 ? now_unix : 0;
+  f.write_info(info_);
+  char ev[kRecTextSize];
+  TextBuf(ev, sizeof ev).s("Recording \"").s(info_.name).s("\" ").s(what);
+  f.event(0, "recording_stopped", ev);
+  active_ = false;
+}
+
 bool RecSession::resume(RecFiles& f, const RecInfo& stored, const PartHeader& header, const ClosedParts& closed,
                         int64_t now_boot, int64_t now_unix, int64_t prev_end_unix, bool session_alive) {
   info_ = stored;
@@ -158,9 +176,11 @@ bool RecSession::resume(RecFiles& f, const RecInfo& stored, const PartHeader& he
   header_.source = info_.source;
   set_text(header_.source_name, info_.source_name);
   closed_ = closed;
+  closed_elapsed_ = closed.elapsed_ms;
   markers_ = closed.markers;
   tail_until_ = -1;
   failures_ = 0;
+  retry_at_ = 0;
   part_change_ = false;
   low_warned_ = false;
   full_ = false;
@@ -175,16 +195,17 @@ bool RecSession::resume(RecFiles& f, const RecInfo& stored, const PartHeader& he
   }
   if (info_.part_count >= kMaxParts) {
     // A 16th restart would start part 17: a boot loop must not fill the flash with tiny parts.
-    info_.recording = false;
-    info_.end = RecEnd::parts;
-    copy_text(info_.end_text, sizeof info_.end_text, "Stopped after 16 restarts of the controller.");
-    info_.ended_unix_ms = now_unix > 0 ? now_unix : 0;
-    f.write_info(info_);
+    end_at_resume(f, RecEnd::parts, "Stopped after 16 restarts of the controller.",
+                  "stopped after 16 restarts of the controller.", now_unix);
+    return false;
+  }
+  if (info_.max_duration_ms > 0 && closed_elapsed_ >= info_.max_duration_ms) {
+    // The set length was used up before the restart (it ended in the last moments): no new part.
     char text[kRecTextSize];
-    TextBuf e(text, sizeof text);
-    e.s("Recording \"").s(info_.name).s("\" stopped after 16 restarts of the controller.");
-    f.event(0, "recording_stopped", text);
-    active_ = false;
+    TextBuf(text, sizeof text).s("Stopped after the set ").dur_ms(info_.max_duration_ms).s(".");
+    char what[kRecTextSize];
+    TextBuf(what, sizeof what).s("stopped after the set ").dur_ms(info_.max_duration_ms).s(".");
+    end_at_resume(f, RecEnd::max_duration, text, what, now_unix);
     return false;
   }
   begin_part(now_boot, now_unix);
@@ -238,9 +259,13 @@ bool RecSession::write_some(RecFiles& f, int64_t now_boot, size_t n) {
     full_ = true;  // a clean stop at the next poll, never an error
     return false;
   }
-  if (!f.append_part(info_, part().k, w_.data(), n)) {
+  // At the committed length: a retry overwrites what a failed write left (a part of it, or all of
+  // it when only the fsync failed) instead of appending after it.
+  if (!f.write_part(info_, part().k, part_bytes_, w_.data(), n)) {
+    tail_dirty_ = true;
     retry_at_ = now_boot + kRetryMs;
     if (++failures_ >= kMaxWriteFailures) {
+      cut_tail(f);
       char text[kRecTextSize];
       TextBuf(text, sizeof text).s("The recording stopped: writing to the flash failed (").s(f.last_error()).s(").");
       active_ = false;  // stop() writes nothing more
@@ -256,17 +281,42 @@ bool RecSession::write_some(RecFiles& f, int64_t now_boot, size_t n) {
     return false;
   }
   failures_ = 0;
+  tail_dirty_ = false;  // the write cut the file to the committed length first
   part_bytes_ += n;
   w_.consume(n);
   return true;
 }
 
-bool RecSession::write_pending(RecFiles& f, int64_t now_boot, bool all) {
+void RecSession::cut_tail(RecFiles& f) {
+  // What a failed write left after the committed length is a prefix of the bytes that were pending
+  // then (the buffer only grows until a write works), each at its own place: a whole record there
+  // is the true record of its step, never a repeat or a shifted one, and a cut-off one is ignored
+  // by readers. Cutting it keeps the file to what the session counted; when the cut fails too,
+  // what stays is still correct.
+  if (tail_dirty_ && f.write_part(info_, part().k, part_bytes_, nullptr, 0)) tail_dirty_ = false;
+}
+
+bool RecSession::close_part(RecFiles& f, int64_t end_ms, int64_t now_boot) {
+  for (int guard = 0; guard < 4096 && active_; ++guard) {
+    const FlushChunk c = w_.flush(true, end_ms);
+    if (c.size > 0) {
+      retry_at_ = 0;
+      if (!write_some(f, now_boot, c.size)) {
+        if (full_ || !active_) return false;  // full: what did not fit is not written; error: ended
+        continue;                              // a failed write: try again (up to the third failure)
+      }
+    }
+    if (c.done && w_.pending() == 0) return true;
+  }
+  return false;
+}
+
+bool RecSession::write_pending(RecFiles& f, int64_t now_boot) {
   for (int guard = 0; guard < 64 && active_; ++guard) {
     if (w_.pending() == 0) return true;
-    if (!all && !w_.should_flush(now_boot)) return true;
+    if (!w_.should_flush(now_boot)) return true;
     // Cut where LittleFS's next block begins: the next append then has no partly written block to copy.
-    const size_t n = all ? w_.pending() : w_.block_aligned(part_bytes_);
+    const size_t n = w_.block_aligned(part_bytes_);
     if (!write_some(f, now_boot, n)) return false;
   }
   return true;
@@ -292,18 +342,23 @@ bool RecSession::finish_part_change(RecFiles& f, int64_t now_boot, int64_t now_u
   if (w_.pending() > 0) return false;
   part_change_ = false;
   const int64_t t_ms = part_change_t_;
+  if (info_.part_count >= kMaxParts) {
+    // Before the part is counted as closed: the end's statistics count it once, as the current one.
+    stop(f, RecEnd::parts, "Stopped after 16 parts.", now_boot, now_unix);
+    return false;
+  }
   closed_.bytes += part_bytes_;
   closed_.length_ms += w_.length_ms();
   closed_.gaps += w_.gap_runs();
   closed_.gap_ms += w_.gap_ms();
-  if (info_.part_count >= kMaxParts) {
-    stop(f, RecEnd::parts, "Stopped after 16 parts.", now_boot, now_unix);
-    return false;
-  }
+  // The old part ran up to the new part's time 0 (the first reading that did not fit).
+  info_.parts[info_.part_count - 1].length_ms = t_ms - part().start_boot_ms;
+  closed_elapsed_ += info_.parts[info_.part_count - 1].length_ms;
   const PartHeader next = RecWriter::next_part_header(header_, t_ms);
   info_.parts[info_.part_count].k = static_cast<uint16_t>(info_.part_count + 1);
   info_.parts[info_.part_count].start_boot_ms = next.start_boot_ms;
   info_.parts[info_.part_count].start_unix_ms = next.start_unix_ms;
+  info_.parts[info_.part_count].length_ms = 0;
   info_.part_count++;
   header_ = next;
   uint8_t hdr[kHeaderSize];
@@ -314,6 +369,7 @@ bool RecSession::finish_part_change(RecFiles& f, int64_t now_boot, int64_t now_u
     return false;
   }
   part_bytes_ = kHeaderSize;
+  tail_dirty_ = false;
   put_marker(f, static_cast<uint8_t>(MarkerKind::event), 0, "recording_part",
              "A new part started after 49 days (the time field's limit).", t_ms);
   return true;
@@ -321,7 +377,12 @@ bool RecSession::finish_part_change(RecFiles& f, int64_t now_boot, int64_t now_u
 
 void RecSession::add(RecFiles& f, int64_t t_ms, const float* values, const bool* fresh, int64_t now_boot,
                      int64_t now_unix) {
-  if (!active_) return;
+  if (!active_ || parked_) return;
+  if (past_limit(t_ms)) {
+    // A reading at or after the set length is not part of the recording: it ends at the limit.
+    stop_at_limit(f, now_boot, now_unix);
+    return;
+  }
   if (part_change_ && !finish_part_change(f, now_boot, now_unix)) {
     // The part at the 49.7-day limit could not be closed yet (a failed write): this reading has no
     // part to go to. Counted, never silently lost; poll() tries again.
@@ -350,26 +411,24 @@ void RecSession::add(RecFiles& f, int64_t t_ms, const float* values, const bool*
     if (r == AddResult::dropped_old) ++info_.dropped_readings;
     break;
   }
-  if (active_) write_pending(f, now_boot, false);
+  if (active_) write_pending(f, now_boot);
 }
 
 void RecSession::poll(RecFiles& f, int64_t now_boot, int64_t now_unix) {
-  if (!active_) return;
+  if (!active_ || parked_) return;
   if (part_change_) finish_part_change(f, now_boot, now_unix);  // a failed change at the 49.7-day limit
   if (!active_) return;
-  write_pending(f, now_boot, false);
+  write_pending(f, now_boot);
   if (!active_) return;
   if (full_) {
     char text[kRecTextSize];
-    TextBuf(text, sizeof text).s("The flash is full: the recording stopped at ").dur_ms(duration_ms())
+    TextBuf(text, sizeof text).s("The flash is full: the recording stopped at ").dur_ms(elapsed_ms(now_boot))
         .s(". Delete old recordings to make room.");
     stop(f, RecEnd::full, text, now_boot, now_unix);
     return;
   }
-  if (info_.max_duration_ms > 0 && duration_ms() >= info_.max_duration_ms) {
-    char text[kRecTextSize];
-    TextBuf(text, sizeof text).s("Stopped after the set ").dur_ms(info_.max_duration_ms).s(".");
-    stop(f, RecEnd::max_duration, text, now_boot, now_unix);
+  if (past_limit(now_boot)) {  // also while the supply does not answer: the clock goes on
+    stop_at_limit(f, now_boot, now_unix);
     return;
   }
   if (tail_until_ >= 0 && now_boot >= tail_until_) {
@@ -391,10 +450,35 @@ void RecSession::poll(RecFiles& f, int64_t now_boot, int64_t now_unix) {
   }
 }
 
-void RecSession::flush_now(RecFiles& f, int64_t now_boot) {
-  if (!active_) return;
-  retry_at_ = 0;
-  write_pending(f, now_boot, true);
+bool RecSession::past_limit(int64_t t_boot) const {
+  return info_.max_duration_ms > 0 && elapsed_ms(t_boot) >= info_.max_duration_ms;
+}
+
+void RecSession::stop_at_limit(RecFiles& f, int64_t now_boot, int64_t now_unix) {
+  // It ends at the limit itself, not at this moment (a loop may come late): the steps up to the
+  // limit are closed, none after it.
+  int64_t at = part().start_boot_ms + (info_.max_duration_ms - closed_elapsed_);
+  if (at > now_boot) at = now_boot;
+  if (at < part().start_boot_ms) at = part().start_boot_ms;
+  char text[kRecTextSize];
+  TextBuf(text, sizeof text).s("Stopped after the set ").dur_ms(info_.max_duration_ms).s(".");
+  stop(f, RecEnd::max_duration, text, at, now_unix > 0 ? now_unix - (now_boot - at) : 0);
+}
+
+void RecSession::flush_for_reboot(RecFiles& f, int64_t now_boot) {
+  if (!active_ || parked_) return;
+  // The part ends now (or where a 49.7-day change that waits for a write put its end): the open
+  // step as it is, the steps without a reading up to then as gaps. After the boot the recording
+  // goes on as the next part, which starts then; nothing of this part is carried over.
+  const int64_t end = part_change_ ? part_change_t_ : now_boot;
+  part_change_ = false;
+  close_part(f, end, now_boot);
+  if (!active_) return;  // ended by the write failure itself (end error)
+  cut_tail(f);           // full: what did not fit is not written, and the resume finds it full
+  parked_ = true;
+  part_end_ = end;
+  info_.parts[info_.part_count - 1].length_ms = end > part().start_boot_ms ? end - part().start_boot_ms : 0;
+  f.write_info(info_);  // the length for the resume: the "off for" time and the maximum duration
 }
 
 void RecSession::session_ended(int64_t now_boot) {
@@ -403,19 +487,16 @@ void RecSession::session_ended(int64_t now_boot) {
 
 void RecSession::stop(RecFiles& f, RecEnd end, const char* text, int64_t now_boot, int64_t now_unix) {
   if (!active_) return;
-  // The rest of the part: the open step, and the steps up to now as gaps, in batches.
-  for (int guard = 0; guard < 4096 && active_; ++guard) {
-    const FlushChunk c = w_.flush(true, now_boot);
-    if (c.size > 0) {
-      retry_at_ = 0;
-      if (!write_some(f, now_boot, c.size)) {
-        if (full_ || !active_) break;  // full: what did not fit is not written; error: ended
-        continue;                       // a failed write: try again (up to the third failure)
-      }
-    }
-    if (c.done && w_.pending() == 0) break;
-  }
+  // The rest of the part: the open step, and the steps up to now as gaps, in batches. After a
+  // reboot's flush the part is closed already: nothing more is written.
+  if (!parked_) close_part(f, now_boot, now_boot);
   if (!active_ && info_.end == RecEnd::error) return;  // ended by the write failure itself
+  cut_tail(f);
+  if (!parked_) {
+    part_end_ = now_boot;
+    info_.parts[info_.part_count - 1].length_ms =
+        now_boot > part().start_boot_ms ? now_boot - part().start_boot_ms : 0;
+  }
   active_ = false;
   info_.recording = false;
   info_.end = end;
@@ -453,7 +534,8 @@ int RecSession::put_marker(RecFiles& f, uint8_t kind, uint8_t level, const char*
   set_text(m.text, text != nullptr ? text : "");
   uint8_t rec[kMarkerSize];
   encode_marker(m, rec);
-  if (!f.append_marker(info_, rec)) return 500;
+  // At its number: a marker whose write failed (and may have left bytes) is overwritten by the next.
+  if (!f.write_marker(info_, markers_, rec)) return 500;
   ++markers_;
   return 0;
 }
@@ -485,6 +567,13 @@ int RecSession::note(RecFiles& f, const char* text, int64_t now_boot) {
 uint64_t RecSession::bytes() const { return closed_.bytes + part_bytes_ + w_.pending(); }
 
 int64_t RecSession::duration_ms() const { return closed_.length_ms + w_.length_ms(); }
+
+int64_t RecSession::elapsed_ms(int64_t now_boot) const {
+  if (info_.part_count == 0) return closed_elapsed_;
+  const int64_t end = part_end_ >= 0 && part_end_ < now_boot ? part_end_ : now_boot;
+  const int64_t d = end - part().start_boot_ms;
+  return closed_elapsed_ + (d > 0 ? d : 0);
+}
 
 int64_t RecSession::left_s(int64_t free_bytes) const {
   const double rate = rec_bytes_per_s(info_);

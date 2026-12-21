@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <fcntl.h>
 #include <new>
 #include <optional>
 #include <sys/stat.h>
@@ -287,6 +288,53 @@ bool write_file(const char *path, const char *mode, const void *data, size_t n, 
     return ok;
 }
 
+// Writes n bytes at offset and syncs; the file is exactly offset + n bytes afterwards (RecFiles::
+// write_part): what lies after offset, the rest of a write that failed, is cut off first. An offset
+// past the end is refused (EIO): LittleFS would fill the hole with zeros. At the end of the file,
+// the normal case, this is an append: the same blocks as "ab", no rewrite in the middle. n = 0 only
+// cuts. *grown: the change of the file's size when it worked. One LittleFS commit (the fsync).
+bool write_at(const char *path, uint64_t offset, const void *data, size_t n, int *err, int64_t *grown) {
+    const int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        *err = errno;
+        return false;
+    }
+    struct stat st = {};
+    bool ok = fstat(fd, &st) == 0;
+    if (ok && static_cast<uint64_t>(st.st_size) < offset) {
+        errno = EIO;
+        ok = false;
+    }
+    if (ok && static_cast<uint64_t>(st.st_size) > offset) {
+        ok = ftruncate(fd, static_cast<off_t>(offset)) == 0;
+    }
+    ok = ok && lseek(fd, static_cast<off_t>(offset), SEEK_SET) == static_cast<off_t>(offset);
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    for (size_t done = 0; ok && done < n;) {
+        const ssize_t w = write(fd, p + done, n - done);
+        if (w <= 0) {
+            if (w == 0) {
+                errno = EIO;
+            }
+            ok = false;
+        } else {
+            done += static_cast<size_t>(w);
+        }
+    }
+    ok = ok && fsync(fd) == 0;
+    if (!ok) {
+        *err = errno;
+    }
+    if (close(fd) != 0 && ok) {
+        *err = errno;
+        ok = false;
+    }
+    if (ok) {
+        *grown = static_cast<int64_t>(offset + n) - static_cast<int64_t>(st.st_size);
+    }
+    return ok;
+}
+
 cJSON *info_json(const RecInfo &i) {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "format", 1);
@@ -325,6 +373,9 @@ cJSON *info_json(const RecInfo &i) {
         cJSON_AddNumberToObject(p, "k", i.parts[k].k);
         cJSON_AddNumberToObject(p, "start_unix_ms", static_cast<double>(i.parts[k].start_unix_ms));
         cJSON_AddNumberToObject(p, "start_boot_ms", static_cast<double>(i.parts[k].start_boot_ms));
+        if (i.parts[k].length_ms > 0) {
+            cJSON_AddNumberToObject(p, "length_ms", static_cast<double>(i.parts[k].length_ms));
+        }
         cJSON_AddItemToArray(parts, p);
     }
     cJSON_AddNumberToObject(o, "dropped_readings", i.dropped_readings);
@@ -392,6 +443,10 @@ bool info_from_json(const cJSON *o, RecInfo &i) {
         p.k = static_cast<uint16_t>(num_i64(c, "k"));
         p.start_unix_ms = num_i64(c, "start_unix_ms");
         p.start_boot_ms = num_i64(c, "start_boot_ms");
+        p.length_ms = num_i64(c, "length_ms");
+        if (p.length_ms < 0) {
+            p.length_ms = 0;
+        }
     }
     i.dropped_readings = static_cast<uint32_t>(num_i64(o, "dropped_readings"));
     i.markers_dropped = static_cast<uint32_t>(num_i64(o, "markers_dropped"));
@@ -430,12 +485,13 @@ class FsFiles final : public RecFiles {
         part_path(info.id, k, path, sizeof(path));
         return write_file(path, "wb", header, kHeaderSize, &err_);
     }
-    bool append_part(const RecInfo &info, uint16_t k, const uint8_t *data, size_t n) override {
+    bool write_part(const RecInfo &info, uint16_t k, uint64_t offset, const uint8_t *data, size_t n) override {
         char path[64];
         part_path(info.id, k, path, sizeof(path));
-        const bool ok = write_file(path, "ab", data, n, &err_);
+        int64_t grown = 0;
+        const bool ok = write_at(path, offset, data, n, &err_, &grown);
         if (ok) {
-            g_fs_used.fetch_add(static_cast<int64_t>(n)); // until the next measurement
+            g_fs_used.fetch_add(grown); // until the next measurement
         }
         return ok;
     }
@@ -444,10 +500,23 @@ class FsFiles final : public RecFiles {
         part_path(info.id, k, path, sizeof(path));
         return file_size(path);
     }
-    bool append_marker(const RecInfo &info, const uint8_t *rec) override {
+    bool write_marker(const RecInfo &info, uint32_t index, const uint8_t *rec) override {
         char path[64];
         marks_path(info.id, path, sizeof(path));
-        return write_file(path, "ab", rec, kMarkerSize, &err_);
+        if (index == 0 && file_size(path) == 0) {
+            // The first marker: marks.bin may not exist yet (open() without O_CREAT needs it).
+            const bool ok = write_file(path, "wb", rec, kMarkerSize, &err_);
+            if (ok) {
+                g_fs_used.fetch_add(static_cast<int64_t>(kMarkerSize));
+            }
+            return ok;
+        }
+        int64_t grown = 0;
+        const bool ok = write_at(path, static_cast<uint64_t>(index) * kMarkerSize, rec, kMarkerSize, &err_, &grown);
+        if (ok) {
+            g_fs_used.fetch_add(grown);
+        }
+        return ok;
     }
     // Unknown (not measured yet): no limit, so a recording never ends "full" for lack of a number.
     int64_t free_for_recordings() override { return space_known() ? ::free_for_recordings() : INT64_MAX / 4; }
@@ -825,7 +894,7 @@ void publish_status() {
         snprintf(s.id, sizeof(s.id), "%s", i.id);
         snprintf(s.name, sizeof(s.name), "%s", i.name);
         s.source = static_cast<int>(i.source);
-        s.elapsed_s = static_cast<double>(g_session->duration_ms()) / 1000.0;
+        s.elapsed_s = static_cast<double>(g_session->elapsed_ms(now_ms())) / 1000.0; // the time recorded
         s.bytes = g_session->bytes();
         s.left_s = space_known() ? g_session->left_s(free_for_recordings()) : -1;
         s.step_s = static_cast<double>(i.step_ms) / 1000.0;
@@ -1137,13 +1206,17 @@ void do_marker_at(Cmd &c) {
     set_text(mk.text, c.text);
     uint8_t rec[kMarkerSize];
     encode_marker(mk, rec);
+    // After the last whole marker: a torn one at the end (a power cut) is overwritten, never
+    // followed, so marks.bin stays in steps of kMarkerSize.
     int e = 0;
-    if (!write_file(path, "ab", rec, sizeof(rec), &e)) {
+    const uint64_t at = file_size(path) / kMarkerSize * kMarkerSize;
+    int64_t grown = 0;
+    if (!(at == 0 ? write_file(path, "wb", rec, sizeof(rec), &e) : write_at(path, at, rec, sizeof(rec), &e, &grown))) {
         c.status = 500;
         snprintf(c.err, sizeof(c.err), "The note could not be written to the flash.");
         return;
     }
-    g_fs_used.fetch_add(static_cast<int64_t>(kMarkerSize));
+    g_fs_used.fetch_add(at == 0 ? static_cast<int64_t>(kMarkerSize) : grown);
     RecLock lock;
     if (Meta *found = find_locked(c.id)) {
         found->markers++;
@@ -1196,13 +1269,16 @@ void resume_at_boot() {
     for (size_t p = 0; p < m->info.part_count; p++) {
         closed.bytes += m->part_bytes[p];
         closed.length_ms += m->part_len_ms[p];
+        // The time each part ran: info.json's length after a clean end or reboot, else the file's.
+        closed.elapsed_ms += part_ran_ms(m->info.parts[p], m->part_len_ms[p]);
     }
     closed.gaps = m->gaps;
     closed.gap_ms = m->gap_ms;
     closed.bad_records = m->bad;
     closed.markers = m->markers;
     const RecPart &last = m->info.parts[m->info.part_count - 1];
-    const int64_t prev_end = last.start_unix_ms > 0 ? last.start_unix_ms + m->part_len_ms[m->info.part_count - 1] : 0;
+    const int64_t prev_end =
+        last.start_unix_ms > 0 ? last.start_unix_ms + part_ran_ms(last, m->part_len_ms[m->info.part_count - 1]) : 0;
     bool alive = true;
     if (m->info.source == Source::run) {
         alive = false; // runs never resume
@@ -1521,7 +1597,7 @@ void run_one(Cmd &c) {
         case CmdKind::remove: do_remove(c); break;
         case CmdKind::marker_at: do_marker_at(c); break;
         case CmdKind::flush_reboot:
-            g_session->flush_now(g_files, now_ms());
+            g_session->flush_for_reboot(g_files, now_ms()); // the open time step too
             {
                 RecLock lock;
                 g_st->lh.close_all();

@@ -594,6 +594,8 @@ minimum of the minima, the maximum of the maxima, and the mean weighted by the s
 
 **`state.recording`** is in the WS state and in `/api/status`: `null`, or
 `{"id", "name", "source", "elapsed_s", "bytes", "left_s", "step_s"}` while one is running.
+`elapsed_s` is the time recorded, the clock of `max_duration_s`: restarts do not count, a supply
+that does not answer does.
 
 **Recording with a session:**
 - `<charge request>` `options.record` is `false`, `null` (the default: on, `recording.md`) or

@@ -9,18 +9,26 @@
 //   s.resume(files, stored, header, closed, now_boot, now_unix, prev_end_unix, session_alive)
 //   per status read:  s.add(files, t, values, fresh, now_boot, now_unix)
 //   every loop:       s.poll(files, now_boot, now_unix)      // flush rule, space, limits, tail
-//   s.event_marker(...), s.note(...), s.session_ended(now), s.stop(...), s.flush_now(...)
+//   s.event_marker(...), s.note(...), s.session_ended(now), s.stop(...), s.flush_for_reboot(...)
 //
 // - Writes: on RecWriter::should_flush (4 KB pending or 30 s), cut where LittleFS's next block of
 //   the part file begins (block_aligned, lfs_layout.h), each followed by the file layer's fsync. A
 //   failed write is tried again after kRetryMs; the third failure in a row ends the recording (end
 //   error). At the 49.7-day part change too: the change waits for the write, and the readings
 //   meanwhile are counted in dropped_readings.
+// - Every write goes to the committed length: the header and the writes that returned true. A
+//   failed write may have left part or all of its bytes behind (a torn write, or a failed fsync
+//   after a complete one); the retry writes at the same place and cuts what lies after it, so a
+//   record is never shifted or written twice. At an end with what a failed write left still
+//   behind the committed length, the file is cut back to it (cut_tail).
+// - Clock: the maximum duration counts the time recorded (elapsed_ms: the closed parts' running
+//   time and now less this part's start), not the records' length, which runs a step ahead and
+//   stands still while the supply does not answer.
 // - Space: a write needs free_for_recordings() >= its size + kFullMarginBytes, else the recording
 //   ends cleanly (end full). The low-space event comes once, when less than 10 minutes, or less than
 //   5 % of the recording's own size, remain at the current rate.
-// - info.json (RecFiles::write_info) is written at the start, at a new part and at the end; never
-//   per sample.
+// - info.json (RecFiles::write_info) is written at the start, at a new part, at a clean reboot
+//   (flush_for_reboot) and at the end; never per sample.
 //
 // Pure: no clock reads (times are passed in), no heap, no I/O of its own. Not thread-safe.
 #pragma once
@@ -57,7 +65,16 @@ struct RecPart {
   uint16_t k = 0;
   int64_t start_unix_ms = 0;  // 0 = clock not set
   int64_t start_boot_ms = 0;
+  // How long the part ran, ms from its time 0, set when it ended in order: the recording's end, a
+  // clean reboot, the 49.7-day change. 0 = not known (a power cut): its file's length stands in.
+  int64_t length_ms = 0;
 };
+
+// How long a closed part ran: its length_ms when known, else its file's length (records x step,
+// or the last reading's time). For ClosedParts::elapsed_ms and the "off for" time after a restart.
+inline int64_t part_ran_ms(const RecPart& p, int64_t file_length_ms) {
+  return p.length_ms > 0 ? p.length_ms : file_length_ms;
+}
 
 // info.json (recording-format.md), in memory. The firmware writes and reads it as JSON.
 struct RecInfo {
@@ -91,10 +108,17 @@ class RecFiles {
   virtual bool write_info(const RecInfo& info) = 0;  // atomically
   // A new part file holding the 512 header bytes (replacing one of that name).
   virtual bool create_part(const RecInfo& info, uint16_t k, const uint8_t* header) = 0;
-  // Appends to part k, then syncs. False on any error (nothing or part of it may be written).
-  virtual bool append_part(const RecInfo& info, uint16_t k, const uint8_t* data, size_t n) = 0;
+  // Writes n bytes at offset into part k, then syncs; afterwards the file is exactly offset + n
+  // bytes: what lay after offset (the rest of a write that failed) is cut off first. offset is the
+  // session's committed length: the file's end, unless a write failed, so this is an append in
+  // the normal case (no rewrite in the middle of the file). An offset past the file's end is
+  // refused. n = 0 only cuts the file to offset. False on any error: the file then holds its first
+  // offset bytes as they were, and after them nothing, a part, or all of data.
+  virtual bool write_part(const RecInfo& info, uint16_t k, uint64_t offset, const uint8_t* data, size_t n) = 0;
   virtual uint64_t part_bytes(const RecInfo& info, uint16_t k) = 0;  // the file's size
-  virtual bool append_marker(const RecInfo& info, const uint8_t* rec) = 0;  // kMarkerSize bytes, synced
+  // Marker number `index` (from 0) at index x kMarkerSize in marks.bin, as write_part: what lies
+  // after it is cut off, then synced. A retry after a failed write takes the same place.
+  virtual bool write_marker(const RecInfo& info, uint32_t index, const uint8_t* rec) = 0;
   // The flash's free space minus the reserve (may be negative).
   virtual int64_t free_for_recordings() = 0;
   virtual void event(uint8_t level, const char* name, const char* text) = 0;  // 0 info, 1 warning, 2 alarm
@@ -107,7 +131,8 @@ class RecFiles {
 // What is known of the parts before this boot (resume): summed over their files.
 struct ClosedParts {
   uint64_t bytes = 0;
-  int64_t length_ms = 0;
+  int64_t length_ms = 0;   // the files' lengths (the recorded data)
+  int64_t elapsed_ms = 0;  // the time the parts ran: part_ran_ms() summed (the maximum duration)
   uint64_t gaps = 0;
   int64_t gap_ms = 0;
   uint64_t bad_records = 0;
@@ -152,8 +177,12 @@ class RecSession {
 
   // Ends it: the rest written, info.json done, the event. No-op when not active.
   void stop(RecFiles& f, RecEnd end, const char* text, int64_t now_boot, int64_t now_unix);
-  // A clean reboot: everything pending written now (the part stays open).
-  void flush_now(RecFiles& f, int64_t now_boot);
+  // A clean reboot (OTA, Restart): closes the part now. The open time step is written as it is
+  // (its sample count says how many reads it holds), then everything pending, and info.json gets
+  // the part's length (RecPart::length_ms) for the resume after the boot. The recording stays
+  // "recording": after the boot it goes on as the next part. Until then readings are ignored and
+  // poll() does nothing; stop() still ends it.
+  void flush_for_reboot(RecFiles& f, int64_t now_boot);
 
   bool active() const { return active_; }
   const RecInfo& info() const { return info_; }
@@ -161,7 +190,11 @@ class RecSession {
 
   // Live statistics (closed parts + this part, the bytes pending included).
   uint64_t bytes() const;
-  int64_t duration_ms() const;
+  int64_t duration_ms() const;  // the records' length (kind 2: the open step counts whole)
+  // The time recorded: the closed parts' running time and this part's from its start to now (or to
+  // its end: stop, a reboot's flush). The time between parts (the controller off or restarting)
+  // does not count. The maximum duration is measured on this.
+  int64_t elapsed_ms(int64_t now_boot) const;
   uint64_t gaps() const { return closed_.gaps + w_.gap_runs(); }
   int64_t gap_ms() const { return closed_.gap_ms + w_.gap_ms(); }
   uint64_t bad_records() const { return closed_.bad_records; }
@@ -181,7 +214,17 @@ class RecSession {
  private:
   void begin_part(int64_t start_boot, int64_t start_unix);
   bool write_some(RecFiles& f, int64_t now_boot, size_t n);
-  bool write_pending(RecFiles& f, int64_t now_boot, bool all);
+  // Closes the part's records up to end_ms and writes them; a failed write is tried again at once
+  // up to the failure limit. True when all of it is written.
+  bool close_part(RecFiles& f, int64_t end_ms, int64_t now_boot);
+  // Cuts the part file back to the committed length when a failed write left bytes after it.
+  void cut_tail(RecFiles& f);
+  // The maximum duration: reached at t (ms since boot)? Then it ends at the limit itself.
+  bool past_limit(int64_t t_boot) const;
+  void stop_at_limit(RecFiles& f, int64_t now_boot, int64_t now_unix);
+  // resume() that does not start a part (16 parts, or the maximum duration already used up).
+  void end_at_resume(RecFiles& f, RecEnd end, const char* text, const char* what, int64_t now_unix);
+  bool write_pending(RecFiles& f, int64_t now_boot);
   // The 49.7-day limit (kind 1): close the part, then the next one starts at t_ms. A failed write
   // keeps the change pending (part_change_); add() and poll() finish it, add() counts the readings
   // that come meanwhile in dropped_readings.
@@ -195,7 +238,11 @@ class RecSession {
   PartHeader header_;
   ClosedParts closed_;
   bool active_ = false;
-  uint64_t part_bytes_ = 0;    // the current part file's size
+  uint64_t part_bytes_ = 0;    // the committed length of the current part file
+  bool tail_dirty_ = false;    // a failed write may have left bytes after part_bytes_
+  int64_t closed_elapsed_ = 0; // the closed parts' running time (elapsed_ms)
+  int64_t part_end_ = -1;      // ms since boot when this part was closed (stop, reboot); -1 open
+  bool parked_ = false;        // flush_for_reboot closed the part: waiting for the reboot
   uint32_t markers_ = 0;
   int64_t tail_until_ = -1;
   int failures_ = 0;
