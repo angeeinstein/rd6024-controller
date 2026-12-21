@@ -548,9 +548,9 @@ void RecSession::fill_part_clock(int64_t offset_ms, RecFiles& f) {
   f.write_info(info_);
 }
 
-void RecSession::event_marker(RecFiles& f, uint8_t level, const char* name, const char* text, int64_t now_boot) {
+void RecSession::event_marker(RecFiles& f, uint8_t level, const char* name, const char* text, int64_t event_boot) {
   if (!active_) return;
-  if (markers_ >= kMaxMarkers || put_marker(f, static_cast<uint8_t>(MarkerKind::event), level, name, text, now_boot) != 0)
+  if (markers_ >= kMaxMarkers || put_marker(f, static_cast<uint8_t>(MarkerKind::event), level, name, text, event_boot) != 0)
     ++info_.markers_dropped;
 }
 

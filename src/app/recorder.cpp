@@ -1696,8 +1696,10 @@ void recorder_task(void *arg) {
                     if (ev[k].id <= skip && strcmp(ev[k].name.data(), "recording_resumed") == 0) {
                         continue; // resume() wrote this one itself
                     }
+                    // at the event's own time (the same boot clock), not when the recorder drains
+                    // it: a busy recorder must not shift STOP or a phase change off its readings
                     g_session->event_marker(g_files, static_cast<uint8_t>(ev[k].level), ev[k].name.data(),
-                                            ev[k].text.data(), now_ms());
+                                            ev[k].text.data(), ev[k].t_ms);
                 }
                 if (n < 4) {
                     break;

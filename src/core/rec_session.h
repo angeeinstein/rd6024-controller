@@ -164,8 +164,10 @@ class RecSession {
   // Every loop: the flush rule, the space rule, the maximum duration, the tail.
   void poll(RecFiles& f, int64_t now_boot, int64_t now_unix);
 
-  // An event raised while recording: a marker (counted and dropped after kMaxMarkers).
-  void event_marker(RecFiles& f, uint8_t level, const char* name, const char* text, int64_t now_boot);
+  // An event raised while recording: a marker (counted and dropped after kMaxMarkers), placed at
+  // event_boot, the event's own time on the boot clock (not when the recorder got to it). An event
+  // from before the part started is placed at the part's start.
+  void event_marker(RecFiles& f, uint8_t level, const char* name, const char* text, int64_t event_boot);
   // A note now: 200, 409 (1,000 markers), 422 (empty or longer than kMarkerTextSize bytes), 507
   // (no space: markers keep the space rule too), 500 (the write failed). An event without space
   // counts toward markers_dropped.

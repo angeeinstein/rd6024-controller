@@ -782,3 +782,18 @@ TEST(a_resume_with_the_maximum_duration_used_up_ends_without_a_part) {
   CHECK_EQ(std::string(r.f.last_info().end_text), "Stopped after the set 60 s.");
   CHECK(r.f.saw("recording_stopped"));
 }
+
+TEST(an_event_marker_keeps_the_events_own_time) {
+  // A recorder that drains its events late must not move them: the marker is placed at the event's
+  // own time on the boot clock; one from before the part started is placed at its start.
+  Run r;
+  REQUIRE(r.start(info_of(1000)));
+  const int64_t t0 = r.s.part().start_boot_ms;
+  r.s.event_marker(r.f, 2, "stop", "STOP", t0 + 12'345);
+  r.s.event_marker(r.f, 0, "charge_phase", "Constant voltage.", t0 + 20'000);
+  r.s.event_marker(r.f, 0, "charge_started", "Charging.", t0 - 500);
+  REQUIRE(r.f.markers.size() == 3u);
+  CHECK_EQ(r.f.markers[0].t_ms, 12'345u);
+  CHECK_EQ(r.f.markers[1].t_ms, 20'000u);
+  CHECK_EQ(r.f.markers[2].t_ms, 0u);
+}
