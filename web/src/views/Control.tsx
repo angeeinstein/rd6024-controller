@@ -164,9 +164,9 @@ function SetpointCard() {
   const avail = Math.min(pMax, budget?.available_w ?? Infinity);
   const asked = isNum(out?.v_set) && isNum(out?.i_set) ? out.v_set * out.i_set : null;
   const over = asked !== null && asked > avail + 1e-9;
-  // the supply's own protection can be changed whenever the supply is reachable
-  // (not while a charge owns the output: it sets them itself)
-  const protOff = !online || !s || s.local || s.owner === 'charger' || s.psu.link === 'none' || s.psu.link === 'lost';
+  // the supply's own protection can be changed whenever the supply is reachable, but not while a
+  // charge, a program or constant power owns the output (the firmware refuses it with 409 then)
+  const protOff = !online || !s || s.local || s.owner === 'charger' || s.owner === 'sequence' || s.psu.link === 'none' || s.psu.link === 'lost';
   return (
     <section className="card setpoints" data-testid="setpoints">
       <h2>

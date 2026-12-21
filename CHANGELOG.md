@@ -192,8 +192,18 @@ turns that section into its notes.
 - **Request bodies:** every endpoint now refuses JSON nested more than 32 levels deep (400), wants
   the whole body within 10 s (408), and closes the connection after a refused body, so a
   stalled or oversized upload cannot hold the web server.
+- **Help pass:** every help article checked against its screen, the firmware and the numbers in
+  the code, with the wrong statements corrected and the missing controls explained; a new
+  *Getting started* article (status bar, STOP, banners, the admin PIN, stale values) under
+  ⋯ › Help, links between related articles, the format of a program's JSON, and a help button on
+  the dialogs that had none.
 
 ### Fixed
+- Control: OVP and OCP are greyed out while a program or constant power owns the output too (the
+  controller refused the change then anyway). Device: the restore question no longer says Wi-Fi
+  networks are restored (they are not), and an update refused during a run names a program or
+  constant power instead of a "sequence". Wi-Fi: the factory password note points to the help, not
+  to a manual that does not exist.
 - `PUT /api/supply/settings` (and a Modbus write of several settings registers) with more than
   one setting could apply part of it when the supply's write queue was nearly full: the writes of
   one request are now queued all or none (503, Modbus exception 0x06, and nothing changes).

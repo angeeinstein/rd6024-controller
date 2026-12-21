@@ -90,6 +90,7 @@ function ChangePinDialog({ close }: { close: Close }) {
       title="Change the admin PIN"
       close={close}
       form
+      help="settings-device"
       testId="pin-change"
       footer={
         <>
@@ -147,6 +148,7 @@ function ApPasswordDialog({ close, saved }: { close: Close; saved?: () => void }
       title="Access point password"
       close={close}
       form
+      help="settings-wifi"
       testId="ap-password"
       footer={
         <>

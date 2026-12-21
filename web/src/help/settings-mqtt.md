@@ -17,7 +17,7 @@ MQTT is **off** until you switch it on. Every change needs the admin PIN.
 | `mqtts://broker.example.com` | TLS, encrypted (port 8883) |
 | `mqtts://[fd00::1]` | an IPv6 address, in brackets |
 
-The user name and the password go in their own fields, never into the address. The password is stored on the controller and **never shown again**, not even in a configuration backup; the page only says "(set)". Leave the field empty to keep it.
+The address has at most 128 characters. The user name and the password (at most 64 characters each) go in their own fields, never into the address. The password is stored on the controller and **never shown again**, not even in a configuration backup; the page only says "(set)". Leave the field empty to keep it.
 
 **Plain or TLS:** plain MQTT is not encrypted, so the password and the values can be read on your network. That is usual at home. Across the internet, use `mqtts://`. The broker's certificate is then checked against the built-in list of public certificate authorities, as a browser does. For a broker with a certificate of your own (a self-signed Mosquitto), paste its CA certificate (the PEM text from `-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`, at most 6144 characters) into **The broker's CA certificate**.
 
@@ -72,3 +72,7 @@ A refused command shows as the event **MQTT command refused** with the reason, a
 Anything that can publish to your broker can use the commands: protect the broker with a user name and password.
 
 The counters under the switch say how many messages went out, how many commands were taken and refused, and how often the controller connected since it started.
+
+**Not tried yet:** the messages, the topics, the commands and the Home Assistant configs are tested on a PC; the MQTT client in the firmware is built but has not yet run against a real broker. If something does not arrive, the events list and the status on this page say why.
+
+Related: [Settings: Notifications](help:settings-notifications) (a message on your phone; every event also goes to `…/event` here), [Settings: Interfaces](help:settings-interfaces) (SCPI and Modbus TCP for lab software), [Settings: Device and firmware](help:settings-device) (the backup leaves out the password and the CA certificate).

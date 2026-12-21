@@ -14,7 +14,7 @@ const when = (utc: string | null) => (utc ? fmtLocal(Date.parse(utc), false) : '
 
 function openSession(s: ChargeSession, b: Battery, profileName: string, iDig: number): void {
   openOverlay((close) => (
-    <Modal title={`${b.name}: ${when(s.started_utc)}`} close={close} testId="session-sheet">
+    <Modal title={`${b.name}: ${when(s.started_utc)}`} close={close} help="battery" testId="session-sheet">
       <p className={`note${s.outcome === 'done' ? '' : ' warn'}`}>{outcomeWords(s)}</p>
       <p>{s.text}</p>
       <Row k="Profile">{profileName}</Row>

@@ -202,6 +202,7 @@ function PresetDialog({ p, close, saved, vMax, iMax }: { p: Preset; close: Close
     <Modal
       title={`Preset M${p.n}`}
       close={close}
+      help="settings-supply"
       unsaved={changed ? 'Discard the changes to this preset?' : null}
       footer={
         <>

@@ -6,10 +6,10 @@ The Automation screen lets the controller run the supply by itself: **quick star
 
 ## What the screen shows
 
-* **The running run** (on top while one runs, or after it ended until you tap **Close**): its name, what it is doing in the controller's words, where it is, the time against its maximum, the output now (voltage, current, power), its setpoints, the Ah and Wh delivered, **Stop**, and the live chart. A sweep adds the **result table**.
+* **The running run** (on top while one runs, or after it ended until you tap **Close**): its name, what it is doing in the controller's words, where it is, the time against its maximum, the output now (voltage, current, power), its setpoints, the Ah and Wh delivered (time without readings is not counted, and shown), **Stop**, and the live chart. A sweep adds the **result table**. After a saved program or an example ended, **Run it again** checks and starts it once more.
 * **Quick start:** four cards with **Check** and **Start**. Soft start and timed output have three fields; the sweep and constant power have a few more, the rarely needed ones folded away under *Measuring and stopping* and *Start value, tolerance, abort conditions*.
-* **Programs:** the built-in **examples** (marked *example*, read-only) and your saved programs (at most 32). Tap one to see its steps, conditions and notes, check and run it, edit, copy or delete it.
-* **Auto-off:** switches the output off once, when a condition is met, while you work by hand.
+* **Programs:** the built-in **examples** (marked *example*, read-only) and your saved programs (at most 32). Tap one to see its steps, conditions, notes, what happens at the end and its maximum duration; check and run it under *Run it*, edit, copy or delete it (not while it runs). If the controller's storage cannot be read, a yellow note says *Programs cannot be saved now*: the examples and the quick starts still work, and a program can still be checked and run from the editor without saving it.
+* **Auto-off:** switches the output off once, when a condition is met, while you work by hand. The Control screen shows the same in one line.
 
 The status bar shows a running program as **Program · step 4 of 12** and constant power as **Constant power · 24.9 of 25 W** (on a phone: a line under the status bar). Tap it to come here.
 
@@ -25,7 +25,7 @@ Every run is checked by the controller first. **Check** switches nothing on; it 
 
 ## Record this run
 
-Every quick start and program has **Record this run** above Check (off by default: a sweep already has its result table, a soft start is short). On, it records the voltage, current, power and output on every 1 s into the Files screen, with the run's steps as markers, until 60 s after the run ends; *Channels and time step* changes them. The check shows how long the free space lasts at that rate (“Recording: room for 6 h 20 min”). With room for less than 10 minutes, or while another recording runs, the run starts without its own and says so in a message.
+Every quick start and program has **Record this run** above Check (off by default: a sweep already has its result table, a soft start is short). On, it records the voltage, current, power and output on every 1 s into the Files screen, with the run's steps as markers, until 60 s after the run ends; *Channels and time step* changes them. The check shows how long the free space lasts at that rate (“Recording: room for 6 h 20 min”). With room for less than 10 minutes, or while another recording runs, the run starts without its own and says so in a message (with another recording running, the run's events are marked in that one). The recordings are on the [Files](help:files) screen.
 
 ## Quick starts
 
@@ -38,7 +38,7 @@ Every quick start and program has **Record this run** above Check (off by defaul
 
 ## Sweeps and the result table
 
-A sweep steps the voltage (or the current) from *from* to *to* in *step*; the last point is *to* itself when the step does not land on it. The other setpoint stays at the **limit**. At each point it waits the **settle time** (default 0.5 s), then averages **readings** (default 3, one every 0.2 s) into a row.
+A sweep steps the voltage (or the current) from *from* to *to* in *step*; the last point is *to* itself when the step does not land on it. The other setpoint stays at the **limit**. At each point it waits the **settle time** (default 0.5 s), then averages **readings** (1 to 50, default 3, one every 0.2 s) into a row. An optional **name** (up to 63 characters) names the run and its CSV.
 
 It **stops at the compliance** (on by default): a voltage sweep ends when the supply goes into constant current (the device takes the full current limit), a current sweep when it goes into constant voltage. The compliance must hold 0.5 s, because a capacitive load can show CC for a moment after a step. Optional extra stops: above a current, a voltage or a power. A stop ends the sweep as **done**, and the reading that ended it is the last row (marked; one reading, not an average).
 
@@ -50,7 +50,7 @@ The RD6024 measures current to ±(0.5 % + 50 mA) in 10 mA steps: points below ab
 
 ## Constant power
 
-Holds P = V × I at the **target** by adjusting the **voltage** (heaters, lamps, resistors; the current limit stays fixed) or the **current** (Peltier elements, LEDs; the voltage stays fixed). It starts low (0.5 V or 0.1 A, or your start value), raises step by step (at most ×1.25 per step, at most twice a second, waiting while the load still warms up), and lowers at once when it is above the target. Within the **tolerance** (default 1 %) it writes nothing.
+Holds P = V × I at the **target** by adjusting the **voltage** (heaters, lamps, resistors; the current limit stays fixed) or the **current** (Peltier elements, LEDs; the voltage stays fixed). It starts low (0.5 V or 0.1 A, or your start value), raises step by step (at most ×1.25 per step when it adjusts the voltage, ×1.15 when it adjusts the current; at most twice a second, waiting while the load still warms up), and lowers at once when it is above the target (at most ÷1.25 per step). Within the **tolerance** (0.1 to 20 %, default 1 %) it writes nothing; where one register step changes the power by more than that (a low voltage or current), the tolerance is wider, because the supply cannot set anything in between.
 
 * **The limits:** the voltage limit × the current limit is what the supply could deliver if the controller stopped, so it must be within the available power (the card shows it, e.g. *“V × I limits = 90.0 W”*). The target must be reachable within them.
 * **Below 0.15 A** the supply cannot measure the current well: it searches upward, and holding there is *approximate*. If the current stays below 0.15 A at the ceiling for 10 s, it stops: *“No load, or the load needs less current than the supply measures (0.15 A).”*
@@ -85,7 +85,54 @@ A program is a list of **steps**, numbered in reading order: the steps inside a 
 
 ### Edit a program
 
-Built-in examples are read-only: tap **Copy to edit**. In the editor, tap a step to change its fields; **↑ ↓** move it within its list, the bin removes it. **Add** puts a new step after the chosen one (or at the end); on a chosen repeat, **Add inside the repeat** adds to its block. **JSON** shows the same program as text (the format is in `docs/spec/automation.md`; unknown fields are refused, they are usually typos). **Check** asks the controller without saving; problems appear in red at their step. **Save** stores it on the controller (the controller checks it again). **Run without saving** runs it once as it is (also when programs cannot be saved).
+Built-in examples are read-only: tap **Copy to edit**. In the editor, tap a step to change its fields; **↑ ↓** move it within its list, the bin removes it. **Add** puts a new step after the chosen one (or at the end); on a chosen repeat, **Add inside the repeat** adds to its block. **JSON** shows the same program as text (the format is below; unknown fields are refused, they are usually typos; a saved program can be at most 32 KB). **Check** asks the controller without saving; problems appear in red at their step. **Save** stores it on the controller (the controller checks it again). **Run without saving** runs it once as it is (also when programs cannot be saved). The name has at most 63 characters (fewer with accents or symbols).
+
+### The program as JSON
+
+The **JSON** view shows the program as text, for copying it, keeping it in a file or writing it by hand. Units are volts, amperes, watts, seconds, °C, Ah and Wh; a missing field and `null` mean the same.
+
+```json
+{
+  "format": 1,
+  "name": "Burn-in: 3 x 10 on/off cycles",
+  "notes": "What it is for and what it needs.",
+  "max_duration_s": 3000,
+  "end": "off",
+  "abort_if": [{"what": "temp", "above": 70}, {"what": "i", "above": 1.4, "for_s": 5}],
+  "stop_if": [],
+  "steps": [
+    {"set": {"v": 12, "i": 1.5, "on": false}},
+    {"repeat": {"times": 3, "steps": [
+      {"repeat": {"times": 10, "steps": [
+        {"set": {"on": true}}, {"hold": {"time_s": 50}},
+        {"set": {"on": false}}, {"hold": {"time_s": 10}}
+      ]}},
+      {"hold": {"time_s": 300}}
+    ]}}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `format` | Always `1`. |
+| `name` | Required, at most 63 bytes. |
+| `notes` | Optional text for people. |
+| `max_duration_s` | Required: 1 s to 30 days and 1 hour (2,595,600). |
+| `end` | `"off"` (the default) or `"hold"` (leave the output as it is). |
+| `abort_if`, `stop_if` | Lists of up to 8 conditions each: *Abort when* and *End as done when*. |
+| `steps` | The steps, each an object with one field, its kind. |
+
+| Step | Fields |
+|---|---|
+| `set` | `v`, `i` and `on` (true or false); at least one. |
+| `ramp` | `v` **or** `i` (the target), and `rate` (per second, 0.000001 to 1000) **or** `time_s`. |
+| `hold` | `time_s`. |
+| `wait_until` | the fields of one condition (below), `timeout_s` (longer than its `for_s`), and `on_timeout`: `"abort"` (the default: the program stops) or `"next"` (go on with a warning). Example: `{"wait_until": {"what": "i", "below": 0.2, "for_s": 60, "timeout_s": 7200}}`. |
+| `repeat` | `times` (1 to 10000) and `steps`. |
+| `measure` | `settle_s` (0 to 3600, default 0.5) and `samples` (1 to 50, default 3). |
+
+A condition is `{"what": …, "above": …}` or `{"what": …, "below": …}`, with `"for_s"` (0 to 86400) for how long it must hold. `what` is `v`, `i`, `p`, `temp` (the probe), `temp_int`, `ah` or `wh`; for the mode it is `{"what": "mode", "is": "cc"}` (or `"cv"`). The example programs (*Copy to edit*, then **JSON**) show every kind of step.
 
 ## What ends a run, and what it means
 
@@ -126,7 +173,7 @@ You keep the knobs; auto-off only switches the output **off**, **once**, when **
 | **Voltage above** | one fresh reading is above it |
 | **Probe temperature above** | the probe reads above it |
 
-Counting starts when the output comes on and starts again at the next "on". **Change…** while it is watching sets the new conditions only: the time on and the Ah/Wh so far are kept. While it is **switching off…** it cannot be changed or disarmed: the off of one that fired always finishes. **Watching** shows the time on and the Ah and Wh since then; **paused** means a program, constant power or a charge owns the output (they have their own conditions); **switching off…** means the off is on its way. Missing readings never switch off by themselves; after 10 s without readings a warning says so, and the timer and the clock time still work.
+**Disarm** switches it off without switching the output off. Counting starts when the output comes on and starts again at the next "on". **Change…** while it is watching sets the new conditions only: the time on and the Ah/Wh so far are kept. While it is **switching off…** it cannot be changed or disarmed: the off of one that fired always finishes. **Watching** shows the time on and the Ah and Wh since then; **paused** means a program, constant power or a charge owns the output (they have their own conditions); **switching off…** means the off is on its way. Missing readings never switch off by themselves; after 10 s without readings a warning says so, and the timer and the clock time still work.
 
 **After a controller restart:** an armed auto-off is armed again only when the output is still on with the same setpoints as before; its time conditions keep their moments (the time of the restart counts), and Ah and Wh go on from the stored count plus the time off at the last current, on the safe side. The card then says **Armed again after a controller restart**. Otherwise it stays disarmed and an event says why.
 

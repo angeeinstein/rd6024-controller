@@ -92,7 +92,7 @@ function SecurityCard() {
 
 function busyOwner(): string | null {
   const o = useApp.getState().supply?.owner;
-  return o === 'charger' || o === 'sequence' ? `A ${o === 'charger' ? 'charge' : 'sequence'} is running. Stop it before updating: the controller restarts.` : null;
+  return o === 'charger' || o === 'sequence' ? `A ${o === 'charger' ? 'charge' : 'program or constant power'} is running. Stop it before updating: the controller restarts.` : null;
 }
 
 function UpdateCard() {
@@ -432,7 +432,7 @@ function BackupCard() {
       confirmDialog(
         'Restore this configuration?',
         <p>
-          The settings in <b>{f.name}</b> replace the current ones: limits, presets’ names, Wi-Fi networks (without passwords) and the rest. The output is not changed.
+          The settings in <b>{f.name}</b> replace the current ones: limits, presets’ names, the simulated supply, the interfaces, MQTT and notifications. Saved Wi-Fi networks and passwords are not restored, and the output is not changed.
         </p>,
         'Restore',
         () => adminAction(() => api.configRestore(cfg).then(() => toast('Configuration restored.', 'ok')), 'Restoring the configuration needs the admin PIN.'),
