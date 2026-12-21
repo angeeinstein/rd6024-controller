@@ -3158,8 +3158,10 @@ int recorder_long_history(const char *query, psu_write_fn write, void *ctx, char
 // The long history needs every status read too: recorder_push feeds both.
 
 int recorder_data_query(const char *id, const char *query, psu_write_fn write, void *ctx, char *err, size_t len) {
-    static const char *const kKeys[] = {"from_s", "to_s", "channels", "max_points"};
-    if (refuse_long_values(query, kKeys, 4, err, len) != 0) {
+    // channels is not in the generic 63-byte check: all nine names come to 73 bytes. It has its own
+    // 160-byte buffer below (and select_channels refuses unknown or repeated names).
+    static const char *const kKeys[] = {"from_s", "to_s", "max_points"};
+    if (refuse_long_values(query, kKeys, sizeof(kKeys) / sizeof(kKeys[0]), err, len) != 0) {
         return 422;
     }
     double from = -1, to = -1, mp = 2000;
