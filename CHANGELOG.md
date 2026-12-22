@@ -6,6 +6,8 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
 ### Added
 - The 15 colours of the supply's own screen, by name, for voltage, current, power and temperature
   (Settings › Appearance), to match the web interface to the supply by hand: the supply's colours
