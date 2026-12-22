@@ -777,7 +777,7 @@ static esp_err_t handler_ota_status(httpd_req_t *req) {
         state = "done"; // before "downloading": the GitHub task is still alive until the reboot
     } else if (phase == OTA_GH_DOWNLOADING) {
         state = "downloading";
-    } else if (gh_err[160] != '\0') {
+    } else if (gh_err[0] != '\0') {
         state = "error";
         error = gh_err;
     } else if (st.state == OTA_ERROR) {
