@@ -92,6 +92,18 @@ class ReleaseTest(unittest.TestCase):
         self.version("0.1.2", "- Notes.")
         self.assertEqual(release.check(self.root, "base"), ("0.1.2", True))
 
+    def test_going_back_to_a_released_version_needs_a_new_number(self):
+        self.git("tag", "v0.1.1")
+        self.version("0.1.2", "- Bad.")
+        self.git("tag", "v0.1.2")
+        self.version("0.1.1", "- Back.")
+        with self.assertRaisesRegex(release.ReleaseError, "lower than v0.1.2, which is already released"):
+            release.check(self.root)
+        # The same while 0.1.2 is merged but not published yet.
+        self.git("tag", "-d", "v0.1.2")
+        with self.assertRaisesRegex(release.ReleaseError, "lower than 0.1.2, the version it replaces"):
+            release.check(self.root, "HEAD~2")
+
     def test_version_must_go_up(self):
         self.git("tag", "v0.1.10")
         self.version("0.1.9", "- Notes.")

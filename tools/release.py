@@ -114,19 +114,25 @@ def check(root: Path, base: Optional[str] = None) -> Tuple[str, bool]:
     number = parse_version(version)
     if number is None:
         raise ReleaseError(f'FIRMWARE_VERSION "{version}" is not of the form 1.2.3.')
-    if base and f'FIRMWARE_VERSION "{version}"' in git(root, "show", f"{base}:src/version.h"):
-        changed = firmware_changes(root, base)
+    # Never downwards, not even back to a released version: devices only take a higher one, so going
+    # back to older firmware needs a new version as well.
+    released = released_versions(root)
+    if released and number < released[-1]:
+        newest = ".".join(str(n) for n in released[-1])
+        raise ReleaseError(f"{version} is lower than v{newest}, which is already released. {RAISE}")
+    if base:
+        found = re.search(r'FIRMWARE_VERSION "([^"]*)"', git(root, "show", f"{base}:src/version.h"))
+        before = parse_version(found.group(1)) if found else None
+        if before and number < before:
+            raise ReleaseError(f"{version} is lower than {found.group(1)}, the version it replaces. {RAISE}")
+        changed = firmware_changes(root, base) if before == number else ""
         if changed:
             raise ReleaseError(f"The firmware changes ({changed}), but the version stays {version}. {RAISE}")
-    released = released_versions(root)
     if number in released:
         changed = firmware_changes(root, f"v{version}")
         if changed:
             raise ReleaseError(f"v{version} is already released, but the firmware has changed since ({changed}). {RAISE}")
         return version, False
-    if released and number < released[-1]:
-        newest = ".".join(str(n) for n in released[-1])
-        raise ReleaseError(f"{version} is lower than v{newest}, which is already released.")
     if not changelog_section((root / "CHANGELOG.md").read_text(encoding="utf-8"), version):
         raise ReleaseError(f"CHANGELOG.md has no notes under '## [{version}]'.")
     return version, True
