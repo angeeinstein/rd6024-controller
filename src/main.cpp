@@ -208,9 +208,14 @@ extern "C" void app_main(void) {
     snprintf(text, sizeof(text), "Controller started (v%s, reset reason: %s, boot %lu).",
              FIRMWARE_VERSION, health_reset_reason(), (unsigned long)health_boot_count());
     psu_service_event(PSU_EV_INFO, "boot", text);
-    if (admin_pin_is_default() || wifi_manager_ap_password_is_default()) {
+    // Names only what is still on its factory default (the PIN counts only while it is asked for).
+    const bool pin_default = admin_pin_is_default();
+    const bool ap_default = wifi_manager_ap_password_is_default();
+    if (pin_default || ap_default) {
         psu_service_event(PSU_EV_WARNING, "default_credentials",
-                          "The admin PIN or the Wi-Fi access point password is still the default.");
+                          pin_default && ap_default ? "The admin PIN and the Wi-Fi access point password are still the defaults."
+                          : pin_default             ? "The admin PIN is still the default 1234."
+                                                    : "The Wi-Fi access point password is still the default.");
     }
     led_event(LED_EV_READY);
     health_mark("ready");

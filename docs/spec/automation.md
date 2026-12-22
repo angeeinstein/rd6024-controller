@@ -134,7 +134,7 @@ Each step is an object with one field, its kind:
 | `temp` | °C | the probe (registers 34/35), −40 to 125 |
 | `temp_int` | °C | the supply's internal temperature (registers 4/5) |
 | `ah`, `wh` | Ah, Wh | counted by the engine since its start (only while the output is on) |
-| `mode` | `"cc"` or `"cv"` (`is`) | the supply's mode; false while the output is off |
+| `mode` | `"cc"` or `"cv"` (`is`) | the supply's mode (its CV/CC flag) when the measurement backs it: CC only with the current within 10 % (at least 0.02 A) of the current limit, CV only with the voltage within 10 % (at least 0.05 V) of the voltage set; otherwise no mode. False while the output is off. The RD6024 reports CC at 0 V with nothing connected and no current flowing. |
 
 `above` or `below` (one of them; for `mode`: `is`), and `for_s` (0 to 86400): the condition must
 hold that long without a break. **Missing data never makes a condition true**: a value that is not

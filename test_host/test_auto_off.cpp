@@ -845,3 +845,56 @@ TEST(an_unconfirmed_auto_off_stays_off_sent_and_stored_until_the_supply_reads_of
   CHECK_EQ(b.watcher.state(), AutoOffWatcher::State::disarmed);
   CHECK(!b.watcher.should_store());
 }
+
+// Found on the owner's RD6024 (firmware 1.40): at 0 V with nothing connected it reports CC while
+// 0.000 A flows. A voltage sweep with the default compliance ended at its first point, and the
+// constant-power regulator's anti-windup would hold V at 0. The flag counts only when the
+// measurement backs it.
+TEST(the_cc_flag_counts_only_with_the_current_at_the_limit) {
+  SupplyState st;
+  st.output = true;
+  st.mode = OutputMode::cc;
+  st.v_out = 0.0f;
+  st.i_out = 0.0f;
+  st.v_set = 0.0f;
+  st.i_set = 0.4f;
+  LinkSnapshot snap;
+  snap.state = &st;
+  snap.link = LinkState::ok;
+  snap.now_ms = 1000;
+  snap.status_read_ms = 1000;
+  CHECK(!make_auto_reading(snap, true, true).mode.has_value());  // CC flag, 0 A: no mode
+
+  st.i_out = 0.395f;  // the device takes the limit (within the reading's error): CC
+  REQUIRE(make_auto_reading(snap, true, true).mode);
+  CHECK(*make_auto_reading(snap, true, true).mode == OutputMode::cc);
+
+  // A "mode is cc" condition does not fire on the unbacked flag.
+  Condition c;
+  c.what = Quantity::mode;
+  c.mode = OutputMode::cc;
+  st.i_out = 0.0f;
+  ConditionWatch w;
+  bool fired = false;
+  for (int64_t t = 1000; t <= 5000; t += 200) {
+    snap.now_ms = t;
+    snap.status_read_ms = t;
+    fired = w.update(c, make_auto_reading(snap, true, true), 0, 0) || fired;
+  }
+  CHECK(!fired);
+
+  // CV likewise: the flag counts with the voltage at its setpoint, not at 0 V.
+  st.mode = OutputMode::cv;
+  st.v_set = 5.0f;
+  st.v_out = 0.0f;
+  CHECK(!make_auto_reading(snap, true, true).mode.has_value());
+  st.v_out = 4.98f;
+  REQUIRE(make_auto_reading(snap, true, true).mode);
+  CHECK(*make_auto_reading(snap, true, true).mode == OutputMode::cv);
+  // At small setpoints the fixed slack applies: 0.05 A limit, 0.04 A read is still CC.
+  st.mode = OutputMode::cc;
+  st.i_set = 0.05f;
+  st.i_out = 0.04f;
+  REQUIRE(make_auto_reading(snap, true, true).mode);
+}
+

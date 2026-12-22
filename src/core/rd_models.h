@@ -155,6 +155,12 @@ struct PresetValue {  // one of M0..M9, in V and A
 
 // Everything known about the supply. A field without a value was never read (or could not be
 // decoded); it is never 0 by default. decode_block() fills only what its block contains.
+// The probe readings the supply can mean (an NTC 10 kOhm on registers 34/35). Outside: no probe
+// plugged in (the RD6024 then reads -191 °C, phase 0), a broken probe or a garbled register. Such a
+// value is decoded as missing, never shown or used as a temperature.
+constexpr float kProbeMinC = -40.0f;
+constexpr float kProbeMaxC = 125.0f;
+
 struct SupplyState {
   // identity
   std::optional<uint16_t> model_id;
@@ -162,7 +168,7 @@ struct SupplyState {
   std::optional<uint16_t> firmware_raw;  // 136 = version 1.36
   // temperatures, °C
   std::optional<float> temp_int_c;
-  std::optional<float> temp_ext_c;
+  std::optional<float> temp_ext_c;  // the probe; missing when none is plugged in (kProbeMinC..kProbeMaxC)
   // output, in V, A, W
   std::optional<float> v_set, i_set, v_out, i_out, p_out, v_in;
   std::optional<bool> keypad_lock;

@@ -18,6 +18,21 @@ bool finite_opt(const std::optional<float>& v) { return v && std::isfinite(*v); 
 
 // ---- one look at the supply --------------------------------------------------------------------
 
+std::optional<OutputMode> confirmed_mode(std::optional<OutputMode> flag, std::optional<float> v,
+                                         std::optional<float> i, std::optional<float> v_set,
+                                         std::optional<float> i_set) {
+  if (!flag) return std::nullopt;
+  // CC: the output holds the current limit, so the current measured is that limit; CV: likewise
+  // the voltage. A flag the measurement does not back is no mode at all.
+  const bool cc = *flag == OutputMode::cc;
+  const std::optional<float> got = cc ? i : v;
+  const std::optional<float> set = cc ? i_set : v_set;
+  if (!got || !set) return std::nullopt;
+  const float slack = std::max(*set * kModeConfirmShortfall, cc ? kModeConfirmMinA : kModeConfirmMinV);
+  if (*got < *set - slack) return std::nullopt;
+  return flag;
+}
+
 AutoReading make_auto_reading(const LinkSnapshot& snap, bool status_read, bool settled, const Freshness& f) {
   AutoReading r;
   r.now_ms = snap.now_ms;
@@ -31,10 +46,10 @@ AutoReading make_auto_reading(const LinkSnapshot& snap, bool status_read, bool s
     if (finite_opt(st.v_out)) r.v = st.v_out;
     if (finite_opt(st.i_out)) r.i = st.i_out;
     if (r.v && r.i) r.p = *r.v * *r.i;
-    r.mode = st.mode;
     r.output_on = st.output;
     if (finite_opt(st.v_set)) r.v_set = st.v_set;
     if (finite_opt(st.i_set)) r.i_set = st.i_set;
+    r.mode = confirmed_mode(st.mode, r.v, r.i, r.v_set, r.i_set);
     r.protection_tripped = st.protection && *st.protection != Protection::none;
     r.status_ms = snap.status_read_ms;
   }

@@ -226,6 +226,17 @@ turns that section into its notes.
   esptool 4.5.1 switches the chip's watchdogs off at a wrong address. The firmware and the bridge
   now use esptool 4.8.1 (`platform_packages`); `tools/esptool_deps.py` installs the one Python
   package it needs (`intelhex`) into PlatformIO's Python the first time.
+- A voltage sweep with the default settings ended at its first point on the real supply: at 0 V
+  with nothing connected the RD6024 reports constant current (CC) while no current flows, and the
+  compliance stop trusted that flag alone. The automation now counts CC only when the measured
+  current is at the current limit (within 10 %, at least 0.02 A), and CV only when the measured
+  voltage is at the set voltage (within 10 %, at least 0.05 V). The same false flag would also have
+  held constant power at 0 V.
+- No temperature probe plugged in showed "probe −191 °C" on the Control screen (and in MQTT, SCPI
+  and recordings). Probe readings outside −40 to 125 °C now count as missing everywhere.
+- Short hold times in messages read "for 1 s" for 0.5 s; times below 10 s now show tenths.
+- The start-up warning about factory defaults names the one still in use (with the PIN switched
+  off, only the access point password).
 - Every compiler warning in the firmware's own code now fails the build. A new API route that did not
   fit the route table was only a warning, and the route would have answered 404.
 - Control: OVP and OCP are greyed out while a program or constant power owns the output too (the

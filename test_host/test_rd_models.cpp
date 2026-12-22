@@ -69,6 +69,25 @@ TEST(decode_scaling_per_model) {
   CHECK_NEAR(*b.i_set, 0.500, 1e-6);
 }
 
+// Registers 34/35 (sign, °C) without a probe read 1/191 on the owner's RD6024 (phase 0): that is
+// "no reading", never -191 °C. A plugged-in probe reads normally, also below 0.
+TEST(decode_probe_without_probe_is_missing) {
+  const Model* m = model_by_name("RD6024");
+  CHECK(!decode(m, 34, {1, 191}).temp_ext_c.has_value());
+  CHECK(!decode(m, 34, {0, 200}).temp_ext_c.has_value());
+  const SupplyState warm = decode(m, 34, {0, 27});
+  REQUIRE(warm.temp_ext_c);
+  CHECK_NEAR(*warm.temp_ext_c, 27.0, 1e-6);
+  const SupplyState cold = decode(m, 34, {1, 5});
+  REQUIRE(cold.temp_ext_c);
+  CHECK_NEAR(*cold.temp_ext_c, -5.0, 1e-6);
+  // A probe pulled out later: the old reading does not stay.
+  SupplyState s = warm;
+  const uint16_t gone[] = {1, 191};
+  decode_block(m, 34, gone, 2, s);
+  CHECK(!s.temp_ext_c.has_value());
+}
+
 TEST(decode_range_model_uses_register_20) {
   const Model* m = model_by_name("RD6012P");
   // Register 9 and 20 in one block (as the 8..20 status block of a range model).

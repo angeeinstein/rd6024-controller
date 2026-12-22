@@ -57,7 +57,7 @@ struct AutoReading {
   bool settled = false;      // no write is outstanding: the setpoints read are the ones commanded
   bool front_panel = false;  // a setpoint or the output was changed at the supply itself
   std::optional<float> v, i, p;  // output voltage, current, and v x i
-  std::optional<OutputMode> mode;
+  std::optional<OutputMode> mode;  // the CV/CC flag when the measurement backs it (confirmed_mode)
   std::optional<bool> output_on;
   std::optional<float> v_set, i_set;
   std::optional<float> temp_c;      // the probe (registers 34/35), within kProbeMinC..kProbeMaxC
@@ -71,6 +71,20 @@ struct AutoReading {
 // The same reading on an engine's own clock (times minus `origin`): now_ms and every read time
 // together, so conditions never compare times on two clocks.
 AutoReading shifted_reading(const AutoReading& r, int64_t origin);
+
+// The supply's CV/CC flag, kept only when the measurement backs it: CC only with the current
+// measured at least the current limit less the slack below, CV only with the voltage at least the
+// voltage set less it. Otherwise nullopt (no mode, which never makes a condition true). The RD6024
+// (firmware 1.40) reports CC at 0 V with nothing connected and 0.000 A flowing; trusted alone, that
+// ended a voltage sweep at its first point and would hold the constant-power regulator at 0 V.
+// The slack is the larger of 10 % of the setpoint and 0.02 A / 0.05 V: wide enough for the supply's
+// own reading error at small setpoints, far too narrow for a flag with almost nothing flowing.
+constexpr float kModeConfirmShortfall = 0.10f;
+constexpr float kModeConfirmMinA = 0.02f;
+constexpr float kModeConfirmMinV = 0.05f;
+std::optional<OutputMode> confirmed_mode(std::optional<OutputMode> flag, std::optional<float> v,
+                                         std::optional<float> i, std::optional<float> v_set,
+                                         std::optional<float> i_set);
 
 // From the state cache: the status block when it is at most f.status_max_age_ms old (and the link
 // is ok), the probe from the battery group and the internal temperature from the temperature group
