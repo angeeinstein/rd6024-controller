@@ -128,6 +128,10 @@ struct ProgramProblem {
 // result rows in all passes; the steps' own time (holds, ramps, settling) fits in max_duration_s.
 size_t validate_program(const Program& p, ProgramProblem* out, size_t max);
 
+// Sets a program back to its defaults, in place. Use this, not `p = Program()`: the assignment
+// builds a second Program (about 19 KB) on the stack first, which overflows a task's stack.
+void reset_program(Program& p);
+
 // The supply's side, for a start: every V set within caps.v_max, every I set within caps.i_max,
 // and V set x I set within caps.p_available (the guard's power cap) at every point of the program
 // (the guard refuses a request above it, whatever the output does).

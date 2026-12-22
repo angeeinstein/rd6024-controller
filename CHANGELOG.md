@@ -202,6 +202,16 @@ turns that section into its notes.
   the dialogs that had none.
 
 ### Fixed
+- The firmware crashed at every start on a real board, right after loading the battery list, and
+  restarted in a loop, so its Wi-Fi access point never appeared. Reading the built-in example
+  programs put a 19 KB temporary copy of a program on the 8 KB start-up stack. Programs are now
+  reset in place, and the build fails if any function of ours needs more than 3 KB of stack for
+  itself.
+- Joining a home Wi-Fi network crashed the controller as soon as the router gave it an address, and
+  it restarted in a loop. The Wi-Fi task ran out of stack while saving the network list. Its stack
+  is now 6 KB (was 4 KB), the list is copied on the heap, and every connection logs how much stack
+  was left. Settings › Wi-Fi now shows **password refused?** instead of **wrong password**: a router
+  that still holds an earlier connection after a restart answers the same way as a wrong password.
 - Control: OVP and OCP are greyed out while a program or constant power owns the output too (the
   controller refused the change then anyway). Device: the restore question no longer says Wi-Fi
   networks are restored (they are not), and an update refused during a run names a program or

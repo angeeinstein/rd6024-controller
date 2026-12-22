@@ -50,3 +50,10 @@ idf_component_register(
 
 # C++ (core/ and the psu service) builds as gnu++2b, ESP-IDF 5.2's default. C++ exceptions and
 # RTTI are off (ESP-IDF defaults), so code here must not throw or use dynamic_cast/typeid.
+
+# No function in our code may need more than 3 KB of stack for itself. The smallest task stacks are
+# 3-8 KB (the start-up task has 8 KB), and on the PC, where the tests run, the stack is 8 MB, so a
+# large local or a temporary copy of a big struct (a whole Program is about 19 KB) is caught only
+# here. It crashed the first boot on a real board. Raise the limit only together with the stack of
+# every task that calls the function.
+target_compile_options(${COMPONENT_LIB} PRIVATE -Werror=stack-usage=3072)

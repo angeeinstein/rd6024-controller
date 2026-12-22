@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 
 #include "cJSON.h"
 #include "program.h"
@@ -52,6 +53,9 @@ struct ProgramProblems {
     size_t count = 0;
     rdc::ProgramProblem list[kMax];
 };
+
+// Back to empty, in place: `p = ProgramProblems()` would put a second list (2.6 KB) on the stack.
+inline void program_problems_clear(ProgramProblems &p) { ::new (static_cast<void *>(&p)) ProgramProblems(); }
 
 // Parses and validates `json` with the core (the JSON reader's tokens in PSRAM). Returns the number
 // of problems (0: `out` is a valid program). Without memory: one problem saying so.

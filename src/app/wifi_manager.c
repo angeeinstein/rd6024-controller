@@ -50,6 +50,11 @@ static const char *TAG = "wifi";
 // flagged on a transient failure gets a full attempt again without a manual reconnect.
 #define WIFI_AUTHFAIL_AMNESTY_PASSES 3
 #define WIFI_ACTIVITY_WINDOW_US (15 * 1000000LL)
+// Stacks in internal RAM (these tasks write NVS). The reconnect task saves the network list, logs
+// and reports events on connect; 4 KB (VibraShock's value, which does less there) overflowed on the
+// first real connection. Each connect logs what is left, so the margin is seen on real boards.
+#define WIFI_TASK_STACK 6144
+#define WIFI_SIDE_TASK_STACK 6144 // clock sync and scan: short-lived, log and report events too
 
 #define SCAN_MAX 24
 
@@ -186,7 +191,9 @@ static const char *reason_text(uint8_t reason) {
     switch (reason) {
         case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
         case WIFI_REASON_HANDSHAKE_TIMEOUT:
-            return "The password was not accepted (wrong password?).";
+            // Also what a router answers while it still holds an earlier connection of ours (after a
+            // restart), so this does not claim a wrong password.
+            return "Password check timed out (wrong password, or router busy).";
         case WIFI_REASON_AUTH_FAIL:
         case WIFI_REASON_AUTH_EXPIRE:
             return "Authentication failed (wrong password?).";
@@ -243,18 +250,25 @@ void wifi_manager_note_activity(void) {
 
 // --- NVS ------------------------------------------------------------------------------------------
 
+// The copy (about 2 KB) is on the heap, not the stack: this runs on the reconnect task, whose stack
+// also has to hold the NVS write. A copy on the stack overflowed it on the first real connection.
 static void persist_nets(void) {
-    wifi_net_rec_t copy[WIFI_MAX_SAVED];
+    wifi_net_rec_t *copy = malloc(sizeof(s_nets));
+    if (copy == NULL) {
+        ESP_LOGW(TAG, "no memory to save the Wi-Fi list; it is saved with the next change");
+        return;
+    }
     int n;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     n = s_net_count;
-    memcpy(copy, s_nets, sizeof(copy));
+    memcpy(copy, s_nets, sizeof(s_nets));
     xSemaphoreGive(s_mutex);
     if (n > 0) {
         store_set_blob(STORE_NS_WIFI, NETS_KEY, copy, (size_t)n * sizeof(wifi_net_rec_t));
     } else {
         store_erase(STORE_NS_WIFI, NETS_KEY);
     }
+    free(copy);
 }
 
 static void load_nets(void) {
@@ -537,8 +551,10 @@ static void on_got_ip(void) {
     xSemaphoreGive(s_mutex);
     persist_nets();
     apply_shared_mdns();
-    xTaskCreate(ntp_sync_task, "ntp_sync", 4096, NULL, 5, NULL);
+    xTaskCreate(ntp_sync_task, "ntp_sync", WIFI_SIDE_TASK_STACK, NULL, 5, NULL);
     emit(WIFI_MGR_EV_CONNECTED, ssid);
+    ESP_LOGI(TAG, "reconnect task: %u of %u bytes of stack never used", (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)WIFI_TASK_STACK);
 }
 
 static void on_disconnected(uint8_t reason) {
@@ -765,7 +781,7 @@ bool wifi_manager_start(void) {
     }
 
     // Writes NVS (saved networks), so its stack must be in internal RAM.
-    xTaskCreate(wifi_task, "wifi_reconnect", 4096, NULL, 5, NULL);
+    xTaskCreate(wifi_task, "wifi_reconnect", WIFI_TASK_STACK, NULL, 5, NULL);
     start_mdns();
 
     ESP_LOGI(TAG, "access point \"%s\", http://192.168.4.1/%s", s_ap_ssid,
@@ -1021,7 +1037,7 @@ bool wifi_manager_scan_start(void) {
         return false;
     }
     s_scanning = true;
-    if (xTaskCreate(scan_task, "wifi_scan", 4096, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreate(scan_task, "wifi_scan", WIFI_SIDE_TASK_STACK, NULL, 4, NULL) != pdPASS) {
         s_scanning = false;
         return false;
     }

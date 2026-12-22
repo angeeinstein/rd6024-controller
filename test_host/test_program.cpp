@@ -104,6 +104,41 @@ TEST(every_step_kind_parses) {
   CHECK_EQ(p.stop_if.list[0].mode, OutputMode::cc);
 }
 
+// parse_program and the builders start from reset_program(), which builds the defaults in place
+// (an assignment from Program() put a 19 KB copy on the stack and crashed the firmware's start-up).
+// Nothing of a longer program read before may be left in the same object.
+TEST(reset_program_leaves_nothing_of_the_last_program) {
+  Program p;
+  REQUIRE(parse(prog(R"({"set": {"v": 5, "i": 1.5, "on": true}}, {"ramp": {"v": 12, "rate": 0.5}},
+                        {"hold": {"time_s": 60}}, {"measure": {}})",
+                     R"("end": "hold", "abort_if": [{"what": "temp", "above": 60}], "stop_if": [{"what": "mode", "is": "cc", "for_s": 1}], )")
+                    .c_str(),
+                p) == 0);
+  REQUIRE(p.step_count == 4);
+
+  reset_program(p);
+  CHECK_EQ(p.name[0], '\0');
+  CHECK_EQ(p.max_duration_ms, 0);
+  CHECK_EQ(p.end, EndState::off);
+  CHECK_EQ(p.abort_if.count, 0);
+  CHECK_EQ(p.stop_if.count, 0);
+  CHECK_EQ(p.step_count, 0);
+  CHECK_EQ(p.steps[0].kind, StepKind::hold);
+  CHECK(!p.steps[0].v.has_value());
+  CHECK(!p.steps[0].on.has_value());
+  CHECK_EQ(p.steps[1].rate, 0.0f);
+
+  // A shorter program parsed into the same object: only its own step and no conditions.
+  REQUIRE(parse(prog(R"({"set": {"v": 1, "i": 1}})").c_str(), p) == 0);
+  CHECK_EQ(p.step_count, 1);
+  CHECK_EQ(p.end, EndState::off);
+  CHECK_EQ(p.abort_if.count, 0);
+  CHECK_EQ(p.stop_if.count, 0);
+  CHECK(!p.steps[0].on.has_value());
+  CHECK_EQ(p.steps[1].kind, StepKind::hold);
+  CHECK_EQ(p.steps[1].rate, 0.0f);
+}
+
 TEST(nested_repeats_are_flattened_with_their_block_lengths) {
   const std::string j = prog(
       R"({"set": {"v": 1, "i": 1}},

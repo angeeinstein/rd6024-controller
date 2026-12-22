@@ -27,7 +27,7 @@ The access point **RD6024-xxxxxx** (the last six characters are this controller'
 
 | What you see | What to do |
 |---|---|
-| **wrong password** next to a saved network | Forget it and add it again with the right password. |
+| **password refused?** next to a saved network | The router refused the password check, or did not finish it, on the last tries. If the password is wrong, forget the network and add it again. A router that still holds an earlier connection of the controller (after a restart) answers the same way for a minute or two; the controller keeps trying and the mark goes away once it connects. |
 | **Wi-Fi power is lowered** | The controller's own power dipped while sending. Power it from a stronger 5 V source; full power comes back after a restart. |
 | *Clock: no internet time yet* | The controller took this browser's time. It switches to internet time when it can reach it. |
 | *Last disconnect* with a reason | It says why the connection dropped, e.g. the network was out of range. |

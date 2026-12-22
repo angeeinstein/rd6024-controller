@@ -130,7 +130,11 @@ export default function WifiPage() {
                 </small>
               </span>
               {n.connected ? <span className="mini ok">connected</span> : null}
-              {n.wrong_password ? <span className="mini bad">wrong password</span> : null}
+              {n.wrong_password ? (
+                <span className="mini bad" title="The router refused or did not finish the password check on the last tries.">
+                  password refused?
+                </span>
+              ) : null}
               {n.connected ? null : (
                 <button className="btn sm" onClick={() => connect(n.ssid)}>
                   Connect now
