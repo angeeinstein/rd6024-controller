@@ -80,7 +80,7 @@ One command per line (ended by a newline), several separated by `;`, at most 256
 | `SYST:ERR?`, `SYST:ERR:COUN?` | the error queue (16 entries) |
 | `SYST:VERS?` | `1999.0` |
 | `SYST:BEEP <0/1>`, `DISP:BRIG <0–5>` and `?` | the supply's buzzer and brightness |
-| `SYST:DATE <y>,<m>,<d>`, `SYST:TIME <h>,<m>,<s>` and `?` | the supply's clock |
+| `SYST:DATE <y>,<m>,<d>`, `SYST:TIME <h>,<m>,<s>` and `?` | the supply's clock (while *Set it automatically* is on under Settings › Supply, the controller soon puts it back) |
 | `SYST:STOP` | STOP, exactly as the STOP button (latched) |
 | `SYST:STOP:STAT?` | 1 while STOP is latched |
 | `SYST:STOP:REL` | release STOP; the output stays off |
@@ -124,14 +124,13 @@ A write of several registers is checked as a whole: if one is refused, none is w
 | A value reads `9.91E+37` or Modbus exception 0x0B | The value is not current: the supply does not answer, or it is in Local mode. |
 | “… requests from programs were refused …” | A program sent commands that were refused or not understood. A SCPI script sees the reason with `SYST:ERR?`. |
 
-## Waiting for phase 0
+## Not tried yet
 
-The interfaces follow the community's register map and riden-dongle. These points are checked on the RD6024 once the supply is on the bench:
+The interfaces follow the community's register map and riden-dongle. They are tested on a PC against a simulated supply, not yet with real instrument software. Open points:
 
 * whether the original Riden PC software works through the RTU bridge and a virtual COM port, and which registers outside the map it reads;
-* the settings registers beyond 66–72 (Max Power, update rate, cut-off): until they are known they are only read, never written (exception 0x02);
 * how fast the supply answers forwarded reads (“twice a second” is a careful guess).
 
-Nothing of this has run on the real controller yet: the protocol code is tested on a PC against a simulated supply.
+Max Power, the update rate and the battery cut-off values have no register on the RD6024 (looked for from 0 to 1000): no program can read or set them.
 
 Related: [Settings: Limits](help:settings-limits) (what every program's change is checked against), [Settings: MQTT](help:settings-mqtt) (Home Assistant without Modbus), [Control](help:control) (STOP and the remote clients chip).

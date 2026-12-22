@@ -84,6 +84,8 @@ export function RunView({ run: r, fetching = false }: { run: Run; fetching?: boo
   const sub = r.kind === 'power' ? (r.power ? `${fmt(r.power.target_w, 1)} W, adjusting ${r.power.adjust === 'v' ? 'the voltage' : 'the current'}` : 'constant power') : info ? (info.builtin ? 'built-in example' : 'saved program') : r.program_id ? 'saved program' : 'quick start';
   const el = isNum(r.elapsed_ms) ? r.elapsed_ms / 1000 : null;
   const frac = el !== null && isNum(r.max_duration_s) && r.max_duration_s > 0 ? Math.min(1, el / r.max_duration_s) : null;
+  // A run that is done fills the bar, however long before the maximum it was.
+  const bar = ended && r.outcome === 'done' ? 1 : frac;
   const line = stepLine(r);
   return (
     <div className="session run" data-testid="run">
@@ -158,11 +160,11 @@ export function RunView({ run: r, fetching = false }: { run: Run; fetching?: boo
             </span>
           </div>
         ) : null}
-        <div className="socbar tbar" role="progressbar" aria-label="Time against the maximum duration" aria-valuemin={0} aria-valuemax={100} aria-valuenow={frac !== null ? Math.round(frac * 100) : undefined} data-testid="run-time">
-          <i style={{ width: frac !== null ? `${frac * 100}%` : 0 }} />
+        <div className="socbar tbar" role="progressbar" aria-label="Time against the maximum duration" aria-valuemin={0} aria-valuemax={100} aria-valuenow={bar !== null ? Math.round(bar * 100) : undefined} data-testid="run-time">
+          <i style={{ width: bar !== null ? `${bar * 100}%` : 0 }} />
           <span>
             <b>{fmtSec(el)}</b>
-            {isNum(r.max_duration_s) ? ` of at most ${fmtSec(r.max_duration_s)}` : r.kind === 'power' ? ', until stopped' : ''}
+            {bar === 1 && ended ? ', finished' : isNum(r.max_duration_s) ? ` of at most ${fmtSec(r.max_duration_s)}` : r.kind === 'power' ? ', until stopped' : ''}
           </span>
         </div>
         <div className="ro-grid">

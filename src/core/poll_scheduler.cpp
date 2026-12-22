@@ -16,6 +16,9 @@ constexpr GroupId kRotation[] = {GroupId::temperature, GroupId::battery, GroupId
                                  GroupId::settings, GroupId::presets};
 constexpr size_t kRotationLength = sizeof(kRotation) / sizeof(kRotation[0]);
 
+// These come with every wide status read.
+constexpr bool in_wide(GroupId g) { return g == GroupId::temperature || g == GroupId::battery; }
+
 // Order in which groups marked by refresh_all() are read.
 constexpr GroupId kRefreshOrder[] = {GroupId::identity, GroupId::settings, GroupId::presets,
                                      GroupId::temperature, GroupId::battery, GroupId::clock,
@@ -185,7 +188,22 @@ int64_t PollScheduler::battery_period_ms() const {
 }
 
 bool PollScheduler::battery_due(int64_t now_ms) const {
-  return battery_fast_ && identity_ok_ && now_ms >= next_battery_ms_ && link(now_ms) == LinkState::ok;
+  return battery_fast_ && !wide() && identity_ok_ && now_ms >= next_battery_ms_ && link(now_ms) == LinkState::ok;
+}
+
+// A slow group is due in wide mode: its time has come, or refresh() asked for one. Not on a bus with
+// errors (back-off) unless its time has come, and never into a dead link.
+bool PollScheduler::wide_slow_due(int64_t now_ms) const {
+  if (!wide() || !identity_ok_ || link(now_ms) != LinkState::ok) return false;
+  const uint32_t asked = due_mask_ & ~(bit(GroupId::temperature) | bit(GroupId::battery));  // these come with the status
+  return now_ms >= next_slow_ms_ || (asked != 0 && backoff_ == 0);
+}
+
+void PollScheduler::reset_wide() {
+  if (wide_failed_) set_status_hz(config_.status_hz);
+  wide_failed_ = false;
+  try_narrow_ = false;
+  wide_strikes_ = 0;
 }
 
 PollTx PollScheduler::battery_tx(int64_t now_ms) {
@@ -206,12 +224,16 @@ PollTx PollScheduler::read_tx(GroupId g) const {
   tx.group = g;
   tx.start = grp.start;
   tx.count = grp.count;
+  if (g == GroupId::status && wide() && !try_narrow_) {
+    tx.start = kWideStart;
+    tx.count = kWideCount;
+  }
   return tx;
 }
 
 GroupId PollScheduler::pick_slow() {
   for (GroupId g : kRefreshOrder)
-    if (due_mask_ & bit(g)) return g;  // its bit is cleared when the read succeeds
+    if ((due_mask_ & bit(g)) && !(wide() && in_wide(g))) return g;  // its bit is cleared when the read succeeds
   for (;;) {
     const GroupId g = kRotation[rotation_pos_];
     rotation_pos_ = (rotation_pos_ + 1) % kRotationLength;
@@ -220,6 +242,7 @@ GroupId PollScheduler::pick_slow() {
       if (config_.identity_every > 0 && rotations_ % config_.identity_every == 0)
         due_mask_ |= bit(GroupId::identity);
     }
+    if (wide() && in_wide(g)) continue;
     // In fast mode the battery group has its own timer: its rotation slot goes to the next group.
     if (!(battery_fast_ && g == GroupId::battery)) return g;
   }
@@ -268,6 +291,15 @@ PollTx PollScheduler::next(int64_t now_ms) {
     return battery_tx(now_ms);
   }
 
+  // Wide: the bus is always status-due (the supply answers more slowly than asked), so a slow group
+  // takes its turn after a status read, never two in a row.
+  if (wide_slow_due(now_ms) && (!status_due || last_read_status_)) {
+    writes_in_a_row_ = 0;
+    last_read_status_ = false;
+    next_slow_ms_ = now_ms + config_.slow_ms;
+    return read_tx(pick_slow());
+  }
+
   if (status_due) {
     writes_in_a_row_ = 0;
     last_read_status_ = true;
@@ -290,7 +322,7 @@ PollTx PollScheduler::next(int64_t now_ms) {
     return battery_tx(now_ms);
   }
 
-  if (slow_allowed_ && link(now_ms) == LinkState::ok) {
+  if (!wide() && slow_allowed_ && link(now_ms) == LinkState::ok) {
     slow_allowed_ = false;
     return read_tx(pick_slow());
   }
@@ -301,8 +333,13 @@ int64_t PollScheduler::next_due_ms(int64_t now_ms) const {
   if (stop_pending_) return now_ms;
   if (local_) return std::numeric_limits<int64_t>::max();
   if (size_ > 0 || !status_started_) return now_ms;
-  if (slow_allowed_ && link(now_ms) == LinkState::ok) return now_ms;
   int64_t due = next_status_ms_;
+  if (wide()) {
+    if (wide_slow_due(now_ms)) return now_ms;
+    if (identity_ok_ && link(now_ms) == LinkState::ok) due = std::min(due, next_slow_ms_);
+    return std::max(now_ms, due);
+  }
+  if (slow_allowed_ && link(now_ms) == LinkState::ok) return now_ms;
   if (battery_fast_ && identity_ok_ && link(now_ms) == LinkState::ok) due = std::min(due, next_battery_ms_);
   return std::max(now_ms, due);
 }
@@ -320,6 +357,7 @@ TxOutcome PollScheduler::on_result(const PollTx& tx, Result result, int64_t now_
     // and everything else again.
     if (ever_answered_ && link(now_ms) == LinkState::lost) {
       identity_ok_ = false;
+      reset_wide();  // perhaps another supply
       refresh_all();
     }
     ever_answered_ = true;
@@ -333,6 +371,30 @@ TxOutcome PollScheduler::on_result(const PollTx& tx, Result result, int64_t now_
     if (++ok_streak_ >= config_.ok_to_recover && backoff_ > 0) {
       --backoff_;
       ok_streak_ = 0;
+    }
+  }
+
+  // Does the supply answer the long request? Only a short one that is answered right after an
+  // unanswered long one says no: a pulled cable or a disturbed line fails both.
+  if (tx.kind == PollKind::read && tx.group == GroupId::status && wide()) {
+    if (tx.count == kWideCount) {
+      if (result == Result::ok) {
+        wide_strikes_ = 0;
+      } else if (result == Result::exception) {
+        wide_failed_ = true;
+      } else {
+        try_narrow_ = true;
+      }
+    } else if (try_narrow_) {
+      try_narrow_ = false;
+      if (result == Result::ok && ++wide_strikes_ >= kWideStrikes) wide_failed_ = true;
+    }
+    if (wide_failed_) {
+      try_narrow_ = false;
+      backoff_ = 0;  // the missing answers were to the long request only
+      ok_streak_ = 0;
+      set_status_hz(config_.narrow_hz);
+      refresh_all();
     }
   }
 
@@ -365,6 +427,8 @@ TxOutcome PollScheduler::on_result(const PollTx& tx, Result result, int64_t now_
     case PollKind::read:
       if (result != Result::ok) return TxOutcome::failed;
       due_mask_ &= ~bit(tx.group);
+      for (GroupId g : {GroupId::temperature, GroupId::battery})
+        if (tx.covers(group(g, model_))) due_mask_ &= ~bit(g);
       if (tx.group == GroupId::identity && !identity_ok_) {
         identity_ok_ = true;
         next_status_ms_ = now_ms;  // the model is known now: read the status at once

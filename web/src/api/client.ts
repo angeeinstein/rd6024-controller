@@ -174,6 +174,8 @@ export const api = {
   supplySettings: (s: SupplySettings) => put<unknown>('/api/supply/settings', s),
   presetWrite: (n: number, p: PresetWrite) => put<unknown>(`/api/supply/presets/${n}`, p),
   presetRecall: (n: number) => post<unknown>(`/api/supply/presets/${n}/recall`),
+  /** `zone` and `tz` (lib/zone.ts) together */
+  clock: (c: { zone?: string; tz?: string; auto?: boolean }) => put<unknown>('/api/supply/clock', c),
   clockSync: () => post<unknown>('/api/supply/clock/sync'),
 
   limits: () => get<LimitsInfo>('/api/limits'),

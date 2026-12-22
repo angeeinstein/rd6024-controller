@@ -245,7 +245,7 @@ TEST(constant_power_with_a_duration_ends_as_done) {
 // ---- review fixes ---------------------------------------------------------------------------------
 
 TEST(constant_power_on_a_lamp_in_i_mode_settles_without_overshoot) {
-  for (int64_t tau : {400, 2000}) {
+  for (int64_t tau : {400, 2000, 4000}) {
     Station s;
     LampLoad lamp(12.0f, 21.0f, 10.0f, tau);
     s.sim.set_load(&lamp);
@@ -256,7 +256,7 @@ TEST(constant_power_on_a_lamp_in_i_mode_settles_without_overshoot) {
     // One register step of I changes a hot lamp's power by about 5.7 x 10 mA / 1.6 A = 3.5 %.
     CHECK(settled_within(tr, from, 15.0f, 0.04f));
     CHECK(reversals(tr.i_set, from) <= 2);
-    CHECK(*std::max_element(tr.p.begin(), tr.p.end()) <= 15.0f * 1.06f);
+    CHECK(*std::max_element(tr.p.begin(), tr.p.end()) <= 15.0f * 1.04f);
   }
 }
 

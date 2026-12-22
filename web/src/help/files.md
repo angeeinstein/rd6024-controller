@@ -16,7 +16,7 @@ Tap **New recording** and choose:
 |---|---|
 | Name | 1 to 48 characters. Empty: “Recording” and the start's date and time in UTC, e.g. “Recording 2026-12-20 14:03” (or “Recording 7” without a clock). It is also the start of the CSV file's name. |
 | Channels | Any of the 9: voltage, current, power, the two setpoints, output on (1 or 0), input voltage, internal and probe temperature. The default is voltage, current, power and output on. Fewer channels last longer. |
-| Time step | **Every reading** keeps each status read with its own time, about 5 a second. **1, 2, 5, 10, 30 or 60 s** keeps the lowest, highest and mean value of the reads in each step, so short peaks are not lost. 1 s is the default. |
+| Time step | **Every reading** keeps each status read with its own time, 8 to 9 a second. **1, 2, 5, 10, 30 or 60 s** keeps the lowest, highest and mean value of the reads in each step, so short peaks are not lost. 1 s is the default. |
 | Stop after | Optional, at least 1 minute. Empty: until you stop it or the space is used up. |
 
 The dialog shows how long the free space lasts at this rate, for example “about 6 h 20 min with the free space”. It is worked out from the record sizes: every reading takes 8 + 4 bytes per channel about 5 times a second; a time step takes 4 + 12 bytes per channel once per step. The default 4 channels at 1 s are 52 bytes a second, 187,200 bytes an hour; at 10 s it lasts ten times longer. With 1,200,000 bytes free that is about 6 h 20 min at 1 s, or about 2 d 16 h at 10 s. With less than 1 minute of room the start is refused: “The flash has room for less than 1 minute at this rate. Delete old recordings, or choose fewer channels or a longer time step.”

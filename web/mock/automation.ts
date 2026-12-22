@@ -10,7 +10,7 @@
 import type { AutoEnd, AutoOff, AutoOffConfig, Condition, Program, ProgramInfo, Quantity, Run, RunCheck, RunOutcome, Step, StepKind } from '../src/api/types';
 import type { EventLevel } from '../src/api/types';
 
-export const SAMPLE_S = 0.2;
+export const SAMPLE_S = 0.2; // the mock's tick; the firmware reads 8 to 9 times a second
 const WRITE_S = 0.5;
 const V_STEP = 0.01;
 const I_STEP = 0.01;

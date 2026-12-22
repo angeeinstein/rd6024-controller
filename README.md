@@ -4,12 +4,13 @@ ESP32 firmware (ESP-IDF, PlatformIO) that controls a Riden RD6024 bench power su
 Wi-Fi module port: web interface, live charts and recording, automation, battery charging
 profiles, OTA updates, and benchlink integration.
 
-Status: phase 1 built (firmware, web UI, core library), and battery charging (phase 5) built on
-top of it: 23 charge profiles, the charge engine, the Battery screen. The core and the web UI are
-tested, the charger in simulation; the firmware builds but has not been started on a board yet.
-The automation engines of phase 4 (programs with ramps, holds, waits, repeats and sweeps;
-constant power; auto-off for manual mode) are built in the core and tested in simulation; the
-firmware runs them through the API (`/api/programs`, `/api/run`, `/api/auto_off`), with the
+Status: runs on the owner's board (ESP32-S3 N16R8) with a real RD6024 (firmware 1.40): the web
+interface, setpoints, output, live charts and voltage sweeps are in use there. Battery charging
+(23 charge profiles, the charge engine, the Battery screen) is tested in simulation, but has not
+charged a real battery yet. Benchlink comes next (phase 3).
+Automation (phase 4: programs with ramps, holds, waits, repeats and sweeps; constant power;
+auto-off for manual mode) is tested in simulation, and sweeps on the real supply; the firmware runs
+them through the API (`/api/programs`, `/api/run`, `/api/auto_off`), with the
 example programs in `programs/` built in as the built-in programs. Recording in the firmware:
 named recordings on the controller's flash (by hand, or with a charge or a run; they go on after
 a restart), the always-on long history (2 days at 1 min, 30 days at 10 min) and the CSV export,
@@ -17,12 +18,13 @@ through `/api/recordings` and `/api/history/long` (`docs/spec/recording.md`). In
 interfaces (phase 6, `docs/spec/instruments.md`), off until switched on in the settings: SCPI
 on port 5025 and over VXI-11 (PyVISA `TCPIP::<host>::INSTR`), Modbus TCP on port 502 with the
 Riden register map, and an RTU bridge on port 8899 (`tools/rd_probe.py --port
-socket://rd6024.local:8899`); the protocols are tested on the PC, the servers are built only.
+socket://rd6024.local:8899`); the protocols are tested on the PC, not yet
+with real instrument software.
 MQTT with Home Assistant discovery, and notifications through ntfy and webhooks
 (`docs/spec/mqtt-notify.md`), both off until set up in Settings › MQTT and Settings ›
-Notifications; the payloads, the rules and the requests are tested on the PC, the client and the
-sending task are built only (not yet tried against a broker or ntfy).
-Phase 0 measurements are pending. The simulated supply (Settings › Device) can have a resistor or
+Notifications; the payloads, the rules and the requests are tested on the PC, not yet against a real
+broker or ntfy. What was measured on the supply (phase 0) is in
+[docs/hardware/rd6024.md](docs/hardware/rd6024.md). The simulated supply (Settings › Device) can have a resistor or
 a battery as its load, so everything can be tried without hardware.
 
 | Part | Where | Build and test |

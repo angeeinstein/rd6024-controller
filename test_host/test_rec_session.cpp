@@ -511,7 +511,7 @@ TEST(the_estimate_and_end_keys) {
   RecInfo i = info_of(1000, {kOutV, kOutI, kOutP, kOutOn});
   CHECK_NEAR(rec_bytes_per_s(i), 52.0, 1e-9);  // recording.md: 4 channels at 1 s, 52 B/s
   i.step_ms = 0;
-  CHECK_NEAR(rec_bytes_per_s(i), 24.0 * 5, 1e-9);
+  CHECK_NEAR(rec_bytes_per_s(i), 24.0 * 9, 1e-9);
   for (RecEnd e : {RecEnd::stopped, RecEnd::session_ended, RecEnd::full, RecEnd::max_duration, RecEnd::error,
                    RecEnd::parts}) {
     RecEnd back = RecEnd::none;

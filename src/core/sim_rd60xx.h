@@ -116,6 +116,7 @@ class SimRd60xx {
   LoadModel* load_ = nullptr;
   bool accessed_ = false;
   int64_t last_access_ms_ = 0;
+  int64_t clock_ms_ = -1;  // up to when the clock registers have run
   size_t accepted_writes_ = 0;
   size_t refused_writes_ = 0;
   size_t answered_ = 0;

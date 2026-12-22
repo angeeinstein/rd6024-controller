@@ -17,7 +17,7 @@ card is supported.
 
 ## What already exists
 
-- The **RAM history** (`src/core/history.h`): every channel at the status rate (200 ms) for the
+- The **RAM history** (`src/core/history.h`): every channel, 5 values a second (the newest reading of each 200 ms), for the
   last 30 min (9,000 slots), in PSRAM. It feeds the live chart and `GET /api/history`. It is lost
   on a reboot.
 - The **chart** exports the visible range as CSV or PNG.
@@ -32,7 +32,7 @@ A recording is a named set of channels at a chosen time step, kept until it is d
 |---|---|---|---|
 | Name | 1–48 characters | `Recording <YYYY-MM-DD HH:MM>`, or `Recording <n>` without a clock | Shown in the Files screen and in the file name of the CSV. |
 | Channels | any of the 9 in `api.md` (`out1.v`, `out1.i`, `out1.p`, `out1.v_set`, `out1.i_set`, `out1.on`, `in.v`, `temp.int`, `temp.ext`), at least 1 | `out1.v`, `out1.i`, `out1.p`, `out1.on` | Fewer channels make the recording last longer. |
-| Time step | `every reading` (each status read, nominally 0.2 s), 1, 2, 5, 10, 30, 60 s | 1 s | "Every reading" keeps each read with its own time. A step of 1 s or more keeps the minimum, maximum and mean of the reads in it, so short peaks are not lost. |
+| Time step | `every reading` (each status read, 8 to 9 a second), 1, 2, 5, 10, 30, 60 s | 1 s | "Every reading" keeps each read with its own time. A step of 1 s or more keeps the minimum, maximum and mean of the reads in it, so short peaks are not lost. |
 
 **One recording runs at a time.** Every recording writes to the same small flash, so two at once
 would halve each one's length. A charge or a run that would start its own recording while
@@ -70,7 +70,7 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
 - **Counting:** a gap is a run of gap records (a link loss of 41 s at 1 s steps is one gap of
   41 s, not 41 gaps). A bad record counts as a gap record. In "every reading" a gap is a hole of
   more than 1 s (5 nominal reads) between two readings, or from the part's start to its first
-  reading; its length is the hole less one nominal read (200 ms).
+  reading; its length is the hole less 200 ms.
 
 ## Storage and space
 
@@ -94,7 +94,7 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
 
   | Time step | Bytes per record | Records |
   |---|---|---|
-  | every reading | 8 + 4 × channels | one per status read, about 5 per second |
+  | every reading | 8 + 4 × channels | one per status read, 8 to 9 per second |
   | 1 s and more | 4 + 12 × channels | one per time step |
 
   Example: the default 4 channels at 1 s is 52 B/s, or 187 KB per hour. The `littlefs` partition
@@ -108,8 +108,8 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
 ## Writing
 
 - **The psu task never writes the flash.** After each status read it hands the reading (time,
-  9 values, a "fresh" flag per value) to the recorder. It uses a ring of 64 readings in PSRAM,
-  which is 13 s at 5 Hz. When the ring is full, readings are dropped and counted
+  9 values, a "fresh" flag per value) to the recorder. It uses a ring of 128 readings in PSRAM,
+  which is 14 s at 9 readings a second. When the ring is full, readings are dropped and counted
   (`dropped_readings` in the recording's info), never blocked on.
 - **The recorder task** (low priority) folds readings into records and appends them. It writes
   when 4 KB are pending or the oldest reading not yet on the flash is 30 s old, whichever comes

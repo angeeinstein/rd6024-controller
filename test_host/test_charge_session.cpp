@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "bench_config.h"
 #include "battery_model.h"
 #include "charge_link.h"
 #include "charge_session.h"
@@ -38,9 +39,9 @@ struct Ev {
 struct Station : ChargePort {
   SimRd60xx sim{rd6024()};
   ManualClock clock;
-  SimTransport transport{sim, clock, 40000, 115200};
+  SimTransport transport{sim, clock, rdtest::wide_bench() ? 95000 : 40000, 115200};
   ModbusMaster master{transport, clock};
-  PollScheduler sched;
+  PollScheduler sched{rdtest::bench_config()};
   SupplyState state;
   const Model* model = nullptr;
   Guard guard;
@@ -210,7 +211,7 @@ struct Station : ChargePort {
           sched.set_model(model);
           if (model) guard.set_hardware(hardware_limits(*model), 0.01f, 0.01f);
         }
-        if (tx.group == GroupId::battery) {
+        if (tx.covers(group(GroupId::battery))) {
           battery_ms = now;
           if (session.running()) battery_reads.push_back(now);
         }

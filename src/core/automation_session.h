@@ -14,7 +14,7 @@
 //    (1.5 register steps); a front-panel change ends it; STOP (the output no longer owned) ends it;
 //    the end's "off" is a STOP write retried until a status read shows the output off, with the
 //    30 s deadline and the STOP latch.
-//  - The engine is ticked on every status read (about 5 Hz), and at the latest 250 ms after the
+//  - The engine is ticked on every status read (8 to 9 a second), and at the latest 250 ms after the
 //    last tick (so time-outs run without readings). Setpoint writes: at most one every 500 ms, and
 //    only when nothing is outstanding (write_ready).
 //  - A program that ends as done with "end": "hold" leaves the output on: its last setpoints go out,

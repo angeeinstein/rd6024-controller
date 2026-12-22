@@ -67,7 +67,7 @@ test('a recording: start, grow, note, stop, rename, view and zoom, export, delet
   await expect(dlg.getByTestId('rec-estimate')).toContainText('4 channels every 1 s: 52 bytes a second');
   // fewer channels and a longer step last longer
   await dlg.getByTestId('rec-step').selectOption('0');
-  await expect(dlg.getByTestId('rec-estimate')).toContainText('at every reading: 120 bytes a second');
+  await expect(dlg.getByTestId('rec-estimate')).toContainText('at every reading: 216 bytes a second');
   await dlg.getByTestId('rec-step').selectOption('1');
   await dlg.getByTestId('rec-name').fill('Bench test');
   await dlg.getByTestId('rec-start').click();

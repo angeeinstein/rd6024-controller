@@ -519,7 +519,7 @@ export function blankProgram(): Program {
   return { format: 1, name: 'New program', notes: '', max_duration_s: 60, end: 'off', abort_if: [], stop_if: [], steps: [{ set: { v: 5, i: 1, on: true } }, { hold: { time_s: 10 } }] };
 }
 
-/** The program's steps that take a known time (holds, ramps over a time, settling and 0.2 s per
+/** The program's steps that take a known time (holds, ramps over a time, settling and 0.12 s per
     sample), repeats counted; waits and ramps at a rate are not known here. For a hint only:
     the controller's check has the last word. */
 export function knownDuration(steps: Step[]): number {
@@ -527,7 +527,7 @@ export function knownDuration(steps: Step[]): number {
   for (const s of steps) {
     if ('hold' in s) t += s.hold.time_s || 0;
     else if ('ramp' in s && isNum(s.ramp.time_s)) t += s.ramp.time_s;
-    else if ('measure' in s) t += (isNum(s.measure.settle_s) ? s.measure.settle_s : 0.5) + 0.2 * (isNum(s.measure.samples) ? s.measure.samples : 3);
+    else if ('measure' in s) t += (isNum(s.measure.settle_s) ? s.measure.settle_s : 0.5) + 0.12 * (isNum(s.measure.samples) ? s.measure.samples : 3);
     else if ('repeat' in s) t += (s.repeat.times || 0) * knownDuration(s.repeat.steps ?? []);
   }
   return t;

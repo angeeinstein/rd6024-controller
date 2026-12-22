@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "bench_config.h"
 #include "auto_off.h"
 #include "automation_session.h"
 #include "charge_link.h"
@@ -36,9 +37,9 @@ struct Ev {
 struct Station : AutoPort {
   SimRd60xx sim{rd6024()};
   ManualClock clock;
-  SimTransport transport{sim, clock, 40000, 115200};
+  SimTransport transport{sim, clock, rdtest::wide_bench() ? 95000 : 40000, 115200};
   ModbusMaster master{transport, clock};
-  PollScheduler sched;
+  PollScheduler sched{rdtest::bench_config()};
   SupplyState state;
   const Model* model = nullptr;
   Guard guard;
@@ -218,8 +219,8 @@ struct Station : AutoPort {
           sched.set_model(model);
           if (model) guard.set_hardware(hardware_limits(*model), 0.01f, 0.01f);
         }
-        if (tx.group == GroupId::battery) battery_ms = now;
-        if (tx.group == GroupId::temperature) temperature_ms = now;
+        if (tx.covers(group(GroupId::battery))) battery_ms = now;
+        if (tx.covers(group(GroupId::temperature))) temperature_ms = now;
         if (tx.group == GroupId::status) {
           status_ms = now;
           status_read = true;

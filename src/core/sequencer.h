@@ -1,5 +1,5 @@
 // The program runner (docs/spec/automation.md, "Programs"): a pure state machine that the
-// automation session ticks on every status read (about 5 Hz). It decides; the session writes.
+// automation session ticks on every status read (8 to 9 a second). It decides; the session writes.
 //
 // Every tick takes an AutoReading and returns an AutoCommand: the setpoints the supply should have
 // (always every known field), whether they changed, the outcome, and the events of this tick.

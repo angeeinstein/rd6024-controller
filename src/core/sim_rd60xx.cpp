@@ -1,6 +1,9 @@
 #include "sim_rd60xx.h"
 
+#include <algorithm>
 #include <cmath>
+
+#include "tz_rule.h"
 
 namespace rdc {
 
@@ -66,6 +69,16 @@ SimRd60xx::SimRd60xx(const Model& model, uint16_t firmware, uint8_t address)
 void SimRd60xx::update(int64_t now_ms) {
   auto& r = regs_;
   const Model& m = model_;
+  // The clock runs on from what it was set to; one set to no real date stands still.
+  if (clock_ms_ < 0) clock_ms_ = now_ms;
+  if (const int64_t s = (now_ms - clock_ms_) / 1000; s > 0) {
+    clock_ms_ += s * 1000;
+    const uint16_t* c = &r[reg::kYear];
+    if (const auto shown = clock_seconds(ClockValue{c[0], c[1], c[2], c[3], c[4], c[5]})) {
+      const auto next = clock_registers(tz_local_time(TzRule{}, *shown + s));
+      std::copy(next.begin(), next.end(), r.begin() + reg::kYear);
+    }
+  }
   const uint16_t idiv = current_divisor(m, r[20]).value_or(m.i_div);
   OperatingPoint p;
   LoadModel* load = load_ != nullptr ? load_ : &resistor_;

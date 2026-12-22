@@ -16,7 +16,7 @@ describe('the estimate', () => {
     expect(recordBytes(4, 1)).toBe(52); // 4 + 12 × 4
     expect(bytesPerSecond(4, 1)).toBe(52);
     expect(bytesPerSecond(4, 10)).toBeCloseTo(5.2);
-    expect(bytesPerSecond(4, 0)).toBe(120); // about 5 reads a second
+    expect(bytesPerSecond(4, 0)).toBe(216); // 9 reads a second
   });
 
   it('says how long the free space lasts at this rate (the spec’s example: about 6.5 h)', () => {

@@ -43,6 +43,7 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `modbus_master` | One synchronous Modbus transaction at a time, with statistics |
 | `poll_scheduler` | Which transaction comes next: STOP, writes, status, slow groups; Local mode; link state |
 | `guard` | Limits, power budget, STOP latch, Local, output owner: accept or refuse a setpoint, with a sentence |
+| `tz_rule` | The controller's time zone (a POSIX rule) and when the supply's clock needs setting |
 | `history` | Ring buffer of samples per channel, `since` queries and min/max/mean buckets |
 | `events` | Ring of events with increasing ids |
 | `charge_profile` | Charge profiles (data for one of four methods), batteries, validation, OCV helpers, the built-in profiles |
@@ -171,6 +172,11 @@ pieces fit together, as the firmware's `psu` task will use them.
   `queued / coalesced / full / refused`; `request_stop()`; `set_local(bool, now_ms)`;
   `refresh_all()`, `refresh(GroupId)`; `set_model(const Model*)`; `set_status_hz(float)`;
   `set_battery_fast(bool, now_ms)` (while a charge runs), `battery_period_ms()`.
+- `wide` (config, the firmware's normal way, D21): the status read takes 4..41 in one request, so
+  temperature and battery come with it and the rotation holds only clock, settings, presets and the
+  identity, one per `slow_ms` (1 s). `tx.covers(group)` says what a read brought. After 3 pairs of an
+  unanswered long read and an answered short one, or a refused long read, it goes on with short reads
+  at `narrow_hz` (5); a lost link tries the long read again. `wide()` says which way it is.
 - `LinkState link(now_ms)` → `none / ok / stale / lost / local`; `last_answer_ms()`,
   `identity_known()`, `backoff()`, `effective_status_hz()`.
 - Order: STOP (retried until confirmed, also in Local mode, which it ends) > writes (FIFO; only

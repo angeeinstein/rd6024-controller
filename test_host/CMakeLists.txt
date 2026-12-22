@@ -41,7 +41,7 @@ set(TESTS modbus_rtu rd_models sim_rd60xx modbus_master poll_scheduler guard pen
           json program sequencer regulator auto_off automation_session
           rec_format rec_writer rec_reader long_history rec_csv rec_session query lfs_layout
           scpi modbus_view modbus_framing oncrpc netmask rx_spill
-          sha256 mqtt_topics mqtt_payloads mqtt_commands ha_discovery notify)
+          sha256 mqtt_topics mqtt_payloads mqtt_commands ha_discovery notify tz_rule)
 foreach(t IN LISTS TESTS)
   add_executable(test_${t} test_${t}.cpp test_main.cpp)
   target_include_directories(test_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -51,5 +51,14 @@ foreach(t IN LISTS TESTS)
   # The golden recordings (tools/tests/data/*.rec, *.csv), written by the rec tests with
   # RDC_UPDATE_GOLDEN=1 and read by tools/tests/test_rec2csv.py.
   target_compile_definitions(test_${t} PRIVATE RDC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/data")
+  # Time zone rules and their offsets, written by web/test/zone.test.ts and read by test_tz_rule.
+  target_compile_definitions(test_${t} PRIVATE RDC_ZONES_FILE="${CMAKE_CURRENT_SOURCE_DIR}/data/zones.txt")
   add_test(NAME ${t} COMMAND test_${t})
+endforeach()
+
+# The engines once more as the firmware runs them on the real supply: wide reads, about 105 ms for
+# every answer (bench_config.h).
+foreach(t sequencer regulator auto_off automation_session charge_session)
+  add_test(NAME ${t}_wide COMMAND test_${t})
+  set_tests_properties(${t}_wide PROPERTIES ENVIRONMENT "RDC_WIDE=1")
 endforeach()

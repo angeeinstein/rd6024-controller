@@ -143,6 +143,10 @@ int psu_service_preset_recall(psu_source_t src, int n, char *err, size_t err_len
 // POST /api/supply/clock/sync: sets the supply's clock from the controller's.
 int psu_service_clock_sync(psu_source_t src, char *err, size_t err_len);
 
+// PUT /api/supply/clock {"zone"?, "tz"?, "auto"?}: the time zone (name and POSIX rule together) and
+// whether the supply's clock is set by itself.
+int psu_service_clock_put(psu_source_t src, const char *body, char *err, size_t err_len);
+
 // PUT /api/limits {"v_max"?, "i_max"?, "p_max"?}. The caller checked admin.
 int psu_service_limits_put(psu_source_t src, const char *body, char *err, size_t err_len);
 

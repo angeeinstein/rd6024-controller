@@ -117,6 +117,7 @@ void Regulator::start(int64_t now_ms, const RegulatorConfig& c, const SupplyCaps
   x_ = static_cast<float>(static_cast<double>(u0) * step);
   fixed_ = static_cast<float>(static_cast<double>(units_down(c.adjust_i ? c.v_max : c.i_max, fstep)) * fstep);
   measurable_ = false;
+  last_used_t_ = -1;
   no_load_since_ = -1;
   p_prev_.reset();
   dp_prev_.reset();
@@ -228,12 +229,15 @@ AutoCommand Regulator::tick(const AutoReading& r, bool write_ready) {
     build();
     return cmd_;
   }
-  const bool usable = r.new_status && r.settled && write_ready && r.v && r.i && r.output_on && *r.output_on;
+  const bool usable = r.new_status && r.settled && write_ready && r.v && r.i && r.output_on && *r.output_on &&
+                      (last_used_t_ < 0 || t - last_used_t_ >= (cfg_.adjust_i ? kMinReadingGapIMs : kMinReadingGapMs));
   if (!usable) {
     fill_status(t);
     build();
     return cmd_;
   }
+  const float dt = last_used_t_ < 0 ? kReadingMs : static_cast<float>(t - last_used_t_);
+  last_used_t_ = t;
   const float v = *r.v, i = *r.i, p = v * i;
   p_last_ = p;
   const bool ai = cfg_.adjust_i;
@@ -253,23 +257,28 @@ AutoCommand Regulator::tick(const AutoReading& r, bool write_ready) {
   // How much P still moves after the last write: more than the band (or what one register step of
   // the readings changes) between two readings is "moving". A response that slows down like an
   // exponential (a filament warming, a Peltier element's back-EMF) is extrapolated to where it is
-  // going: p_pred = p + dp x q / (1 - q), q = dp / dp_before (q at most 0.95). Upward decisions use
+  // going: p_pred = p + dp x q / (1 - q), q = dp / dp_before (q at most 0.95). The readings are not
+  // equally far apart (a read of the settings may come between two), so the band counts per 200 ms and q
+  // comes from the slopes: k = ln(slope before / slope) / time between their middles, q = e^(-k dt),
+  // which is dp / dp_before for equal distances. Upward decisions use
   // p_pred, so the loop never stacks a step on a response still under way.
   const float band = ai ? kSettleBandI : kSettleBand;
   const float quant = std::fabs(p) * (caps_.v_step / std::fmax(v, caps_.v_step) + caps_.i_step / std::fmax(i, caps_.i_step));
   const float dp = p_prev_ ? p - *p_prev_ : 0.0f;
-  const bool moving = !p_prev_ || std::fabs(dp) > std::fmax(band * std::fabs(p), quant);
+  const bool moving = !p_prev_ || std::fabs(dp) > std::fmax(band * std::fmin(1.0f, dt / kReadingMs) * std::fabs(p), quant);
   const bool first_after_write = !p_prev_;
   std::optional<float> p_pred;  // where a moving response is going (nullopt: not known yet)
   if (!moving) {
     p_pred = p;
-  } else if (dp > 0 && dp_prev_ && *dp_prev_ > 0 && dp < *dp_prev_) {
+  } else if (dp > 0 && dp_prev_ && *dp_prev_ > 0 && dp / dt < *dp_prev_ / dt_prev_) {
     // Still rising, more slowly: extrapolated. (A falling response, a lamp in V mode cooling its
     // inrush off, is waited out: where it ends is below the reading, so no step up yet.)
-    const float q = std::fmin(0.95f, dp / *dp_prev_);
+    const float k = std::log((*dp_prev_ / dt_prev_) / (dp / dt)) / (0.5f * (dt + dt_prev_));
+    const float q = std::fmin(0.95f, std::exp(-k * dt));
     p_pred = p + dp * q / (1.0f - q);
   }
   dp_prev_ = p_prev_ ? std::optional<float>(dp) : std::nullopt;
+  dt_prev_ = dt;
   p_prev_ = p;
   // I mode: learn n from the response to the last step, once it has settled.
   if (ai && !moving && !first_after_write && have_before_ && measurable_ && p_before_ > 0 && p > 0) {

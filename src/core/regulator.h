@@ -78,6 +78,13 @@ class Regulator {
   static constexpr float kSettleBandI = 0.005f;  // the same in I mode (a lamp's n there is up to 6)
   static constexpr float kStartNI = 6.0f;    // I mode: n assumed before it is measured
   static constexpr float kMinN = 1.5f, kMaxN = 8.0f;  // the range n is learned in (I mode)
+  // Readings closer together than this are left out: "moving" and the extrapolation compare two
+  // neighbouring readings, so their distance must stay about what the bands were made for (5 Hz).
+  static constexpr int64_t kMinReadingGapMs = 180;
+  // I mode needs longer: a hot lamp's power follows I so steeply that one step of the current reading
+  // hides a slow rise. 300 ms keeps slow lamps (time constant up to 4 s) within 4 % above the target.
+  static constexpr int64_t kMinReadingGapIMs = 300;
+  static constexpr float kReadingMs = 200.0f;  // the distance the settling bands are given for
   static constexpr int64_t kNoLoadMs = 10000;  // below the floor at the ceiling this long: no_load
 
   // `c` must pass validate_regulator().
@@ -115,6 +122,8 @@ class Regulator {
   int64_t no_load_since_ = -1;
   std::optional<float> p_prev_;  // the last usable reading since the last write
   std::optional<float> dp_prev_;  // its change from the one before
+  float dt_prev_ = kReadingMs;    // and the time that change took, ms
+  int64_t last_used_t_ = -1;      // when a reading was used last (kMinReadingGapMs)
   float x_before_ = 0, p_before_ = 0;  // before the last step (I mode learns n from it)
   bool have_before_ = false;
   float n_est_ = 2.0f;

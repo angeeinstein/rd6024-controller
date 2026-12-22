@@ -30,8 +30,8 @@ namespace {
 constexpr float kMaxSetpoint = 1000.0f;       // no RD60xx comes near; the supply check does the rest
 constexpr int64_t kMaxForMs = 24LL * 3600 * 1000;
 constexpr int64_t kMaxSettleMs = 3600LL * 1000;
-// A measure step reads at least `samples` status reads, which come at 5 Hz at best.
-constexpr int64_t kSampleMs = 200;
+// A measure step reads at least `samples` status reads, which come 8 to 9 times a second.
+constexpr int64_t kSampleMs = 120;
 
 bool finite(float x) { return std::isfinite(x); }
 

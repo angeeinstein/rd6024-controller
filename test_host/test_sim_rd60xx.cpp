@@ -194,3 +194,17 @@ TEST(range_model_currents_follow_register_20) {
   CHECK_EQ(sim.reg(11), 10000);  // 1 A at /10000
   CHECK_EQ(sim.reg(10), 1000);   // 1 V at /1000
 }
+
+TEST(the_clock_runs_from_what_it_was_set_to) {
+  SimRd60xx sim(*model_by_name("RD6024"));
+  sim.update(1000);
+  CHECK_EQ(sim.reg(reg::kYear), 2026);
+  const uint16_t eve[6] = {2027, 12, 31, 23, 59, 58};
+  for (uint16_t k = 0; k < 6; ++k) sim.set_reg(static_cast<uint16_t>(reg::kYear + k), eve[k]);
+  sim.update(4500);
+  CHECK_EQ(sim.reg(reg::kYear), 2028);
+  CHECK_EQ(sim.reg(reg::kYear + 1), 1);
+  CHECK_EQ(sim.reg(reg::kYear + 2), 1);
+  CHECK_EQ(sim.reg(reg::kYear + 3), 0);
+  CHECK_EQ(sim.reg(reg::kYear + 5), 1);
+}

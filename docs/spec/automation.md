@@ -44,7 +44,7 @@ owns it: the guard's single owner decides (PLAN section 3). STOP always works an
 
 | Number | Value | Why |
 |---|---|---|
-| Engine tick | every status read (about 5 Hz), at the latest 250 ms after the last tick | Steps, conditions and ramps decide on the freshest reading; without readings the timeouts still run. |
+| Engine tick | every status read (8 to 9 a second), at the latest 250 ms after the last tick | Steps, conditions and ramps decide on the freshest reading; without readings the timeouts still run. |
 | Setpoint writes | at most one every 500 ms (2 per second), and only when no write is outstanding. One write is one Modbus transaction for V and I (registers 8–9 together), plus one for the output when it changes as well (a `set` with `on`). | The stock firmware answers fewer than 10 queries per second (PLAN 4.2). The status block takes 5 of them at 5 Hz, the slow groups (temperatures, battery/Ah/Wh, clock, settings, presets) need the rest to stay fresh within a few seconds, and STOP must always find room. Two writes per second leave both. Waiting for the read-back before the next write also means the read-back check always gets a moment to compare. |
 | Ramp resolution | the model's register step (RD6024: 10 mV, 10 mA) | The supply cannot hold anything finer; a smaller change is never written. |
 | Ramp lead | the ramp's value is at most 1 s of its rate (or one register step) ahead of the value last written | On a slow bus (writes outstanding, back-off) the ramp gets longer instead of jumping. |
@@ -163,7 +163,7 @@ decides) refuses, each with a sentence:
 6. More than 256 result rows over all passes; a `wait_until` whose `for_s` is not shorter than its
    `timeout_s` (it could never end in time).
 7. Steps that alone take longer than `max_duration_s` (holds, ramps at their rate, settling and
-   0.2 s per sample; a `wait_until` counts 0).
+   0.12 s per sample; a `wait_until` counts 0).
 
 At the start, `check_program_supply()` walks the program as it runs (each repeat's block twice, so
 that the step from its end back to its start is seen), with every value rounded to the register grid
@@ -464,8 +464,9 @@ Tested only against the simulated RD6024 (`test_host/`): every step, condition a
 on a resistor and a diode, constant power on the three load models, STOP, the front panel, link
 loss, failed and refused writes, the read-back, the reboot refusal and auto-off. Not tested yet:
 
-- The poll budget with 2 setpoint writes per second on the real bus (phase 0 measures the rate):
-  that the status stays at 5 Hz and the slow groups fresh.
+- The poll budget with 2 setpoint writes per second on the real bus: an answer takes about 105 ms and
+  a write 143 ms, so 6 to 7 readings a second should remain. The engines' tests run with these times
+  too (`RDC_WIDE=1`).
 - How fast the RD6024's own measurement follows a new setpoint. The engines read only after the
   write was confirmed and at least 500 ms after it; a slower measurement would make sweep points
   and the constant-power loop read early. `settle_s` covers sweeps; constant power may need a

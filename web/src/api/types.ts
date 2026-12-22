@@ -57,6 +57,8 @@ export interface Security {
 export interface Status {
   t_ms: number;
   utc: Utc;
+  /** the controller's time zone; null: not set yet (absent from firmware before 0.1.5) */
+  zone?: { name: string; tz: string } | null;
   uptime_s: number;
   fw: { version: string; ui_hash: string };
   wifi: { sta: WifiSta; ap: WifiAp };
@@ -257,6 +259,18 @@ export interface Supply {
   presets: Preset[];
   calibration: Record<string, number | string | null>;
   modbus: ModbusStats;
+  /** absent from firmware before 0.1.5 */
+  clock?: SupplyClock;
+}
+
+/** The supply's own clock and the time zone it is set in. */
+export interface SupplyClock {
+  /** the date and time it shows ("2026-12-22T10:15:03", local, no offset); null: not read */
+  shown: string | null;
+  /** the controller sets it by itself */
+  auto: boolean;
+  zone: string | null;
+  tz: string | null;
 }
 
 export interface PresetWrite {

@@ -34,6 +34,8 @@ constexpr KnownEvent kEvents[] = {
     {"write_failed", W, false, "Write to the supply failed", nullptr},
     {"front_panel_change", W, false, "Changed at the front panel", nullptr},
     {"limits_changed", I, false, "Limits changed", nullptr},
+    {"supply_clock", I, false, "Supply's clock set", nullptr},
+    {"time_zone", I, false, "Time zone changed", nullptr},
     {"local_on", I, false, "Local mode on", nullptr},
     {"local_off", I, false, "Local mode off", nullptr},
     {"sim_on", I, false, "Simulator on", nullptr},

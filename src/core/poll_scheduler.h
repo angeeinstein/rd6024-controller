@@ -29,6 +29,15 @@
 //      clock, settings, presets, and the identity every tenth rotation. Groups marked by
 //      refresh_all() go first.
 //
+// Wide reads (config.wide, the firmware's normal way): the stock firmware answers about 9 requests
+// a second whatever their length (docs/hardware/rd6024.md), so the status read takes the
+// temperatures and the battery group along: registers 4..41 in one request. Then 4 has nothing
+// left to do, and 5 reads only the clock, the settings, the presets and the identity: one at a time
+// between two status reads, every slow_ms, or at once when refresh() asked for it. A supply that
+// does not answer the long request but does answer the short one gets the short reads above, at
+// narrow_hz: after kWideStrikes such pairs in a row, or at once when it refuses it (an exception).
+// The wide read is tried again after a lost link.
+//
 // Adaptive: every timeout, CRC or frame error halves the rate (down to 1/8); ten good
 // transactions in a row undo one step. Local mode: no traffic at all, so the supply's keypad
 // unlocks within 3 s; only a pending STOP is sent.
@@ -71,6 +80,10 @@ struct PollTx {
   uint32_t tag = 0;                 // the writer's tag from queue_write() (0: none)
 
   bool none() const { return kind == PollKind::none; }
+  // The read brings every register of this group.
+  bool covers(const Group& g) const {
+    return kind == PollKind::read && g.start >= start && g.start + g.count <= start + count;
+  }
   // Writes of one register use function 6, longer ones function 16.
   bool single() const { return count == 1; }
 };
@@ -86,12 +99,15 @@ struct SchedulerConfig {
   float status_hz = 5.0f;          // target rate of the status block
   int64_t stale_after_ms = 1000;
   int64_t lost_after_ms = 5000;
-  uint8_t max_backoff = 3;         // the rate halves per step: 5, 2.5, 1.25, 0.625 Hz
+  uint8_t max_backoff = 3;         // the rate halves per step: at 5 Hz 2.5, 1.25, 0.625
   uint16_t ok_to_recover = 10;     // good transactions in a row to undo one step
   uint8_t identity_every = 10;     // identity in the slow rotation every n-th rotation
   uint8_t write_attempts = 3;      // tries per write after timeouts or CRC errors (not STOP)
   uint8_t writes_before_status = 2;  // writes in a row while the status read is overdue
   int64_t battery_fast_ms = 1000;  // battery group period in fast mode (set_battery_fast)
+  bool wide = false;               // read 4..41 at once in place of the status block
+  float narrow_hz = 5.0f;          // the status rate once a wide config fell back to short reads
+  int64_t slow_ms = 1000;          // wide: one slow group per this time (3 groups: each every 3 s)
 };
 
 enum class QueueResult : uint8_t {
@@ -116,6 +132,11 @@ class PollScheduler {
   // Target status rate, clamped to 0.1..50 Hz.
   void set_status_hz(float hz);
   const SchedulerConfig& config() const { return config_; }
+  // Status reads are wide now (configured, and the supply answers them).
+  bool wide() const { return config_.wide && !wide_failed_; }
+  static constexpr uint16_t kWideStart = 4;    // temperatures 4..7, status 8..20, battery 32..41
+  static constexpr uint16_t kWideCount = 38;
+  static constexpr uint8_t kWideStrikes = 3;   // long unanswered, short answered: this often in a row
 
   // `tag` names the writer (the firmware: an instrument-interface client), so a failure can be
   // reported to it alone; it comes back in the write's PollTx. A coalesced write takes the newest tag.
@@ -225,6 +246,13 @@ class PollScheduler {
   bool last_read_status_ = false;  // the last read was the status block (saturated-bus fairness)
   int64_t next_battery_ms_ = 0;
 
+  bool wide_failed_ = false;   // the supply does not answer the long request: short ones from now on
+  bool try_narrow_ = false;    // the last wide read got no answer: the next one is short, to compare
+  uint8_t wide_strikes_ = 0;
+  int64_t next_slow_ms_ = 0;
+
+  bool wide_slow_due(int64_t now_ms) const;
+  void reset_wide();
   bool battery_due(int64_t now_ms) const;
   PollTx battery_tx(int64_t now_ms);
 

@@ -164,6 +164,8 @@ test('a sweep of an LED: the table, the X–Y chart and the CSV', async ({ page 
   await expect(card).toHaveAttribute('data-outcome', 'running');
   await expect(page.getByTestId('results')).toBeVisible({ timeout: 15_000 });
   await expect(card).toHaveAttribute('data-outcome', 'done', { timeout: 30_000 });
+  await expect(page.getByTestId('run-time')).toHaveAttribute('aria-valuenow', '100'); // done: full, long before its maximum
+  await expect(page.getByTestId('run-time')).toContainText('finished');
   await expect(card).toHaveAttribute('data-end', 'stop_condition');
   await expect(page.getByTestId('run-outcome')).toContainText('Done: a stop condition was met');
   const rows = page.getByTestId('results-table').locator('tbody tr');
