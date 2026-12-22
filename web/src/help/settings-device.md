@@ -19,6 +19,8 @@ An update replaces the firmware and this web page together. Settings are kept.
 
 **Check for updates** asks GitHub for a newer release (at most about a minute). If there is one, **Install** downloads and installs it the same way, with the same conditions; **What is new** opens its release page. If a release has no file the controller can install by itself, open its release page, download the `.bin` and install the file.
 
+Versions marked **Pre-release** on GitHub are not tested on a real supply yet. The check does not offer them; to try one, download its `.bin` and install the file.
+
 If the new firmware does not start, the controller goes back to the old one by itself.
 
 ## What you see and what to do

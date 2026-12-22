@@ -4,6 +4,9 @@ name: CI
 # once, and so does every push after that, and every push to main. The repository is public, so
 # minutes are free, but the habit keeps runs meaningful. "Run workflow" runs it by hand (also on a
 # branch without a pull request).
+#
+# On main, once every check has passed, the last job publishes a firmware version that is not
+# released yet as a GitHub pre-release (RELEASING.md).
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -13,12 +16,25 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces a pull request's run. On main a run that has started always finishes, as it
+  # may be publishing; one still waiting for it is replaced by a newer push, whose version contains it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    name: firmware version (raised when the firmware changed)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the released versions are the tags
+      # A pull request is checked out merged into its base: HEAD^1 is that base.
+      - run: python3 tools/release.py check ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
+
   tools:
     name: tools (Python ${{ matrix.python }}, ${{ matrix.os }})
     if: ${{ !github.event.pull_request.draft }}
@@ -102,3 +118,22 @@ jobs:
           name: firmware-esp32s3
           path: .pio/build/esp32s3/firmware.bin
           if-no-files-found: error
+
+  release:
+    name: publish a new version as a pre-release
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    needs: [version, tools, core, web, firmware]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # only this job, only on main: it creates the tag and the release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4   # the image the firmware job built, not a second build
+        with:
+          name: firmware-esp32s3
+          path: ${{ runner.temp }}/firmware
+      - run: python3 tools/release.py publish "$RUNNER_TEMP/firmware/firmware.bin"
+        env:
+          GH_TOKEN: ${{ github.token }}

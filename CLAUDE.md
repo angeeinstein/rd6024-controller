@@ -35,6 +35,7 @@ sources of lessons, not templates to copy.
 python -m unittest discover -s tools/tests -v        # tools: probe, simulator, embed script, profiles
 python tools/gen_profiles.py --check                 # charge profiles valid and built in
 python tools/gen_programs.py --check                 # example programs built in
+python tools/release.py check --base origin/main     # version raised if the firmware changed (git fetch --tags first)
 ```
 
 ```bash
@@ -90,12 +91,15 @@ The last line builds the firmware. It also builds the web UI and embeds it, thro
   ones silently 404.
 - **Internal RAM is the real limit.** Tasks that never write flash get PSRAM stacks. Print heap at
   each boot stage.
-- **`FIRMWARE_VERSION` is a manual semantic version.** Bump it only when the owner publishes a
-  release.
+- **Every pull request that changes the firmware or the web UI raises the last number of
+  `FIRMWARE_VERSION`** and gives it a section in the CHANGELOG. CI checks this, and publishes the
+  version as a GitHub pre-release after the merge (RELEASING.md, D18). The owner decides on the first
+  two numbers, and on making a pre-release a full release after testing it on the board.
 
 ## Documentation
 
-- **CHANGELOG.md:** every user-facing change gets a line under `## [Unreleased]`.
+- **CHANGELOG.md:** every user-facing change gets a line: under the new version's section when the
+  firmware changes, otherwise under `## [Unreleased]`. The next version takes those lines along.
 - **Decisions** go in PLAN section 11 (later `docs/decisions.md`): numbered, dated, with the
   reason, so they are not re-argued. A decision the owner made is changed only with the owner.
 - **README and the docs:** keep them current when behaviour or setup changes.
