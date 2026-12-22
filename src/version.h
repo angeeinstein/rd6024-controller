@@ -2,14 +2,15 @@
 
 // Firmware identity. Single source of truth:
 // - the root CMakeLists.txt reads FIRMWARE_VERSION into PROJECT_VER (the image header);
-// - pkg_firmware.py names the OTA image dist/<FIRMWARE_NAME>-v<FIRMWARE_VERSION>.bin and tags the
-//   GitHub release v<FIRMWARE_VERSION>;
+// - CI publishes it from main as the GitHub pre-release v<FIRMWARE_VERSION> (tools/release.py), with
+//   the image named <FIRMWARE_NAME>-v<FIRMWARE_VERSION>.bin (pkg_firmware.py: the same name in dist/);
 // - the GitHub OTA picks the release asset <FIRMWARE_NAME>-v<version>.bin.
 //
-// FIRMWARE_VERSION is a manual semantic version (CLAUDE.md): bump it only when the owner
-// publishes a release. The build date comes from esp_app_get_description(), not __DATE__.
+// Raise the last number in every pull request that changes the firmware (CLAUDE.md); CI checks it. The
+// owner decides on the first two. Always three numbers, no "-beta": the version that was tested as a
+// pre-release becomes the full release as the same file. The build date comes from esp_app_get_description(), not __DATE__.
 #define FIRMWARE_NAME "rd6024-controller"
-#define FIRMWARE_VERSION "0.1.0"
+#define FIRMWARE_VERSION "0.1.1"
 
 // The public GitHub repository whose releases the device installs from (PLAN 9.1).
 #define FIRMWARE_GITHUB_REPO "angeeinstein/rd6024-controller"

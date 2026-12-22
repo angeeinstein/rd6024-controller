@@ -1,11 +1,19 @@
 # Changelog
 
-Every user-facing change gets a line under `## [Unreleased]` (Added / Changed / Fixed). A release
-turns that section into its notes.
+Every user-facing change gets a line (Added / Changed / Fixed) under the version it comes with; that
+section becomes the release notes. Changes that are not part of the firmware wait under
+`## [Unreleased]` for the next version.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
+The first published version.
+
 ### Added
+- Firmware releases on GitHub, published by CI: every new version appears as a pre-release, and
+  becomes a full release once it is tested on the board. *Check for updates* offers full releases
+  only.
 - The admin PIN can be switched off (Settings › Device and firmware › Security, *Ask for the admin
   PIN*), and a new controller starts with it off (PLAN D17). Switching it on always sets a new PIN
   (not 1234); switching it off asks for the PIN once more. A controller that already had a PIN of

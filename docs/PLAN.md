@@ -575,7 +575,7 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
 ## 9. Repository, build, release
 
 Build and release follow **VibraShock**: PlatformIO pinned to `espressif32@6.7.0` (ESP-IDF 5.2.1,
-the same as can-tool), on Windows with PowerShell. Releases are built locally, never on GitHub.
+the same as can-tool), on Windows with PowerShell. Releases are built and published by CI (D18).
 
 ```
 rd6024-controller/
@@ -593,7 +593,7 @@ rd6024-controller/
 ├── web/                      React + TypeScript + Vite app (package.json, src/, tests)
 ├── test/                     Unity tests of core/ on the PC (pio test -e native)
 ├── tools/                    embed_web.py (pre-build: npm build → gzip → C arrays) · rd_probe.py (phase 0) · rd_sim.py (Modbus RTU simulator on a serial port)
-├── pkg_firmware.py           dist/rd6024-v<ver>.bin; `pio run -t release` → GitHub release
+├── pkg_firmware.py           copies the image to dist/rd6024-controller-v<ver>.bin
 ├── provisioning/             make_image.py (full-flash image) · flasher.pyw (Tkinter, esptool)
 ├── CHANGELOG.md · ARCHITECTURE.md · RELEASING.md · CLAUDE.md
 └── docs/                     PLAN.md · decisions.md · status.md · hardware/rd6024.md · help/
@@ -626,10 +626,10 @@ rd6024-controller/
   - **A supply that is not connected or does not answer must never roll back an update.** It is
     shown as "supply not found" instead.
 - **Releases:**
-  - `FIRMWARE_VERSION` is bumped only on purpose.
-  - The CHANGELOG `## [Unreleased]` becomes the release notes.
-  - `pio run -t release` runs `gh release create`, with the same guards as VibraShock: clean tree,
-    HEAD pushed, tag new.
+  - Every pull request that changes the firmware raises `FIRMWARE_VERSION`; CI checks it.
+  - After the merge CI publishes that version as a pre-release (`tools/release.py`), with its
+    CHANGELOG section as the notes. The device does not offer pre-releases.
+  - The owner tests it on the board and turns it into a full release: the same file, no new build.
 - **First flash:** a full-flash image plus `flasher.pyw` (or esptool-js in the browser). After that
   only OTA.
 - **Safe boot:** the output state is not touched at boot, so a reboot never switches a running
@@ -739,6 +739,7 @@ changing the core.
 | D15 | 2026-12-20 | An armed auto-off (manual mode) is re-armed after a controller reboot, but only when the output is still on with the same setpoints as before; otherwise it is not, and an event says so | Owner: without it a reboot would silently drop "off after 2 h" and leave the output on |
 | D16 | 2026-12-20 | Recordings are stored in a compact binary format (fixed-size records with a CRC-16 each; per time step the minimum, maximum and mean), on the flash and later on the SD card alike; CSV is made on download (`/api/recordings/<id>/csv`) and by `tools/rec2csv.py` from the raw files. This replaces the CSV files on the card that section 9.2 first planned. | The flash has 1.8 MB: a value takes 4 bytes instead of about 8 as text, so a recording lasts about twice as long. A fixed record size lets the chart read any time range by arithmetic instead of scanning, and a torn write loses one record, which the CRC finds. One format and one reader for the flash and the card. The cost: a card file does not open in Excel without the export or the tool. |
 | D17 | 2026-12-22 | The admin PIN can be switched off under Settings › Device and firmware, and a new controller starts with it off. Switching it on always sets a new PIN (not 1234). A controller that already had a PIN of its own keeps asking for it after the update. Switching it off needs the PIN while it is on. | Owner: on a bench at home the PIN only gets in the way, for example when changing networks. Whoever can reach the controller can already switch the output, so the PIN guards little there; it is for shared networks, where it can be switched on. |
+| D18 | 2026-12-22 | CI builds and publishes the releases: a merge to `main` with a new `FIRMWARE_VERSION` becomes a GitHub pre-release once every check has passed. After a test on the board the owner makes it a full release, without a new build. The version has no "-beta" in it. This replaces "releases are built locally", taken over from VibraShock. | Owner. The repository is public, so the build minutes are free, and no build tools or GitHub login are needed to publish. Passing checks do not prove that a version runs on the board (the boot loop and the Wi-Fi crash of 2026-12-22 passed them), so the device is offered only what was tested there, and as exactly the file that was tested. |
 
 These move to `docs/decisions.md` with the first code.
 
