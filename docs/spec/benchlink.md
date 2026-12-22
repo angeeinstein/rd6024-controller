@@ -1,0 +1,199 @@
+# Benchlink: design and suggested changes
+
+**Status: draft for review with the owner. Nothing here is built yet.**
+
+Part A is what this controller will offer to Benchlink. Part B lists what should change in
+Benchlink itself. The owner decides which of those changes are made; the agreed ones are handed over
+as a pull request, and the Claude Code session that works on Benchlink builds them. Nothing in the
+Benchlink repository is changed from here (D4).
+
+It was written from Benchlink's code at commit `cf12c4b` (2026-12-22): the protocol, the ESP32
+library 0.2.0, the hub and the dashboard.
+
+## Part A: what the controller offers
+
+### Connection
+
+- **Settings › Benchlink**: paste a pairing link from the Benchlink dashboard (or type the address,
+  device ID and key), see the connection state, switch it off, forget it. The key is stored in the
+  controller, is never shown again and is not in the configuration backup.
+- It runs in its own task. A slow or missing connection never holds up the supply, the charger or
+  the web page.
+- When the connection is lost, the output and everything running **go on by default**, because the
+  charger and the programs supervise themselves in the controller. A setting can switch the output
+  off after a chosen time instead.
+
+### Rules that stay in the controller
+
+- Every setpoint passes the same guard as everywhere else, with the same limits.
+- **STOP** from Benchlink does exactly what the STOP button does: output off, everything ends, and
+  the output stays locked until somebody releases it.
+- While a charge or a program controls the output, `set_output` is refused with a sentence that
+  says why.
+- A value that is not known is sent as "unknown", never as 0.
+
+### Actions
+
+Who may use them: **free** (AI agents too), **ask first** (an AI agent only when you asked for
+exactly this), **dashboard** (only a person). A person in the dashboard may always use all of them.
+
+| Area | Actions | AI agents |
+|---|---|---|
+| Output | `get_status`, `set_output`, `set_protection` (OVP, OCP), `get_presets`, `save_preset`, `recall_preset`, `get_auto_off`, `set_auto_off` | free |
+| | `emergency_stop` | always |
+| | `release_stop`, `reset_protection` | dashboard |
+| Limits | `get_limits` | free |
+| | `set_limits` | ask first |
+| Charging | `list_charge_profiles`, `list_batteries`, `check_charge`, `get_charge_status`, `get_charge_history`, `stop_charge` | free |
+| | `start_charge`, `save_battery`, `delete_battery` | ask first |
+| Programs | `list_sequences`, `get_sequence`, `save_sequence`, `delete_sequence`, `check_sequence`, `run_sequence`, `run_constant_power`, `get_sequence_status`, `get_sequence_results`, `stop_sequence` | free |
+| Recording | `list_recordings`, `start_recording`, `stop_recording`, `add_marker`, `get_recording_data`, `get_recording_csv`, `get_history` | free |
+| | `delete_recording` | ask first |
+| Waiting | `wait_until` (a charge, a program or the readings are done or settled; up to 280 s) | free |
+| Supply and controller | `get_info`, `get_health` | free |
+| | `set_supply_settings` (backlight, buzzer, output on at power-up, …) | ask first |
+| | `check_update`, `install_update` (refused while the output is on) | dashboard |
+
+A sweep is a program (`run_sequence` takes a stored one or a whole program in the call).
+
+**Not offered on purpose:**
+
+- *Wi-Fi, MQTT, notification and interface settings:* they hold passwords, and one mistake cuts the
+  connection they came in through. They stay on the controller's own page.
+- *Calibration and the supply's boot loader:* never written by anything (hardware safety rules).
+- *Raw SCPI:* it would go around the levels in the table, and it can do nothing the actions cannot.
+
+### Live values and events
+
+- Channels: `out1.v`, `out1.i`, `out1.p`, `out1.on`, `out1.v_set`, `out1.i_set`, `out1.cc`, `in.v`,
+  `temp.int`, `temp.ext`, `bat.v`, `bat.ah`, `bat.wh`, `charge.soc`, `run.progress`. One sample a
+  second, four a second while somebody watches (B4).
+- Events: everything in the controller's own event list from "info" up, with the same names and
+  levels. A cleared condition clears its alarm in the dashboard too (B3).
+
+## Part B: suggested changes in Benchlink
+
+"Why" says what goes wrong or is missing without the change. The order is the suggested priority.
+
+### Needed for a complete and honest integration
+
+**B1. STOP reports what really happened (library).** `onEmergencyStop` takes a function without an
+answer, and the library always replies "safe state applied". Here the "off" still has to travel to
+the supply and be read back, which takes 0.1 to 0.4 s, and the supply may not answer at all.
+Somebody pressing STOP must not be told it worked when it did not.
+*Suggestion:* a second form, `onEmergencyStop([](Reply& r) {...})`, that may `defer()` and then
+answer "output off, confirmed" or an error. The library answers with an error by itself after about
+2 s. The existing form keeps working.
+
+**B2. Structured arguments (library).** Actions can only take numbers, switches, text and choices.
+A program, a battery and a charge request are structures with lists. The hub and the dashboard
+already accept `object` and `array`.
+*Suggestion:* `.object(name, schemaJson)` and `.array(name, schemaJson)`, with the schema passed
+through as it is. The library checks the type, and the action checks the content.
+
+**B3. Fields the protocol has but the library cannot set (library).** `category`, `access_min`,
+`history` and `outputs` in the manifest, and `clears` in events. Without `clears`, an alarm such as
+"protection tripped" stays on the dashboard after it has been reset.
+*Suggestion:* one builder call for each, and a `clears` list for `event()`.
+
+**B4. Live values (library).** Protocol section 3.12 exists in the PC agent and the Android app, not
+in the ESP32 library, so the power panel would move only every 5 s.
+*Suggestion:* announce `telemetry_live` in `hello` and follow the hub's `period_s` and `for_s`.
+
+**B5. Actions that may run beside another one (protocol, hub, library).** The hub sends a device one
+request at a time. While an AI agent waits for a program to finish (up to 5 minutes), nobody else
+can change the output or stop the charge normally; only the emergency stop gets through.
+*Suggestion:* `"concurrent": true` on an action in the manifest. The hub sends such a request at
+once, outside the queue, at most two at a time per device. Everything else stays one after the
+other. The library already has room for four open requests.
+
+**B6. "Unknown" is shown as unknown (dashboard).** When a device sends `null` for `out1.on`, because
+its supply does not answer, the power panel keeps showing the last ON or OFF and says "measured just
+now" (`applyTelemetry` in `worker/src/panels.ts`).
+*Suggestion:* `null` clears the switch, the mode and the setpoints to "–", as it already does for
+voltage and current.
+
+**B7. Pairing for own firmware (library, small text in the dashboard).** Phones and the PC agent pair
+with a link that works once. An ESP32 needs the long key typed or copied. This controller has a web
+page where a link can be pasted.
+*Suggestion:* `benchlink::pair(platform, link, name, label)` in the library, which returns the
+address, ID and key, and a line in **Add device** saying that own firmware can use the link too.
+
+**B8. Memory (library).** Messages are built with the normal allocator. On an ESP32-S3 the scarce
+memory is the internal one, and a manifest with 45 actions is about 25 to 30 KB, built as a document
+and as text.
+*Suggestion:* let the platform supply the allocator for the JSON documents and the big buffers, so
+they go into external memory where there is some. Default: as today.
+
+### Makes it good to use from the dashboard
+
+**B9. `sequencer/1` as a real trait, with a panel.** The roadmap only sketches it. *Suggestion:* the
+names in part A, a common status (`state`, `name`, `step`, `steps`, `progress`, `elapsed_s`,
+`remaining_s`, `text`) and results as columns and rows. The panel: choose a program, check, start,
+progress, stop, results as a table and a curve. The program's own format stays the device's.
+
+**B10. `battery_charger/1`, with a panel.** New. *Suggestion:* the charging actions from part A and a
+common status (`phase`, `text`, `v`, `i`, `ah`, `wh`, `soc`, `remaining_s`, `outcome`). The panel:
+choose a battery, read the check, confirm, then phase, progress and STOP.
+
+**B11. Files as results (protocol, hub, dashboard).** A recording as CSV can only be sent as text:
+the dashboard shows it as a wall of text, and an AI agent gets the first 200,000 characters.
+*Suggestion:* a content item `file` with a name and a type. The dashboard offers **Download**; an AI
+agent gets the size and the first lines. With it a small `recorder/1` trait: list, start, stop, data.
+
+**B12. Choices that come from the device (dashboard).** Which battery or program is meant depends on
+what is stored in the device. In a form that is now a text field for an ID such as `b3`.
+*Suggestion:* the hint `ui.options_from: {"action": "list_batteries", "items": "batteries",
+"value": "id", "label": "name"}` on an argument; the form then shows a list.
+
+**B13. A question that shows the check (dashboard).** For `confirm` the dashboard asks "Run
+start_charge?" and lists the arguments. What a person must read before charging is "4 cells of NMC,
+to 16.80 V at 2.50 A".
+*Suggestion:* `"check_action": "check_charge"` on an action. The dashboard runs that one first with
+the same arguments and shows its text in the question, or the refusal.
+
+**B14. More in the power panel (trait `power_output/1`, dashboard).** All optional:
+- `out1.cc` as a channel. Today the panel guesses CV or CC from the numbers.
+- `locked` in the status, with a sentence: STOP is active, a charge controls the output, the front
+  panel is in use. The panel shows it and offers **Release STOP** when the device has
+  `release_stop`.
+- `ovp` and `ocp` next to the setpoints.
+
+**B15. Who asked (library).** The hub sends who made a request (`by`), but the library drops it.
+*Suggestion:* `r.by()`. The controller's event list then says "Output on, by Claude".
+
+### Nice to have
+
+**B16. A shorter first answer for AI agents (hub).** `describe_device` returns every action with its
+full schema, for 45 actions roughly 8,000 to 10,000 tokens each time. *Suggestion:* above about 20
+actions, names and descriptions only, and the schemas on request
+(`describe_device(device_id, actions: [...])`).
+
+**B17. A new manifest without a new connection (protocol, hub, library).** Ranges depend on the
+connected supply and on the limits. *Suggestion:* a `manifest` message from the device. Without it,
+the controller reconnects, which works, but shows it offline for a moment.
+
+**B18. A link to the device's own page (manifest, dashboard).** *Suggestion:* `local_url`, shown as
+**Open its own page**. It only works in the same network.
+
+### Considered and not suggested
+
+- **The controller's whole web page through Benchlink.** It would bring every function at once, but
+  as a second way around Benchlink's access levels and its log, and with much more traffic than the
+  ESP32 should carry.
+
+## Questions for the owner
+
+1. **Which of B1 to B18?** Recommended: all of B1 to B15. B16 to B18 can come later.
+2. **May an AI agent release a STOP or reset a protection?** Recommended: no, only a person in the
+   dashboard or at the device. Whoever pressed STOP had a reason.
+3. **What happens to the output when Benchlink is gone?** Recommended: it goes on, with the setting
+   to switch it off after a time.
+4. **Is anything missing in the table, or in the wrong column?**
+
+## How it will be tested
+
+- The part that translates between Benchlink and the controller is portable and runs on the PC
+  against the simulated supply, checked by Benchlink's own test tool (`benchlink_agent.conform`).
+- Then on the board with the simulated supply, against the real hub.
+- Then with the real supply, after the owner's OK.
