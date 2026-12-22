@@ -262,12 +262,14 @@ Guiding rules:
 
 ### 4.2 Poll scheduler (the budget matters)
 
-With about 5–10 transactions per second (measured in phase 0):
+The supply answers about 9 requests per second, whatever their length (measured in phase 0; D21):
 
-- **Fast block:** one read of registers 8–18 every cycle. This gives setpoints, measurements,
-  V in, protection, CV/CC and output in one transaction. The target is 4–5 Hz.
-- **Slow groups**, one per cycle in rotation: temperatures, battery/Ah/Wh, clock, settings,
-  presets. Each is fresh every few seconds.
+- **One long read** of registers 4–41 every cycle: temperatures, setpoints, measurements, V in,
+  protection, CV/CC, output, battery voltage, probe temperature, Ah and Wh in one transaction, 8 to 9
+  times a second.
+- **Slow groups**, one per second in rotation: clock, settings, presets. Each is fresh every 3 s.
+- **A supply that does not answer the long read** but does answer short ones gets registers 8–18 at
+  5 Hz and the other groups one per cycle in rotation.
 - **Writes** go between reads, ahead of slow groups. STOP is first. Repeated writes of the same
   register are merged, so a slider sends only its last value.
 - **Adaptive:** a timeout or CRC error lowers the rate and raises a counter shown under *System*.
@@ -709,13 +711,13 @@ changing the core.
 
 | Phase | Status |
 |---|---|
-| 0 | Tools ready (`tools/`, `docs/hardware/phase0.md`); measurements by the owner pending |
-| 1 | Built: core (tested on the PC), web UI (tested against a mock), firmware (builds with 0 warnings, includes a simulated supply). **The firmware has not been started on a board yet.** |
-| 2 | Partly built with phase 1: Control and Supply screens, live chart, presets, settings, limits. Waits for phase 0 for the transport (TTL/RS485), the speed and the new settings registers. |
-| 3 | Not started; after phases 4–6 (D14) |
-| 4 | Automation built in the core and tested in simulation (programs with ramps, holds, conditions, repeats and measurements; sweeps; constant power; auto-off), sharing the charger's session safety; spec in `docs/spec/automation.md`. In the firmware (runs, program library, auto-off re-armed after a reboot, D15) and the web UI (Automation screen), tested against the simulated supply and the mock. Never run on a real supply. Recording in the firmware: named recordings in `/data/rec/` (by hand, with a charge or a run; continued after a restart as a new part), the long history in `/data/hist/` (one file per flash block), markers from the event stream, the CSV export and the chart data (`docs/spec/recording.md`); the recorder's lifecycle tested on the PC with an in-memory file layer (`test_host/test_rec_session.cpp`), the rest built only. |
-| 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot. In the firmware (supply task, battery library and session history on LittleFS, resume from NVS, simulated battery load) and the web UI (Battery screen), tested against the simulated supply and the mock. Never run on a real supply or battery. Max Power and the supply's battery cut-off are not set yet (registers unknown until phase 0). |
-| 6 | Instrument interfaces built (`docs/spec/instruments.md`): SCPI (raw socket and VXI-11), Modbus TCP and the RTU bridge; the protocols in the core, tested on the PC against a fake supply; the server task, settings and API in the firmware, built only (no board yet). Waits for phase 0 for the Riden PC software through the bridge, the settings registers beyond 72 and the speed of forwarded reads. Sweeps/I-V are in phase 4; MQTT, notifications and the remaining help pages are not started. |
+| 0 | Done for the owner's RD6024 (firmware 1.40): speed, block sizes, writes, keypad lock, and which settings have no register (`docs/hardware/rd6024.md`). Open: the 5 V pin of the module connector under load. |
+| 1 | Done: core (tested on the PC), web UI (tested against a mock), firmware. Runs on the owner's ESP32-S3 N16R8 with the real supply since 2026-12-21. |
+| 2 | Done: Control and Supply screens, live chart, presets, settings, limits. TTL over the module connector, about 9 requests a second (D21). |
+| 3 | Next: the design and the changes suggested for benchlink are reviewed with the owner first |
+| 4 | Automation built in the core and tested in simulation (programs with ramps, holds, conditions, repeats and measurements; sweeps; constant power; auto-off), sharing the charger's session safety; spec in `docs/spec/automation.md`. In the firmware (runs, program library, auto-off re-armed after a reboot, D15) and the web UI (Automation screen), tested against the simulated supply and the mock. On the real supply: a voltage sweep with 51 points. Recording in the firmware: named recordings in `/data/rec/` (by hand, with a charge or a run; continued after a restart as a new part), the long history in `/data/hist/` (one file per flash block), markers from the event stream, the CSV export and the chart data (`docs/spec/recording.md`); the recorder's lifecycle tested on the PC with an in-memory file layer (`test_host/test_rec_session.cpp`), the rest built only. |
+| 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot. In the firmware (supply task, battery library and session history on LittleFS, resume from NVS, simulated battery load) and the web UI (Battery screen), tested against the simulated supply and the mock. Never run on a real battery. The supply's Max Power and battery cut-off have no register: they are set on the supply. |
+| 6 | Instrument interfaces built (`docs/spec/instruments.md`): SCPI (raw socket and VXI-11), Modbus TCP and the RTU bridge; the protocols in the core, tested on the PC against a fake supply; the server task, settings and API in the firmware. MQTT with Home Assistant discovery and notifications (ntfy, webhook) likewise (`docs/spec/mqtt-notify.md`). Not yet used with real instrument software, a broker or ntfy; open: the Riden PC software through the bridge. Sweeps/I-V are in phase 4. |
 
 ## 11. Decisions so far
 
@@ -742,15 +744,16 @@ changing the core.
 | D18 | 2026-12-22 | CI builds and publishes the releases: a merge to `main` with a new `FIRMWARE_VERSION` becomes a GitHub pre-release once every check has passed. After a test on the board the owner makes it a full release, without a new build. The version has no "-beta" in it. This replaces "releases are built locally", taken over from VibraShock. | Owner. The repository is public, so the build minutes are free, and no build tools or GitHub login are needed to publish. Passing checks do not prove that a version runs on the board (the boot loop and the Wi-Fi crash of 2026-12-22 passed them), so the device is offered only what was tested there, and as exactly the file that was tested. |
 | D19 | 2026-12-22 | *Offer pre-releases* in the update settings, off by default: with it, the check and the install take the highest version, pre-release or not. The page names a pre-release as one, an install takes exactly the version shown, and the switch is not in the settings backup. | Owner: testing a version on the board should not need a download and an upload by hand. Off by default, because everyone else should get only tested versions (D18). |
 | D20 | 2026-12-22 | One look for every screen (the rules are at the top of `web/src/styles/global.css`): a solid button does something now; a sliding switch is a setting that stays; a selector is one of several, the chosen one with a quiet tint; notes have a tint and an icon and never look like buttons; only STOP is solid red; no coloured edges on panels, no "…" on buttons. The output is a labelled button with a lamp and a line for the state, not a switch. Delete is a red trash can that always asks once. The colours of the quantities are chosen per browser and per theme. | Owner, after a mockup: the coloured edges looked generated, and it was not clear that the old output bar was a button or which way a tap would go. A set of rules keeps later screens the same. The colours are a matter of taste and of eyesight, so they are not in the controller. |
+| D21 | 2026-12-22 | The controller reads registers 4–41 in one request instead of the status block (8–18) plus one other group. A supply that does not answer it falls back to the short reads by itself. | Measured on the owner's RD6024: every answer takes about 105 ms, whatever its length (1 to 120 registers), so the length costs nothing and the number of requests is what limits. 8 to 9 readings a second instead of about 5, and temperatures, battery voltage, Ah and Wh with every one of them. |
+| D22 | 2026-12-22 | The controller sets the supply's clock by itself, in a time zone it stores: the name, and a rule for daylight saving time that the browser works out. The first browser gives its zone when none is stored. Never while a charge or a run controls the output. | The supply's clock shows local time and knows no zones; without a stored zone it would show UTC. The firmware needs no zone database, and the supply is right after every start without a browser. The clock is never urgent, so it waits until nothing else is queued; when its write fails, the writes queued after it still go out. |
 
 These move to `docs/decisions.md` with the first code.
 
 ## 12. Open questions for the owner
 
 1. ~~Board~~: decided, a plain ESP32-S3 board (D1). Still open:
-   - Which exact board and how much flash: N8R8 or N16R8?
    - Is the dongle an original ESP-12F or a newer ESP8684 one? Is it kept as a spare?
-2. ~~Firmware version~~: all versions (D3). The owner's version comes from phase 0.
+2. ~~Firmware version~~: all versions (D3). The owner's supply has 1.40.
 3. ~~Web UI stack~~: React + TypeScript + Vite (D2).
 4. ~~benchlink library~~: changes go into the benchlink repository (D4).
 5. ~~Batteries~~: all standard chemistries (D5).

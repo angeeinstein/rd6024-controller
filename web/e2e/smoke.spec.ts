@@ -143,6 +143,28 @@ test('the browser sets the controller’s clock when it has none', async ({ page
   }).toPass();
 });
 
+test('the browser gives the controller its time zone; the supply’s clock is set by itself or now', async ({ page }) => {
+  const errors = watchErrors(page, []);
+  const status = async () => (await (await page.request.get('/api/status')).json()) as { zone: { name: string; tz: string } | null };
+  await page.goto('/settings/supply');
+  await expect(async () => expect((await status()).zone?.name).toBeTruthy()).toPass();
+  const card = page.getByTestId('supply-clock');
+  const auto = card.getByRole('switch', { name: 'Set the supply’s clock automatically' });
+  await expect(auto).toHaveAttribute('aria-checked', 'true');
+  await card.getByLabel('Time zone', { exact: true }).selectOption('Europe/Vienna');
+  await expect(async () => expect((await status()).zone).toEqual({ name: 'Europe/Vienna', tz: 'STD-1DST,M3.5.0,M10.5.0/3' })).toPass();
+  await auto.click();
+  await expect(auto).toHaveAttribute('aria-checked', 'false');
+  await card.getByRole('button', { name: 'Set the supply’s clock now' }).click();
+  await expect(page.getByText('The supply’s clock was set.')).toBeVisible();
+  await page.reload(); // the zone stays as chosen: the browser gives its own only when there is none
+  await expect(card.getByLabel('Time zone', { exact: true })).toHaveValue('Europe/Vienna');
+  await shot(page, 'supply-clock');
+  await auto.click();
+  await expect(auto).toHaveAttribute('aria-checked', 'true');
+  expect(errors).toEqual([]);
+});
+
 test('set voltage and current, readout follows; a refused setpoint shows the sentence', async ({ page }) => {
   const errors = watchErrors(page, [422]);
   await resetDevice(page);

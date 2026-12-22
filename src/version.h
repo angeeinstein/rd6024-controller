@@ -10,7 +10,7 @@
 // owner decides on the first two. Always three numbers, no "-beta": the version that was tested as a
 // pre-release becomes the full release as the same file. The build date comes from esp_app_get_description(), not __DATE__.
 #define FIRMWARE_NAME "rd6024-controller"
-#define FIRMWARE_VERSION "0.1.4"
+#define FIRMWARE_VERSION "0.1.5"
 
 // The public GitHub repository whose releases the device installs from (PLAN 9.1).
 #define FIRMWARE_GITHUB_REPO "angeeinstein/rd6024-controller"

@@ -31,6 +31,7 @@ import type { Program, Profile, RunCheck } from '../src/api/types';
 import { CHARGE_RECORD, dur as recDur, longHistory, MockRecorder, REC_CHANNEL_TABLE, RUN_RECORD, STEPS_S, synthMinute, type Ctx, type MinuteBucket } from './recorder.ts';
 import { CSV_DEFAULTS, csvProblem, type CsvOptions } from './rec.ts';
 import { MockInterfaces } from './interfaces.ts';
+import { zoneOffset } from '../src/lib/zone.ts';
 import { MockMqtt, MockNotify } from './mqtt.ts';
 import {
   buildProgram,
@@ -207,6 +208,10 @@ export class MockDevice {
   budgetW: number | null = 100;
   /** the controller's clock is not set until NTP or the browser (POST /api/time) sets it */
   clockSet = false;
+  /** the controller's time zone (PUT /api/supply/clock), and whether it sets the supply's clock */
+  zone: { name: string; tz: string } | null = null;
+  clockAuto = true;
+  private clockSynced = false;
   private clockOffset = 0;
   adminPin = ADMIN_PIN;
   /** D17: the PIN can be switched off; then every request has admin rights. On by default here so
@@ -352,6 +357,13 @@ export class MockDevice {
   // ------------------------------------------------------------------ time
   tMs(): number {
     return this.now() - this.bootAt;
+  }
+  /** The date and time on the supply: right once it was set, else as after a flat battery. */
+  private supplyClock(): string | null {
+    if (this.clockAuto && this.clockSet && this.zone) this.clockSynced = true;
+    if (!this.clockSynced || !this.zone) return new Date(Date.UTC(2026, 0, 1) + this.tMs()).toISOString().slice(0, 19);
+    const t = this.now() + this.clockOffset;
+    return new Date(t + zoneOffset(this.zone.name, t)).toISOString().slice(0, 19);
   }
   private utc(): string | null {
     return this.clockSet ? new Date(this.now() + this.clockOffset).toISOString().replace(/\.\d+Z$/, 'Z') : null;
@@ -509,6 +521,7 @@ export class MockDevice {
     return {
       t_ms: this.tMs(),
       utc: this.utc(),
+      zone: this.zone,
       uptime_s: Math.floor(this.tMs() / 1000),
       fw: { version: this.fwVersion, ui_hash: UI_HASH },
       wifi: { sta: { connected: true, ssid: this.staSsid, rssi: -58, ip: '192.168.1.50' }, ap: { ssid: 'RD6024-1A2B3C', ip: '192.168.4.1', clients: 0 } },
@@ -1525,7 +1538,8 @@ export class MockDevice {
           settings: this.settings,
           presets: this.presets,
           calibration: { v_out_zero: 0.012, v_out_scale: 1.0003, i_out_zero: -0.004, i_out_scale: 0.9991, v_back_zero: 0.008, v_back_scale: 1.0002, i_back_zero: 0.002, i_back_scale: 0.9997 },
-          modbus: { baud: 115200, rate_hz: 5, errors: { timeout: 3, crc: 0, exception: 0 }, latency_ms_median: 21 },
+          modbus: { baud: 115200, rate_hz: 8.4, errors: { timeout: 3, crc: 0, exception: 0 }, latency_ms_median: 105 },
+          clock: { shown: this.supplyClock(), auto: this.clockAuto, zone: this.zone?.name ?? null, tz: this.zone?.tz ?? null },
         });
       case 'PUT /api/supply/settings': {
         const allowed = ['backlight', 'buzzer', 'boot_power', 'take_ok', 'take_out', 'logo', 'language'];
@@ -1534,11 +1548,25 @@ export class MockDevice {
         this.settings = { ...this.settings, ...(b as SupplySettings) };
         return ok();
       }
+      case 'PUT /api/supply/clock': {
+        if (b.zone !== undefined || b.tz !== undefined) {
+          if (typeof b.zone !== 'string' || !/^[\w/+-]{1,47}$/.test(b.zone)) return err(422, '"zone" must be the name of a time zone, like Europe/Vienna.');
+          if (typeof b.tz !== 'string' || !/^STD-?\d/.test(b.tz) || b.tz.length > 63) return err(422, '"tz" must be the zone\'s rule, like STD-1DST,M3.5.0,M10.5.0/3.');
+          if (this.zone?.name !== b.zone) this.event('info', 'time_zone', `The controller's time zone is now ${b.zone}.`);
+          this.zone = { name: b.zone, tz: b.tz };
+        }
+        if (b.auto !== undefined) {
+          if (typeof b.auto !== 'boolean') return err(422, '"auto" must be true or false.');
+          this.clockAuto = b.auto;
+        }
+        return ok();
+      }
       case 'POST /api/supply/clock/sync': {
         const u = this.utc();
-        if (!u) return err(409, 'The controller’s own clock is not set yet, so there is nothing to copy to the supply.');
+        if (!u) return err(409, "The controller's clock is not set yet (no internet time and no browser time).");
+        if (!this.zone) return err(409, 'The controller does not know its time zone yet. Choose it under Settings, Supply.');
         if (this.linkOverride !== 'ok') return err(409, 'The supply is not answering right now; try again when the link is back.');
-        this.event('info', 'clock_sync', `The supply’s clock was set to ${u.replace('T', ' ').replace('Z', ' UTC')}.`);
+        this.clockSynced = true;
         return ok();
       }
       case 'GET /api/limits':

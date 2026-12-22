@@ -22,6 +22,9 @@
 // | psu       | sim          | u8 (0/1)             | simulated supply instead of the UART          | 0 (real supply)       | 0.1.0 |
 // | psu       | sim_model    | str, model name      | simulated model ("RD6024")                    | "RD6024"              | 0.1.0 |
 // | psu       | sim_mohm     | u32, milliohm        | simulated resistive load                      | 10000 (10 ohm)        | 0.1.0 |
+// | psu       | tz           | str, < 64 chars      | the controller's time zone as a POSIX rule (core/tz_rule.h), for the supply's clock | no zone: the clock is not set | 0.1.5 |
+// | psu       | tz_name      | str, < 48 chars      | the name of that zone ("Europe/Vienna")       | no zone               | 0.1.5 |
+// | psu       | clock_auto   | u8 (0/1)             | set the supply's clock by itself              | 1 (on)                | 0.1.5 |
 // | psu       | pname1..9    | str, < 25 chars      | names of presets M1..M9 (the supply has none) | no name               | 0.1.0 |
 // | psu       | sim_load     | u8 (0/1)             | simulated load: 0 resistor (sim_mohm), 1 battery (sim_batt) | 0 (resistor) | next  |
 // | psu       | sim_batt     | blob, SimBatteryBlob v1 (psu_service.cpp): version, cells, profile_id, capacity_ah, soc, probe | simulated battery | li-ion-nmc-4v20, 1 cell, 2 Ah, 30 % | next |

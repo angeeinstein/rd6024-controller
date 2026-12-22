@@ -1,12 +1,13 @@
 /* Settings › Supply: what the supply is, its own settings, presets M1–M9, its clock, the
    Modbus statistics and the calibration values (read only). */
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { api, errorMessage } from '../../api/client';
-import type { Preset, Supply, SupplySettings } from '../../api/types';
+import type { Preset, Supply, SupplyClock, SupplySettings } from '../../api/types';
 import { download } from '../../chart/ChartPanel';
 import { fmt, fmtU, isNum } from '../../lib/format';
 import { useLoad } from '../../lib/hooks';
 import { modelInfo } from '../../lib/models';
+import { allZones, browserZone, zoneRule } from '../../lib/zone';
 import { useApp } from '../../store/app';
 import { Card, LoadState, Row, Toggle } from '../../ui/Card';
 import { Modal } from '../../ui/Modal';
@@ -51,7 +52,7 @@ export default function SupplyPage() {
       </Card>
       {data ? <SettingsCard s={data.settings} save={save} /> : null}
       {data ? <PresetsCard supply={data} reload={reload} /> : null}
-      <ClockCard />
+      <ClockCard c={data?.clock} reload={reload} />
       {data ? <ModbusCard d={data} /> : null}
       {data ? <CalibrationCard d={data} /> : null}
     </>
@@ -101,7 +102,7 @@ function SettingsCard({ s, save }: { s: SupplySettings; save: (p: SupplySettings
       {s.max_power !== undefined ? <Row k="Max power (supply)">{fmtU(s.max_power, 'W', 0)}</Row> : null}
       {s.cutoff_current !== undefined ? <Row k="Battery cut-off current">{fmtU(s.cutoff_current, 'A', 2)}</Row> : null}
       {s.cutoff_temp !== undefined ? <Row k="Battery cut-off temperature">{fmtU(s.cutoff_temp, '°C', 0)}</Row> : null}
-      <p className="muted small">More settings (update rate, max power, temperature unit, the charger’s cut-off values) appear here once their registers are known.</p>
+      <p className="muted small">The supply’s other menu settings (update rate, max power, temperature unit, its battery cut-off values) can only be changed on the supply: its connection does not offer them.</p>
     </Card>
   );
 }
@@ -230,27 +231,60 @@ function PresetDialog({ p, close, saved, vMax, iMax }: { p: Preset; close: Close
   );
 }
 
-function ClockCard() {
+function ClockCard({ c, reload }: { c: SupplyClock | undefined; reload: () => void }) {
   const [busy, setBusy] = useState(false);
+  const zones = useMemo(() => allZones([c?.zone ?? null, browserZone()]), [c?.zone]);
+  const run = (p: Promise<unknown>, done: string) => {
+    setBusy(true);
+    p.then(
+      () => toast(done, 'ok'),
+      (e: unknown) => toast(errorMessage(e), 'err'),
+    ).finally(() => {
+      setBusy(false);
+      reload();
+    });
+  };
+  const rule = useMemo(() => {
+    try {
+      return c?.zone ? zoneRule(c.zone) : null;
+    } catch {
+      return null; // a zone this browser does not know
+    }
+  }, [c?.zone]);
   return (
-    <Card title="Clock">
-      <p>The supply’s clock follows the controller’s automatically (internet time, or this browser’s clock as a fallback). Sync it now if the time on the supply is wrong.</p>
+    <Card title="Clock" sub="the clock on the supply’s display" testId="supply-clock">
+      {c ? (
+        <>
+          <Row k="The supply shows">{c.shown ? c.shown.replace('T', ' ') : '—'}</Row>
+          <div className="row">
+            <span className="k">
+              Set it automatically
+              <small className="muted block">After a start, and whenever it is more than 3 s off</small>
+            </span>
+            <span className="v">
+              <Toggle label="Set the supply’s clock automatically" on={c.auto} disabled={busy} onChange={(auto) => run(api.clock({ auto }), 'Saved.')} />
+            </span>
+          </div>
+          <div className="row">
+            <span className="k">Time zone</span>
+            <span className="v">
+              <select value={c.zone ?? ''} disabled={busy} aria-label="Time zone" onChange={(e) => run(api.clock({ zone: e.target.value, tz: zoneRule(e.target.value).tz }), 'Time zone saved.')}>
+                {c.zone ? null : <option value="">not set</option>}
+                {zones.map((z) => (
+                  <option key={z} value={z}>
+                    {z.replace(/_/g, ' ')}
+                  </option>
+                ))}
+              </select>
+            </span>
+          </div>
+          {rule && !rule.exact ? <p className="note">This time zone changes its clocks on days without a yearly rule. Open this web interface after such a change, so the controller gets the new time.</p> : null}
+          {c.zone ? null : <p className="note">The controller needs a time zone before it can set the supply’s clock.</p>}
+        </>
+      ) : null}
       <div className="btnrow">
-        <button
-          className="btn"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            api
-              .clockSync()
-              .then(
-                () => toast('The supply’s clock was set.', 'ok'),
-                (e: unknown) => toast(errorMessage(e), 'err'),
-              )
-              .finally(() => setBusy(false));
-          }}
-        >
-          Sync the supply’s clock now
+        <button className="btn" disabled={busy} onClick={() => run(api.clockSync(), 'The supply’s clock was set.')}>
+          Set the supply’s clock now
         </button>
       </div>
     </Card>

@@ -150,7 +150,7 @@ export function SweepCard() {
           <Field label="Settle time per point" hint="before the readings">
             <DurationInput value={settle} onChange={setSettle} label="Settle time" testId="q-sweep-settle" />
           </Field>
-          <Field label="Readings averaged" hint="1 to 50, 0.2 s each">
+          <Field label="Readings averaged" hint="1 to 50, about 0.1 s each">
             <NumInput value={samples} onChange={setSamples} label="Readings averaged" testId="q-sweep-samples" />
           </Field>
           <Field label="Name (optional)">

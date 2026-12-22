@@ -245,7 +245,7 @@ TEST(constant_power_with_a_duration_ends_as_done) {
 // ---- review fixes ---------------------------------------------------------------------------------
 
 TEST(constant_power_on_a_lamp_in_i_mode_settles_without_overshoot) {
-  for (int64_t tau : {400, 2000}) {
+  for (int64_t tau : {400, 2000, 4000}) {
     Station s;
     LampLoad lamp(12.0f, 21.0f, 10.0f, tau);
     s.sim.set_load(&lamp);
@@ -256,8 +256,24 @@ TEST(constant_power_on_a_lamp_in_i_mode_settles_without_overshoot) {
     // One register step of I changes a hot lamp's power by about 5.7 x 10 mA / 1.6 A = 3.5 %.
     CHECK(settled_within(tr, from, 15.0f, 0.04f));
     CHECK(reversals(tr.i_set, from) <= 2);
-    CHECK(*std::max_element(tr.p.begin(), tr.p.end()) <= 15.0f * 1.06f);
+    CHECK(*std::max_element(tr.p.begin(), tr.p.end()) <= 15.0f * 1.045f);
   }
+}
+
+TEST(constant_power_on_a_lamp_does_not_depend_on_when_the_reads_come) {
+  // The clock, the settings and the presets are read in between, so the readings are not evenly spaced.
+  for (int64_t tau : {1000, 3000})
+    for (float w : {8.0f, 18.0f})
+      for (int64_t phase : {1, 390, 650}) {
+        Station s;
+        LampLoad lamp(12.0f, 21.0f, 10.0f, tau);
+        s.sim.set_load(&lamp);
+        s.loop_for(phase);
+        REQUIRE(s.start(cfg(w, 14, 3, true)).ok);
+        const Trace tr = run(s, 45000);
+        CHECK(*std::max_element(tr.p.begin(), tr.p.end()) <= w * 1.045f);
+        CHECK(settled_within(tr, tr.p.size() - 20, w, 0.045f));
+      }
 }
 
 TEST(constant_power_never_raises_above_the_target_below_the_measurement_floor) {
@@ -347,3 +363,33 @@ TEST(constant_power_sends_nothing_while_the_supply_is_not_seen) {
   CHECK(!s.output());
 }
 
+
+TEST(constant_power_uses_a_reading_far_above_the_target_at_once) {
+  for (const bool ai : {false, true}) {
+    Regulator g;
+    RegulatorConfig c = cfg(10, 20, 2, ai);
+    c.start = ai ? 0.5f : 5.0f;
+    g.start(0, c, caps60());
+    AutoReading r;
+    r.link_ok = r.new_status = r.settled = true;
+    r.output_on = true;
+    r.v = 1.0f;
+    r.i = 0.5f;
+    int64_t t = 0;
+    const auto at = [&](int64_t ms, float w) {
+      t += ms;
+      r.now_ms = t;
+      r.v = w / 0.5f;
+      const float before = g.value();
+      g.tick(r, true);
+      return g.value() < before;
+    };
+    at(108, 1.0f);  // the first command: output on
+    at(600, 10.0f);  // used: holding
+    CHECK(!at(108, 10.0f));
+    CHECK(!at(600, 10.0f));
+    CHECK(at(108, 15.0f));   // the load changed: down with the very next reading
+    CHECK(!at(108, 15.0f));  // our own step needs its time to show
+    CHECK(at(500, 15.0f));
+  }
+}

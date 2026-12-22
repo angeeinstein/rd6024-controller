@@ -38,7 +38,7 @@ Every quick start and program has **Record this run** above Check (off by defaul
 
 ## Sweeps and the result table
 
-A sweep steps the voltage (or the current) from *from* to *to* in *step*; the last point is *to* itself when the step does not land on it. The other setpoint stays at the **limit**. At each point it waits the **settle time** (default 0.5 s), then averages **readings** (1 to 50, default 3, one every 0.2 s) into a row. An optional **name** (up to 63 characters) names the run and its CSV.
+A sweep steps the voltage (or the current) from *from* to *to* in *step*; the last point is *to* itself when the step does not land on it. The other setpoint stays at the **limit**. At each point it waits the **settle time** (default 0.5 s), then averages **readings** (1 to 50, default 3, 8 to 9 a second) into a row. An optional **name** (up to 63 characters) names the run and its CSV.
 
 It **stops at the compliance** (on by default): a voltage sweep ends when the supply goes into constant current (the device takes the full current limit), a current sweep when it goes into constant voltage. The compliance must hold 0.5 s, because a capacitive load can show CC for a moment after a step. Optional extra stops: above a current, a voltage or a power. A stop ends the sweep as **done**, and the reading that ended it is the last row (marked; one reading, not an average).
 

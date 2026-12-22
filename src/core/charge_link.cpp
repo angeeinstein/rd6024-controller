@@ -151,6 +151,10 @@ bool charge_relevant_write(uint16_t start, uint16_t count) {
   return overlaps(reg::kVSet, reg::kPreset) || overlaps(reg::kPresetsFirst + 2u, reg::kPresetsFirst + 3u);
 }
 
+bool clock_only_write(uint16_t start, uint16_t count) {
+  return count > 0 && start >= reg::kYear && static_cast<uint32_t>(start) + count <= reg::kYear + 6u;
+}
+
 bool limits_lowered(const Limits& before, const Limits& after) {
   return after.v_max < before.v_max || after.i_max < before.i_max || after.p_max < before.p_max;
 }

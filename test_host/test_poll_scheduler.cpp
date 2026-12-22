@@ -723,3 +723,247 @@ TEST(the_tags_of_dropped_writes_are_reported_once_each) {
   CHECK_EQ(t.s.take_dropped_tags(tags, 8), 1u);
   CHECK_EQ(tags[0], 9u);
 }
+
+// --- wide reads -----------------------------------------------------------------------------------
+
+namespace {
+
+SchedulerConfig wide_config() {
+  SchedulerConfig c;
+  c.wide = true;
+  c.status_hz = 10.0f;
+  return c;
+}
+
+// The real supply's rhythm: about 105 ms per answer, whatever the length.
+struct Wide {
+  PollScheduler s{wide_config()};
+  int64_t now = 0;
+  bool wide_answered = true;
+  Result refused = Result::timeout;
+  Wide() {
+    s.set_model(rd6024());
+    s.on_result(s.next(now), Result::ok, now);  // identity
+  }
+  std::vector<PollTx> run(int64_t until, int64_t cost = 105) {
+    std::vector<PollTx> out;
+    while (now < until) {
+      PollTx tx = s.next(now);
+      if (tx.none()) {
+        const int64_t due = s.next_due_ms(now);
+        now = due > now ? std::min(due, until) : now + 1;
+        continue;
+      }
+      now += cost;
+      const bool ok = wide_answered || tx.count != PollScheduler::kWideCount;
+      s.on_result(tx, ok ? Result::ok : refused, now);
+      out.push_back(tx);
+    }
+    return out;
+  }
+};
+
+}  // namespace
+
+TEST(a_wide_read_covers_temperature_status_and_battery) {
+  Wide t;
+  PollTx tx;
+  do {
+    tx = t.s.next(t.now);
+    if (tx.group != GroupId::status) t.s.on_result(tx, Result::ok, t.now);
+  } while (tx.group != GroupId::status);
+  CHECK_EQ(tx.start, 4);
+  CHECK_EQ(tx.count, 38);
+  CHECK(tx.covers(group(GroupId::temperature)));
+  CHECK(tx.covers(group(GroupId::status, rd6024())));
+  CHECK(tx.covers(group(GroupId::status, model_by_name("RD6012P"))));
+  CHECK(tx.covers(group(GroupId::battery)));
+  CHECK(!tx.covers(group(GroupId::clock)));
+  CHECK(!tx.covers(group(GroupId::identity)));
+}
+
+TEST(wide_reads_give_more_readings_and_everything_in_time) {
+  Wide t;
+  t.run(3000);  // the first round of everything
+  t.s.set_battery_fast(true, t.now);  // changes nothing: the battery comes with every reading
+  const auto txs = t.run(63000);
+  CHECK(count_group(txs, GroupId::status) >= 60 * 8);  // 8 or more a second (5 before)
+  CHECK_EQ(count_group(txs, GroupId::temperature), size_t{0});
+  CHECK_EQ(count_group(txs, GroupId::battery), size_t{0});
+  CHECK(count_group(txs, GroupId::clock) >= 14);  // each at least every 5 s (kCopySlowMaxAgeMs)
+  CHECK(count_group(txs, GroupId::settings) >= 14);
+  CHECK(count_group(txs, GroupId::presets) >= 14);
+  CHECK(count_group(txs, GroupId::identity) >= 1);
+  for (size_t k = 1; k < txs.size(); ++k)  // never two reads in a row without a status
+    CHECK(txs[k].group == GroupId::status || txs[k - 1].group == GroupId::status);
+}
+
+TEST(wide_mode_reads_a_refreshed_group_at_once) {
+  Wide t;
+  t.run(5000);
+  t.s.refresh(GroupId::battery);  // comes with the status
+  t.s.refresh(GroupId::presets);
+  int k = 0;
+  while (true) {
+    const PollTx tx = t.s.next(t.now);
+    REQUIRE(tx.kind == PollKind::read);
+    t.now += 105;
+    t.s.on_result(tx, Result::ok, t.now);
+    if (tx.group == GroupId::presets) break;
+    CHECK(tx.group == GroupId::status);
+    REQUIRE(++k < 3);
+  }
+}
+
+TEST(stop_and_writes_go_before_wide_reads) {
+  Wide t;
+  t.run(5000);
+  CHECK(t.s.queue_write(reg::kVSet, uint16_t{500}) == QueueResult::queued);
+  CHECK(t.s.next(t.now).kind == PollKind::write);
+  t.s.request_stop();
+  CHECK(t.s.next(t.now).kind == PollKind::stop);
+}
+
+TEST(a_supply_that_does_not_answer_the_wide_read_gets_short_ones) {
+  Wide t;
+  t.wide_answered = false;
+  t.run(6000);
+  CHECK(!t.s.wide());
+  const auto txs = t.run(16000);
+  CHECK(count_group(txs, GroupId::status) >= 45);  // the 5 Hz of before
+  CHECK(count_group(txs, GroupId::battery) >= 1);
+  CHECK(count_group(txs, GroupId::temperature) >= 1);
+  for (const PollTx& tx : txs) CHECK(tx.count != PollScheduler::kWideCount);
+  CHECK(t.s.link(t.now) == LinkState::ok);
+}
+
+TEST(a_refused_wide_read_is_not_asked_again) {
+  Wide t;
+  t.wide_answered = false;
+  t.refused = Result::exception;
+  size_t wide = 0;
+  for (const PollTx& tx : t.run(5000)) wide += tx.count == PollScheduler::kWideCount ? 1 : 0;
+  CHECK_EQ(wide, size_t{1});
+  CHECK(!t.s.wide());
+}
+
+TEST(a_lost_answer_or_a_pulled_cable_keeps_the_wide_reads) {
+  Wide t;
+  t.run(5000);
+  for (int k = 0; k < 20; ++k) {  // one lost answer now and then
+    t.wide_answered = false;
+    PollTx tx;
+    do {
+      tx = t.s.next(t.now);
+      t.now += 105;
+      if (tx.none()) continue;
+      t.s.on_result(tx, tx.count == PollScheduler::kWideCount ? Result::timeout : Result::ok, t.now);
+    } while (tx.count != PollScheduler::kWideCount);
+    t.wide_answered = true;
+    t.run(t.now + 2000);
+  }
+  CHECK(t.s.wide());
+  for (int k = 0; k < 200; ++k) {  // nothing answers at all
+    const PollTx tx = t.s.next(t.now);
+    t.now += 200;
+    if (!tx.none()) t.s.on_result(tx, Result::timeout, t.now);
+  }
+  CHECK(t.s.link(t.now) == LinkState::lost);
+  CHECK(t.s.wide());
+  t.run(t.now + 5000);
+  CHECK(t.s.link(t.now) == LinkState::ok);
+  CHECK(t.s.wide());
+}
+
+TEST(the_wide_read_is_tried_again_after_a_lost_link) {
+  Wide t;
+  t.wide_answered = false;
+  t.run(6000);
+  REQUIRE(!t.s.wide());
+  for (int k = 0; k < 200; ++k) {
+    const PollTx tx = t.s.next(t.now);
+    t.now += 200;
+    if (!tx.none()) t.s.on_result(tx, Result::timeout, t.now);
+  }
+  t.wide_answered = true;
+  const int64_t from = t.now + 20000;  // the back-off takes a while to end
+  t.run(from);
+  CHECK(t.s.wide());
+  const size_t again = count_group(t.run(from + 10000), GroupId::status);
+  CHECK(again >= 80);  // the full rate again
+}
+
+namespace {
+
+// The largest age of the clock, settings and presets while running, with every `lose`-th answer lost
+// (0: none) and the presets asked for again every `ask_ms` (0: never).
+int64_t max_slow_age(Wide& t, int64_t for_ms, int lose, int64_t ask_ms) {
+  const GroupId slow[] = {GroupId::clock, GroupId::settings, GroupId::presets};
+  int64_t read[3] = {t.now, t.now, t.now};
+  int64_t worst = 0, next_ask = t.now;
+  int n = 0;
+  const int64_t until = t.now + for_ms;
+  while (t.now < until) {
+    if (ask_ms > 0 && t.now >= next_ask) {
+      t.s.refresh(GroupId::presets);
+      next_ask += ask_ms;
+    }
+    const PollTx tx = t.s.next(t.now);
+    if (tx.none()) {
+      t.now = std::max(t.now + 1, std::min(t.s.next_due_ms(t.now), until));
+      continue;
+    }
+    const bool lost = lose > 0 && ++n % lose == 0;
+    t.now += lost ? 500 : 108;
+    t.s.on_result(tx, lost ? Result::timeout : Result::ok, t.now);
+    for (int k = 0; k < 3; ++k) {
+      if (!lost && tx.group == slow[k]) read[k] = t.now;
+      worst = std::max(worst, t.now - read[k]);
+    }
+  }
+  return worst;
+}
+
+}  // namespace
+
+TEST(wide_mode_keeps_the_slow_groups_fresh) {
+  // The instrument interfaces answer from copies at most 5 s old (kCopySlowMaxAgeMs).
+  for (const int lose : {0, 200, 73, 50}) {
+    Wide t;
+    t.run(5000);
+    const int64_t age = max_slow_age(t, 600000, lose, 0);
+    if (age > 5000) std::printf("    every %d. answer lost: %lld ms\n", lose, static_cast<long long>(age));
+    CHECK(age <= 5000);
+  }
+  for (const int64_t ask : {300, 800, 1000}) {  // OVP/OCP written again and again
+    Wide t;
+    t.run(5000);
+    CHECK(max_slow_age(t, 60000, 0, ask) <= 5000);
+  }
+}
+
+TEST(a_group_the_supply_refuses_is_given_up) {
+  for (const bool wide : {true, false}) {
+    SchedulerConfig c = wide_config();
+    c.wide = wide;
+    if (!wide) c.status_hz = 5.0f;
+    Wide t;
+    t.s = PollScheduler(c);
+    t.s.set_model(rd6024());
+    size_t calibration = 0, clock = 0;
+    while (t.now < 60000) {
+      const PollTx tx = t.s.next(t.now);
+      if (tx.none()) {
+        t.now = std::max(t.now + 1, t.s.next_due_ms(t.now));
+        continue;
+      }
+      t.now += 105;
+      const bool no = tx.group == GroupId::calibration;
+      calibration += no ? 1 : 0;
+      clock += tx.group == GroupId::clock ? 1 : 0;
+      t.s.on_result(tx, no ? Result::exception : Result::ok, t.now);
+    }
+    CHECK_EQ(calibration, size_t{PollScheduler::kRefusedReads});
+    CHECK(clock >= 10);
+  }
+}

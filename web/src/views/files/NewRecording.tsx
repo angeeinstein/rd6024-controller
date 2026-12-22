@@ -86,7 +86,7 @@ function NewRecording({ close }: { close: Close }) {
             </option>
           ))}
         </select>
-        <span className="muted small">{step === 0 ? 'Every status read with its own time, about 5 a second.' : `The lowest, highest and mean value of the reads in each ${step} s, so short peaks are not lost.`}</span>
+        <span className="muted small">{step === 0 ? 'Every status read with its own time, 8 to 9 a second.' : `The lowest, highest and mean value of the reads in each ${step} s, so short peaks are not lost.`}</span>
       </label>
       <div className="field">
         <span className="label">Stop after (optional)</span>

@@ -30,8 +30,10 @@ namespace {
 constexpr float kMaxSetpoint = 1000.0f;       // no RD60xx comes near; the supply check does the rest
 constexpr int64_t kMaxForMs = 24LL * 3600 * 1000;
 constexpr int64_t kMaxSettleMs = 3600LL * 1000;
-// A measure step reads at least `samples` status reads, which come at 5 Hz at best.
-constexpr int64_t kSampleMs = 200;
+// A measure step reads at least `samples` status reads, which come 8 to 9 times a second.
+constexpr int64_t kSampleMs = 120;
+// What a sweep's own time limit allows for: a supply read with the short requests, on a disturbed line.
+constexpr int64_t kSampleBudgetMs = 250;
 
 bool finite(float x) { return std::isfinite(x); }
 
@@ -992,7 +994,7 @@ bool build_sweep(const SweepSpec& s, Program& out, char* why, size_t len) {
         .s(s.of_i ? " A" : " V");
   }
   const float dir = s.to >= s.from ? 1.0f : -1.0f;
-  int64_t per_point = s.settle_ms + static_cast<int64_t>(s.samples) * kSampleMs;
+  int64_t per_point = s.settle_ms + static_cast<int64_t>(s.samples) * kSampleBudgetMs;
   out.max_duration_ms = static_cast<int64_t>(points) * (per_point + 2000) + 60 * 1000;
   if (out.max_duration_ms > kMaxProgramMs) out.max_duration_ms = kMaxProgramMs;
   out.end = EndState::off;

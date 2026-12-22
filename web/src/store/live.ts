@@ -1,6 +1,8 @@
 /* Wires the data layer together: the 1 s heartbeat, the WebSocket and the chart buffers. */
 import { api } from '../api/client';
+import type { Status } from '../api/types';
 import { backfillHistory, LiveSocket, type WsLike } from '../api/ws';
+import { browserZone, zoneRule } from '../lib/zone';
 import { addEvent, applySnapshot, applyState, applyStatus, checkOnline, clearEvents, setWsOpen, useApp } from './app';
 import { devNow, feedClock } from './clock';
 import { seriesStore } from './series';
@@ -36,6 +38,26 @@ function offerTime(utc: string | null): void {
   });
 }
 
+/** The controller has no time zone yet: give it this browser's. It has one: renew its rule if this
+    browser knows a newer one (countries change their daylight saving time). Once per page load. */
+let zoneSent = false;
+export function offerZone(zone: Status['zone']): void {
+  if (zone === undefined || zoneSent) return; // an older firmware, or done
+  zoneSent = true;
+  const name = zone?.name ?? browserZone();
+  if (!name) return;
+  let tz: string;
+  try {
+    tz = zoneRule(name).tz;
+  } catch {
+    return; // a zone this browser does not know
+  }
+  if (tz === zone?.tz) return;
+  api.clock({ zone: name, tz }).catch(() => {
+    zoneSent = false;
+  });
+}
+
 let pollBusy = false;
 async function poll(): Promise<void> {
   if (pollBusy) return;
@@ -44,6 +66,7 @@ async function poll(): Promise<void> {
     const s = await api.status();
     if (feedClock(s.t_ms, s.utc)) restarted();
     offerTime(s.utc);
+    offerZone(s.zone);
     const { reload } = applyStatus(s, performance.now());
     if (reload) location.reload();
   } catch {

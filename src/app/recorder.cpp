@@ -45,7 +45,7 @@ constexpr const char *kLongOldPath = FS_BASE "/hist/long.bin"; // the one-file l
 constexpr int64_t kLongRetryMs = 60000;    // after a failed long-history write
 constexpr int64_t kLfsBlock = 4096;        // a LittleFS block: each long-history file takes one
 constexpr size_t kMaxRecordings = 64;
-constexpr size_t kRingSize = 64;           // 13 s at 5 Hz (recording.md "Writing")
+constexpr size_t kRingSize = 128;          // 14 s at 9 readings a second (recording.md "Writing")
 constexpr int64_t kReserveBytes = 256 * 1024;
 constexpr size_t kWriterBuffer = 8192;     // RecWriter: >= kMinWriterBuffer (4 KB + a record)
 constexpr int64_t kMinStartS = 60;         // POST start: 507 below 1 minute at this rate

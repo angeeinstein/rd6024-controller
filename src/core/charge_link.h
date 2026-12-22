@@ -33,9 +33,9 @@ namespace rdc {
 
 // ---- the measurement --------------------------------------------------------------------------
 
-// How old a value may be and still count as a reading. The status block is read at 5 Hz, the
-// battery group at 1 Hz while a charge runs (PollScheduler::set_battery_fast): each limit allows
-// one missed read and some delay.
+// How old a value may be and still count as a reading. Both come 8 to 9 times a second
+// (with short reads the status at 5 Hz, and the battery group at 1 Hz while a charge runs, see
+// PollScheduler::set_battery_fast): each limit allows one missed read and some delay.
 struct Freshness {
   int64_t status_max_age_ms = 1500;
   int64_t battery_max_age_ms = 2500;
@@ -152,6 +152,10 @@ bool off_only(const Setpoints& s);
 // OVP/OCP (82/83). A failed write of these ends a running charge; other failed writes (clock,
 // settings, presets) do not (a queue they cancel is caught by the read-back comparison).
 bool charge_relevant_write(uint16_t start, uint16_t count);
+
+// A write of the supply's clock (48..53) and nothing else: no other write depends on it, so when it
+// fails, the writes queued after it still go out.
+bool clock_only_write(uint16_t start, uint16_t count);
 
 // True when any limit in force is lower after than before (a raise, a removed limit or an unchanged
 // one is not).

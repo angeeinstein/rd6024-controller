@@ -38,15 +38,15 @@ export const CHARGE_CHANNELS = ['out1.v', 'out1.i', 'out1.p', 'temp.ext'];
 export const CHARGE_STEP_S = 10;
 export const RUN_STEP_S = 1;
 
-/** The time steps: 0 is every reading (each status read, nominally 0.2 s). */
+/** The time steps: 0 is every reading (each status read, 8 to 9 a second). */
 export const STEPS_S = [0, 1, 2, 5, 10, 30, 60] as const;
-export const stepText = (s: number) => (s === 0 ? 'every reading (0.2 s)' : `${s} s`);
+export const stepText = (s: number) => (s === 0 ? 'every reading (8 to 9 a second)' : `${s} s`);
 
 export const NAME_MAX = 48;
 /** A part file's header (bytes). */
 export const HEADER_BYTES = 512;
-/** Status reads per second at the nominal 200 ms. */
-export const READS_PER_S = 5;
+/** Status reads per second, at most (rec_session.h kNominalReadsPerS). */
+export const READS_PER_S = 9;
 /** Less than this much room refuses a recording (507). */
 export const MIN_ROOM_S = 60;
 
@@ -55,7 +55,7 @@ export function recordBytes(channels: number, stepS: number): number {
   return stepS === 0 ? 8 + 4 * channels : 4 + 12 * channels;
 }
 
-/** Bytes per second of recording: every reading at 5 reads a second, else one record a step. */
+/** Bytes per second of recording: every reading at 9 reads a second, else one record a step. */
 export function bytesPerSecond(channels: number, stepS: number): number {
   return stepS === 0 ? recordBytes(channels, 0) * READS_PER_S : recordBytes(channels, stepS) / stepS;
 }

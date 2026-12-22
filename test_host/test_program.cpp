@@ -271,6 +271,22 @@ TEST(the_supply_check_finds_values_above_the_limits_and_the_power_cap) {
 
 // ---- builders --------------------------------------------------------------------------------------
 
+TEST(a_long_sweep_has_time_enough_with_short_reads) {
+  // Found in review: 128 points of 50 samples need 1280 s at the 5 Hz of the short reads.
+  SweepSpec s;
+  s.of_i = false;
+  s.from = 0.5f;
+  s.to = 13.2f;
+  s.step = 0.1f;
+  s.limit = 1.0f;
+  s.samples = 50;
+  s.settle_ms = 0;
+  Program p;
+  char why[200];
+  REQUIRE(build_sweep(s, p, why, sizeof why));
+  CHECK(p.max_duration_ms > int64_t{128} * 50 * 200);
+}
+
 TEST(the_builders_make_valid_programs) {
   Program p;
   char why[160];

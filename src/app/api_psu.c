@@ -163,6 +163,17 @@ static esp_err_t handler_preset_recall(httpd_req_t *req) {
                        err);
 }
 
+static esp_err_t handler_clock_put(httpd_req_t *req) {
+    char *b = body(req);
+    if (b == NULL) {
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
+    }
+    char err[ERR_LEN] = "";
+    int status = psu_service_clock_put(PSU_SRC_WEB, b, err, sizeof(err));
+    free(b);
+    return send_result(req, status, NULL, err);
+}
+
 static esp_err_t handler_clock_sync(httpd_req_t *req) {
     char err[ERR_LEN] = "";
     return send_result(req, psu_service_clock_sync(PSU_SRC_WEB, err, sizeof(err)), NULL, err);
@@ -248,6 +259,7 @@ const httpd_uri_t API_PSU_ROUTES[] = {
     {.uri = "/api/supply/settings", .method = HTTP_PUT, .handler = handler_supply_settings},
     {.uri = "/api/supply/presets/*", .method = HTTP_PUT, .handler = handler_preset_put},
     {.uri = "/api/supply/presets/*", .method = HTTP_POST, .handler = handler_preset_recall},
+    {.uri = "/api/supply/clock", .method = HTTP_PUT, .handler = handler_clock_put},
     {.uri = "/api/supply/clock/sync", .method = HTTP_POST, .handler = handler_clock_sync},
     {.uri = "/api/limits", .method = HTTP_GET, .handler = handler_limits_get},
     {.uri = "/api/limits", .method = HTTP_PUT, .handler = handler_limits_put},

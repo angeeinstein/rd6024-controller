@@ -55,7 +55,7 @@ static_assert(kReaderChunk >= kMaxRecordSize, "a chunk holds at least one record
 
 // Kind 1: a hole of more than this between two readings is a gap (5 nominal status reads).
 constexpr int64_t kReadingsGapMs = 1000;
-constexpr int64_t kNominalReadMs = 200;  // the status rate (recording.md)
+constexpr int64_t kNominalReadMs = 200;  // two readings are at most about this far apart (recording.md)
 
 // One record, the same for both kinds. Kind 1: count 1 and min = max = mean = the value.
 struct Record {

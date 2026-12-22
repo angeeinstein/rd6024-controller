@@ -50,6 +50,7 @@ successful answer (VibraShock). It is small and complete enough to draw the stat
 ```json
 {
   "t_ms": 123456, "utc": "2026-12-18T10:00:00Z", "uptime_s": 123,
+  "zone": {"name": "Europe/Vienna", "tz": "STD-1DST,M3.5.0,M10.5.0/3"},
   "fw": {"version": "0.1.0", "ui_hash": "a1b2c3d4e5f6"},
   "wifi": {"sta": {"connected": true, "ssid": "home", "rssi": -61, "ip": "192.168.1.50"},
            "ap": {"ssid": "RD6024-1A2B3C", "ip": "192.168.4.1", "clients": 0}},
@@ -145,11 +146,12 @@ click over WS and REST), raises no second event; the answer is still 200.
 
 | Method and path | What |
 |---|---|
-| `GET /api/supply` | `{"info": {"model", "model_id", "serial", "firmware", "interface": "ttl"\|"sim"}, "settings": {...}, "presets": [{"n": 1, "v", "i", "ovp", "ocp", "name" (or null)}...], "calibration": {"raw": [8 values], "first_register": 55} or null (read only), "modbus": {"baud", "rate_hz", "ok", "transport_ok", "errors": {"timeout", "crc", "exception", "frame"}, "latency_ms_median", "latency_ms_p95"}}` |
-| `PUT /api/supply/settings` | 409 for `boot_power` or `take_out` on while STOP is latched (they would switch the output on later). Partial settings object: `backlight` (0–5), `buzzer`, `boot_power`, `take_ok`, `take_out`, `logo` (booleans), `language` (raw number from register 71: 0 = English, 1 = Chinese; others unverified), and later `max_power`, `update_rate`, `cutoff_current`, `cutoff_temp`, `temp_unit` (once the registers are known) |
+| `GET /api/supply` | `{"info": {"model", "model_id", "serial", "firmware", "interface": "ttl"\|"sim"}, "settings": {...}, "presets": [{"n": 1, "v", "i", "ovp", "ocp", "name" (or null)}...], "calibration": {"raw": [8 values], "first_register": 55} or null (read only), "modbus": {"baud", "rate_hz", "ok", "transport_ok", "errors": {"timeout", "crc", "exception", "frame"}, "latency_ms_median", "latency_ms_p95"}, "clock": {"shown": "2026-12-22T10:15:03" (the supply's clock, no offset) or null, "auto", "zone", "tz"}}`. `modbus.rate_hz` is counted over 3 s (null until the first 3 s are over, and while the supply does not answer) |
+| `PUT /api/supply/settings` | 409 for `boot_power` or `take_out` on while STOP is latched (they would switch the output on later). Partial settings object: `backlight` (0–5), `buzzer`, `boot_power`, `take_ok`, `take_out`, `logo` (booleans), `language` (raw number from register 71: 0 = English, 1 = Chinese; others unverified). The supply's other menu settings (Max Power, Update Rate, temperature unit, the battery cut-off values) have no register between 0 and 1000 |
 | `PUT /api/supply/presets/<n>` | `{"v", "i", "ovp", "ocp", "name"?}`, n = 1..9 |
 | `POST /api/supply/presets/<n>/recall` | applies preset n through the guard. 409 while a changed preset has not been read back from the supply yet (the guard must check the values that will be recalled) |
-| `POST /api/supply/clock/sync` | sets the supply's clock from the controller's; 409 while the supply is not answering |
+| `PUT /api/supply/clock` | `{"zone"?, "tz"?, "auto"?}`. `zone` (a name like `Europe/Vienna`, up to 47 characters) and `tz` (its rule in POSIX form, like `STD-1DST,M3.5.0,M10.5.0/3`) go together; 422 for a rule the controller cannot read (`src/core/tz_rule.h`). `auto` (default true): set the supply's clock when it is more than 3 s off, but not while a charge or a run controls the output |
+| `POST /api/supply/clock/sync` | sets the supply's clock to the controller's time in its zone; 409 while the supply is not answering, or the controller has no time or no zone |
 
 ## Limits and admin
 

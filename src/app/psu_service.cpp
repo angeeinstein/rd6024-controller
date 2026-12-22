@@ -67,6 +67,7 @@
 #include "store.h"
 #include "text_buf.h"
 #include "timeutil.h"
+#include "tz_rule.h"
 #include "transport.h"
 #include "uart_transport.h"
 
@@ -97,9 +98,10 @@ constexpr int64_t kSimLatencyUs = 40000; // the stock firmware answers after ~40
 constexpr UBaseType_t kTaskPriority = 10;
 constexpr uint32_t kTaskStack = 8192;
 constexpr BaseType_t kTaskCore = 1;
+constexpr int64_t kRateWindowMs = 3000; // the readings per second are counted over this
 constexpr int64_t kIdleWaitMaxMs = 200; // wake at least this often (link supervision)
 
-// History: every channel of api.md at the status rate (200 ms), ~30 min, in PSRAM.
+// History: every channel of api.md, 5 a second (the newest reading of each 200 ms), ~30 min, in PSRAM.
 constexpr int64_t kHistoryDtMs = 200;
 constexpr size_t kHistoryCapacity = 9000; // 30 min at 5 Hz
 constexpr size_t kChannelCount = 9;
@@ -126,11 +128,12 @@ constexpr int kMaxMaxPoints = 10000;
 constexpr size_t kEventCapacity = 128; // 128 x ~200 B: above the PSRAM malloc threshold
 constexpr size_t kSnapshotEvents = 20;
 constexpr size_t kPresetNameLen = 25;
+constexpr size_t kZoneNameLen = 48; // the longest IANA name has 32 characters
 constexpr int64_t kStopRepeatMs = 2000;
 constexpr int64_t kStopAlarmRepeatMs = 5000;
 // Status reads after which an accepted write that still does not show is given up (it was lost or
 // refused); the read values count again.
-constexpr int kPendingMaxReads = 3;
+constexpr int kPendingMaxReads = 5; // about 0.6 s at the 8 to 9 readings a second of wide reads
 // M0's OVP ceiling: 62 V on the 60 V models (RD60xx menu range), i.e. v_max x 62/60.
 constexpr float kOvpCeilingFactor = 62.0f / 60.0f;
 constexpr float kOcpCeilingFactor = 1.05f;
@@ -224,6 +227,15 @@ enum : uint8_t { kLoadResistor = 0, kLoadBattery = 1 };
 struct ChargeCtx; // the charge session (below), in PSRAM
 struct RunCtx;    // programs, constant power and auto-off (below), in PSRAM
 
+// One request for everything that changes, as fast as the supply answers: 8 to 9 a second
+// (docs/hardware/rd6024.md, D21). A supply that cannot do that gets the short reads at 5 Hz.
+rdc::SchedulerConfig sched_config() {
+    rdc::SchedulerConfig c;
+    c.wide = true;
+    c.status_hz = 10.0f;
+    return c;
+}
+
 struct Service {
     // Bus objects: psu task only.
     rdcapp::EspClock clock;
@@ -253,7 +265,7 @@ struct Service {
     SimBattery want_batt;
 
     // Supply knowledge.
-    rdc::PollScheduler sched;
+    rdc::PollScheduler sched{sched_config()};
     rdc::Guard guard;
     rdc::SupplyState state;
     const rdc::Model *model = nullptr;
@@ -291,6 +303,18 @@ struct Service {
 
     // When each register group was last read successfully (the time the read was sent); -1 =
     // never since the transport was set up. The charger counts a value only while it is fresh.
+    // Status reads per second as they really come (the supply is slower than status_hz asks).
+    int64_t rate_from_ms = -1;
+    uint32_t rate_reads = 0;
+    float rate_hz = NAN; // until a window is complete
+    // The controller's time zone and the supply's clock (store.h: tz, tz_name, clock_auto).
+    bool zone_known = false;
+    rdc::TzRule zone;
+    char zone_name[kZoneNameLen] = "";
+    char zone_tz[rdc::kTzTextSize] = "";
+    bool clock_auto = true;
+    rdc::ClockKeeper clock_keeper;
+    int64_t clock_set_ms = -1; // our write of it, until a read shows that it worked
     int64_t group_read_ms[rdc::kGroupCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
     // A front-panel change since the charger's last tick (after_status_locked).
     bool front_panel_flag = false;
@@ -1038,7 +1062,11 @@ void apply_mode_locked() {
     } else if (owner != rdc::Source::manual) {
         s.guard.take_ownership(owner);
     }
-    s.sched = rdc::PollScheduler();
+    s.sched = rdc::PollScheduler(sched_config());
+    s.clock_keeper.reset();
+    s.clock_set_ms = -1;
+    s.rate_from_ms = -1;
+    s.rate_hz = NAN;
     s.sched.set_battery_fast(battery_fast, now_ms());
     for (int64_t &t : s.group_read_ms) {
         t = -1;
@@ -1264,10 +1292,49 @@ void check_link_locked(int64_t now) {
         // Anything may have changed while it did not answer: wait for a fresh status read, and
         // forget the presets and settings until they are read again.
         s.fresh_read_after_ms = now;
+        s.clock_keeper.reset(); // perhaps switched off and on
+        s.clock_set_ms = -1;
+        s.rate_from_ms = -1;
+        s.rate_hz = NAN;
         invalidate_slow_cache_locked();
     }
     s.last_link = link;
     s.state_seq++;
+}
+
+// Sets the supply's clock when it is wrong (called after each read of it). Only while nothing else
+// controls the output and nothing is queued: the clock can wait. Holds g_mtx.
+void keep_clock_locked(int64_t now) {
+    Service &s = *g_svc;
+    if (!s.clock_auto || !s.zone_known || !time_is_valid() || s.model == nullptr || !s.state.clock ||
+        s.guard.owner() != rdc::Source::manual || s.sched.local() || s.sched.stop_pending() ||
+        s.sched.pending_writes() > 0 || !s.pending.empty()) {
+        return;
+    }
+    const rdc::ClockValue local = rdc::tz_local_time(s.zone, time_unix_ms() / 1000);
+    const std::optional<int64_t> should = rdc::clock_seconds(local);
+    // A clock that shows no real date (a flat battery) counts as wrong.
+    const int64_t shown = rdc::clock_seconds(*s.state.clock).value_or(0);
+    const int64_t read_ms = s.group_read_ms[static_cast<size_t>(GroupId::clock)];
+    if (should && s.clock_keeper.due(shown, read_ms, *should, now)) {
+        const std::array<uint16_t, 6> regs = rdc::clock_registers(local);
+        char err[160];
+        if (queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, sizeof(err)) == 200) {
+            s.sched.refresh(GroupId::clock);
+            s.clock_set_ms = now; // said only once a read shows that the supply took it
+        }
+    } else if (should && s.clock_set_ms >= 0 && read_ms >= s.clock_set_ms) {
+        if (std::llabs(shown - *should) <= rdc::ClockKeeper::kMaxOffS) {
+            char text[120];
+            snprintf(text, sizeof(text), "The supply's clock was wrong; it now shows the time in %s.", s.zone_name);
+            add_event_locked(rdc::EventLevel::info, "supply_clock", text);
+            s.clock_set_ms = -1;
+        }
+    }
+    if (s.clock_keeper.take_gave_up()) {
+        add_event_locked(rdc::EventLevel::warning, "supply_clock",
+                         "The supply does not keep the time it is given, so its clock is no longer set.");
+    }
 }
 
 void charge_poll_locked(int64_t now, bool status_read); // the charge session (below)
@@ -1396,7 +1463,11 @@ void psu_task(void *arg) {
         if (tx.kind == PollKind::read && r.ok()) {
             const rdc::SupplyState prev = s.state;
             rdc::decode_block(s.model, tx.start, r.regs.data(), r.count, s.state);
-            s.group_read_ms[static_cast<size_t>(tx.group)] = t_start;
+            for (size_t g = 0; g < rdc::kGroupCount; g++) { // a wide read brings several groups
+                if (tx.covers(rdc::group(static_cast<GroupId>(g), s.model))) {
+                    s.group_read_ms[g] = t_start;
+                }
+            }
             for (size_t k = 0; k < r.count && tx.start + k < PSU_COPY_REGS; k++) {
                 s.raw[tx.start + k] = r.regs[k]; // the instrument interfaces' copy
             }
@@ -1412,12 +1483,37 @@ void psu_task(void *arg) {
                 s.presets_unconfirmed = 0;
             }
             if (tx.group == GroupId::status) {
+                if (s.rate_from_ms < 0 || now - s.rate_from_ms > 2 * kRateWindowMs) { // the first, or after a gap
+                    s.rate_from_ms = now;
+                    s.rate_reads = 0;
+                    s.rate_hz = NAN;
+                } else {
+                    s.rate_reads++;
+                    if (now - s.rate_from_ms >= kRateWindowMs) {
+                        s.rate_hz = static_cast<float>(s.rate_reads) * 1000.0f / static_cast<float>(now - s.rate_from_ms);
+                        s.rate_from_ms = now;
+                        s.rate_reads = 0;
+                    }
+                }
                 after_status_locked(prev, t_start);
             }
             s.state_seq++;
         }
-        if (s.sched.on_result(tx, r.result, now) == rdc::TxOutcome::failed &&
-            (tx.kind == PollKind::write || tx.kind == PollKind::stop)) {
+        const bool clock_read = tx.kind == PollKind::read && r.ok() && tx.group == GroupId::clock;
+        const bool write_failed = s.sched.on_result(tx, r.result, now) == rdc::TxOutcome::failed &&
+                                  (tx.kind == PollKind::write || tx.kind == PollKind::stop);
+        if (write_failed && tx.kind == PollKind::write && rdc::clock_only_write(tx.start, tx.count)) {
+            // Nothing else was checked on the assumption that the clock is set: the writes queued after
+            // it (an "output off" among them) still go out. Our own write is tried again by the clock
+            // keeper, which reports a supply that never takes it.
+            if (s.clock_set_ms >= 0) {
+                s.clock_set_ms = -1;
+            } else {
+                g_write_failures.fetch_add(1);
+                count_tag_failure_locked(tx.tag);
+                add_event_locked(rdc::EventLevel::warning, "write_failed", "The supply's clock could not be set. Try again.");
+            }
+        } else if (write_failed) {
             // The write will not happen. Writes queued after it were checked on the assumption
             // that it would (lower I, then raise V): cancel them all, so no later write goes out
             // on its own, and check everything again on fresh read values. A STOP stays.
@@ -1453,6 +1549,9 @@ void psu_task(void *arg) {
         s.stats = master->stats();
         check_link_locked(now);
         engines_poll_locked(now_ms(), status_read); // the engines tick right after a status read
+        if (clock_read) {
+            keep_clock_locked(now_ms()); // after the engines: never ahead of something they write
+        }
     }
 }
 
@@ -2447,8 +2546,11 @@ struct Snap {
     int64_t cc_cv_since_ms = -1;
     rdc::MasterStats stats;
     uint32_t baud = 0;
-    float rate_hz = 0;
+    float rate_hz = NAN;
     char names[10][kPresetNameLen] = {};
+    char zone_name[kZoneNameLen] = ""; // "": not set
+    char zone_tz[rdc::kTzTextSize] = "";
+    bool clock_auto = true;
     ChargeView charge; // present only while a session runs (state.charge)
     RunView run;       // present only while a run owns the output (state.run)
     AutoOffView auto_off;
@@ -2476,8 +2578,11 @@ void snap_locked(Snap &o) {
     o.cc_cv_since_ms = s.cc_cv_since_ms;
     o.stats = s.stats;
     o.baud = s.sim_on ? kDefaultBaud : s.baud;
-    o.rate_hz = s.sched.effective_status_hz();
+    o.rate_hz = o.link == LinkState::ok ? s.rate_hz : NAN;
     memcpy(o.names, s.preset_names, sizeof(o.names));
+    memcpy(o.zone_name, s.zone_name, sizeof(o.zone_name));
+    memcpy(o.zone_tz, s.zone_tz, sizeof(o.zone_tz));
+    o.clock_auto = s.clock_auto;
     // state.charge: the running session; while it ends (until the output is read back off) the
     // ended session; then null.
     if (s.chg != nullptr && (s.chg->session.running() || s.chg->session.mode() == rdc::ChargeSession::Mode::ending) &&
@@ -2733,6 +2838,16 @@ bool psu_service_start(void) {
         store_get_str(kNsPsu, key, s->preset_names[n], kPresetNameLen, "");
     }
 
+    s->clock_auto = store_get_u8(kNsPsu, "clock_auto", 1) != 0;
+    if (store_get_str(kNsPsu, "tz", s->zone_tz, sizeof(s->zone_tz), "") &&
+        store_get_str(kNsPsu, "tz_name", s->zone_name, sizeof(s->zone_name), "") && s->zone_name[0] != '\0' &&
+        rdc::tz_parse(s->zone_tz, &s->zone)) {
+        s->zone_known = true;
+    } else {
+        s->zone_tz[0] = '\0';
+        s->zone_name[0] = '\0';
+    }
+
     // History ring in PSRAM (9 channels x 9000 samples x 4 bytes = 324 KB).
     const size_t bytes = kChannelCount * kHistoryCapacity * sizeof(float);
     float *storage = static_cast<float *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -2872,10 +2987,29 @@ void psu_service_brief(psu_brief_t *out) {
     out->engine_active = s.guard.owner() == rdc::Source::charger || s.guard.owner() == rdc::Source::sequence;
 }
 
+// "zone" and "tz" of the supply's clock settings, null while no zone is set.
+static void clock_zone_members(cJSON *o, const char *name, const char *tz) {
+    if (name[0] != '\0') {
+        cJSON_AddStringToObject(o, "zone", name);
+        cJSON_AddStringToObject(o, "tz", tz);
+    } else {
+        cJSON_AddNullToObject(o, "zone");
+        cJSON_AddNullToObject(o, "tz");
+    }
+}
+
 int psu_service_status_json(char *buf, size_t len) {
     ext_ptr<Snap> s = take_snap();
     cJSON *o = cJSON_CreateObject();
     status_members(o, *s);
+    // The browser gives the controller its zone when this is null (web/src/store/live.ts).
+    if (s->zone_name[0] != '\0') {
+        cJSON *z = cJSON_AddObjectToObject(o, "zone");
+        cJSON_AddStringToObject(z, "name", s->zone_name);
+        cJSON_AddStringToObject(z, "tz", s->zone_tz);
+    } else {
+        cJSON_AddNullToObject(o, "zone");
+    }
     return print_into(o, buf, len);
 }
 
@@ -2958,9 +3092,25 @@ int psu_service_supply_json(char *buf, size_t len) {
     } else {
         cJSON_AddNullToObject(o, "calibration");
     }
+    cJSON *ck = cJSON_AddObjectToObject(o, "clock");
+    if (s.st.clock && rdc::clock_seconds(*s.st.clock)) {
+        const rdc::ClockValue &c = *s.st.clock;
+        char text[24];
+        snprintf(text, sizeof(text), "%04u-%02u-%02uT%02u:%02u:%02u", c.year % 10000u, c.month % 100u, c.day % 100u,
+                 c.hour % 100u, c.minute % 100u, c.second % 100u);
+        cJSON_AddStringToObject(ck, "shown", text);
+    } else {
+        cJSON_AddNullToObject(ck, "shown");
+    }
+    cJSON_AddBoolToObject(ck, "auto", s.clock_auto);
+    clock_zone_members(ck, s.zone_name, s.zone_tz);
     cJSON *mb = cJSON_AddObjectToObject(o, "modbus");
     cJSON_AddNumberToObject(mb, "baud", s.baud);
-    cJSON_AddNumberToObject(mb, "rate_hz", round_to(s.rate_hz, 2));
+    if (std::isfinite(s.rate_hz)) {
+        cJSON_AddNumberToObject(mb, "rate_hz", round_to(s.rate_hz, 2));
+    } else {
+        cJSON_AddNullToObject(mb, "rate_hz"); // counted over 3 s: not known yet
+    }
     cJSON *errors = cJSON_AddObjectToObject(mb, "errors");
     cJSON_AddNumberToObject(errors, "timeout", s.stats.count(rdc::modbus::Result::timeout));
     cJSON_AddNumberToObject(errors, "crc", s.stats.count(rdc::modbus::Result::crc));
@@ -3685,27 +3835,19 @@ int psu_service_preset_recall(psu_source_t src, int n, char *err, size_t err_len
 
 int psu_service_clock_sync(psu_source_t src, char *err, size_t err_len) {
     (void)src;
-    if (!time_is_valid()) {
-        snprintf(err, err_len, "The controller's clock is not set yet (no internet time and no browser time).");
-        return 409;
-    }
     if (g_svc == nullptr) {
         snprintf(err, err_len, "The supply service is not running.");
         return 409;
     }
-    // Local time per TZ (UTC until a time zone setting exists).
-    const time_t t = time(nullptr);
-    struct tm tm;
-    localtime_r(&t, &tm);
-    rdc::ClockValue c;
-    c.year = static_cast<uint16_t>(tm.tm_year + 1900);
-    c.month = static_cast<uint16_t>(tm.tm_mon + 1);
-    c.day = static_cast<uint16_t>(tm.tm_mday);
-    c.hour = static_cast<uint16_t>(tm.tm_hour);
-    c.minute = static_cast<uint16_t>(tm.tm_min);
-    c.second = static_cast<uint16_t>(tm.tm_sec);
-    const std::array<uint16_t, 6> regs = rdc::clock_registers(c);
     Lock lock;
+    if (!time_is_valid()) {
+        snprintf(err, err_len, "The controller's clock is not set yet (no internet time and no browser time).");
+        return 409;
+    }
+    if (!g_svc->zone_known) {
+        snprintf(err, err_len, "The controller does not know its time zone yet. Choose it under Settings, Supply.");
+        return 409;
+    }
     if (g_svc->model == nullptr) {
         no_model_text_locked(err, err_len);
         return 409;
@@ -3716,11 +3858,109 @@ int psu_service_clock_sync(psu_source_t src, char *err, size_t err_len) {
         snprintf(err, err_len, "The supply is not answering right now; try again when the link is back.");
         return 409;
     }
+    const std::array<uint16_t, 6> regs =
+        rdc::clock_registers(rdc::tz_local_time(g_svc->zone, time_unix_ms() / 1000));
     const int status = queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, err_len);
     if (status == 200) {
-        g_svc->sched.refresh_all();
+        g_svc->sched.refresh(GroupId::clock);
     }
     return status;
+}
+
+// Reads "zone", "tz" and "auto" of PUT /api/supply/clock and of a backup. Nothing is changed.
+struct ClockPatch {
+    bool has_zone = false, has_auto = false, on = true;
+    char name[kZoneNameLen] = "";
+    char tz[rdc::kTzTextSize] = "";
+    rdc::TzRule rule;
+};
+static bool read_clock_patch(const cJSON *o, ClockPatch &p, char *err, size_t err_len) {
+    const cJSON *name = cJSON_GetObjectItemCaseSensitive(o, "zone");
+    const cJSON *tz = cJSON_GetObjectItemCaseSensitive(o, "tz");
+    const cJSON *on = cJSON_GetObjectItemCaseSensitive(o, "auto");
+    // null (a backup taken without a zone): as if missing
+    if ((name != nullptr && !cJSON_IsNull(name)) || (tz != nullptr && !cJSON_IsNull(tz))) {
+        bool plain = cJSON_IsString(name) && name->valuestring[0] != '\0' && strlen(name->valuestring) < kZoneNameLen;
+        for (const char *c = plain ? name->valuestring : ""; *c != '\0'; c++) {
+            plain = plain && ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+                              strchr("/_+-", *c) != nullptr);
+        }
+        if (!plain) {
+            snprintf(err, err_len, "\"zone\" must be the name of a time zone, like Europe/Vienna.");
+            return false;
+        }
+        if (!cJSON_IsString(tz) || !rdc::tz_parse(tz->valuestring, &p.rule)) {
+            snprintf(err, err_len, "\"tz\" must be the zone's rule, like STD-1DST,M3.5.0,M10.5.0/3.");
+            return false;
+        }
+        snprintf(p.name, sizeof(p.name), "%s", name->valuestring);
+        snprintf(p.tz, sizeof(p.tz), "%s", tz->valuestring);
+        p.has_zone = true;
+    }
+    if (on != nullptr) {
+        if (!cJSON_IsBool(on)) {
+            snprintf(err, err_len, "\"auto\" must be true or false.");
+            return false;
+        }
+        p.has_auto = true;
+        p.on = cJSON_IsTrue(on) != 0;
+    }
+    return true;
+}
+static bool apply_clock_patch(const ClockPatch &p) {
+    bool changed = false;
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        if (p.has_zone) {
+            changed = !s.zone_known || strcmp(s.zone_name, p.name) != 0;
+            s.zone = p.rule;
+            s.zone_known = true;
+            snprintf(s.zone_name, sizeof(s.zone_name), "%s", p.name);
+            snprintf(s.zone_tz, sizeof(s.zone_tz), "%s", p.tz);
+        }
+        if (p.has_auto) {
+            s.clock_auto = p.on;
+        }
+        s.clock_keeper.reset();
+        if (changed) {
+            char text[100];
+            snprintf(text, sizeof(text), "The controller's time zone is now %s.", p.name);
+            add_event_locked(rdc::EventLevel::info, "time_zone", text);
+        }
+    }
+    // NVS outside the lock. The rule first: a name without its rule would show a zone that is not used.
+    bool ok = true;
+    if (p.has_zone) {
+        ok = store_set_str(kNsPsu, "tz", p.tz) && store_set_str(kNsPsu, "tz_name", p.name);
+    }
+    if (p.has_auto) {
+        ok = store_set_u8(kNsPsu, "clock_auto", p.on ? 1 : 0) && ok;
+    }
+    return ok;
+}
+
+int psu_service_clock_put(psu_source_t src, const char *body, char *err, size_t err_len) {
+    (void)src;
+    cJSON *o = parse_object(body, err, err_len);
+    if (o == nullptr) {
+        return 400;
+    }
+    ClockPatch p;
+    const bool ok = read_clock_patch(o, p, err, err_len);
+    cJSON_Delete(o);
+    if (!ok) {
+        return 422;
+    }
+    if (g_svc == nullptr) {
+        snprintf(err, err_len, "The supply service is not running.");
+        return 409;
+    }
+    if (!apply_clock_patch(p)) {
+        snprintf(err, err_len, "The setting works now but could not be saved; it is lost at the next restart.");
+        return 500;
+    }
+    return 200;
 }
 
 int psu_service_limits_put(psu_source_t src, const char *body, char *err, size_t err_len) {
@@ -3986,6 +4226,9 @@ int psu_service_config_json(char *buf, size_t len) {
         cJSON_AddBoolToObject(b, "temp_probe", sb.probe);
     }
     cJSON_AddNumberToObject(o, "baud", g_svc != nullptr ? g_svc->baud : kDefaultBaud);
+    cJSON *ck = cJSON_AddObjectToObject(o, "clock");
+    cJSON_AddBoolToObject(ck, "auto", s.clock_auto);
+    clock_zone_members(ck, s.zone_name, s.zone_tz);
     cJSON *names = cJSON_AddObjectToObject(o, "preset_names");
     for (int n = 1; n <= 9; n++) {
         if (s.names[n][0] != '\0') {
@@ -4032,6 +4275,12 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
                 return 409;
             }
         }
+    }
+    ClockPatch clock; // absent in a backup of a version before 0.1.5: keeps the settings here
+    const cJSON *clock_in = cJSON_GetObjectItemCaseSensitive(o, "clock");
+    if (cJSON_IsObject(clock_in) && !read_clock_patch(clock_in, clock, err, err_len)) {
+        cJSON_Delete(o);
+        return 422;
     }
     int status = 200;
     // Limits: through the guard when the model is known, else stored as they are (the guard
@@ -4092,6 +4341,9 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
             s.state_seq++;
         }
         save_user_limits(saved);
+    }
+    if (clock.has_zone || clock.has_auto) {
+        apply_clock_patch(clock);
     }
     const cJSON *names = cJSON_GetObjectItemCaseSensitive(o, "preset_names");
     if (cJSON_IsObject(names)) {

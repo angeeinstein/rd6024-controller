@@ -119,8 +119,8 @@ constexpr size_t kCopyRegs = 120;
 
 // How old a group's copy may be and still count as current:
 //  - the status block (8..18, 8..20 on range models): 2 s (it is read 5 times a second);
-//  - the slow groups (temperature, battery, clock, settings, presets): 5 s (each is read about
-//    once a second, slower under the scheduler's back-off; the recorder's rule too);
+//  - the slow groups (temperature, battery, clock, settings, presets): 5 s (with the long read
+//    the first two come with every status, the others every 3 to 4 s; the recorder's rule too);
 //  - identity and calibration never change for one supply: read once since the link came up.
 // And always: the link is ok (an answer within the last second).
 constexpr int64_t kCopyStatusMaxAgeMs = 2000;

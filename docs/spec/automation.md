@@ -44,7 +44,7 @@ owns it: the guard's single owner decides (PLAN section 3). STOP always works an
 
 | Number | Value | Why |
 |---|---|---|
-| Engine tick | every status read (about 5 Hz), at the latest 250 ms after the last tick | Steps, conditions and ramps decide on the freshest reading; without readings the timeouts still run. |
+| Engine tick | every status read (8 to 9 a second), at the latest 250 ms after the last tick | Steps, conditions and ramps decide on the freshest reading; without readings the timeouts still run. |
 | Setpoint writes | at most one every 500 ms (2 per second), and only when no write is outstanding. One write is one Modbus transaction for V and I (registers 8–9 together), plus one for the output when it changes as well (a `set` with `on`). | The stock firmware answers fewer than 10 queries per second (PLAN 4.2). The status block takes 5 of them at 5 Hz, the slow groups (temperatures, battery/Ah/Wh, clock, settings, presets) need the rest to stay fresh within a few seconds, and STOP must always find room. Two writes per second leave both. Waiting for the read-back before the next write also means the read-back check always gets a moment to compare. |
 | Ramp resolution | the model's register step (RD6024: 10 mV, 10 mA) | The supply cannot hold anything finer; a smaller change is never written. |
 | Ramp lead | the ramp's value is at most 1 s of its rate (or one register step) ahead of the value last written | On a slow bus (writes outstanding, back-off) the ramp gets longer instead of jumping. |
@@ -163,7 +163,7 @@ decides) refuses, each with a sentence:
 6. More than 256 result rows over all passes; a `wait_until` whose `for_s` is not shorter than its
    `timeout_s` (it could never end in time).
 7. Steps that alone take longer than `max_duration_s` (holds, ramps at their rate, settling and
-   0.2 s per sample; a `wait_until` counts 0).
+   0.12 s per sample; a `wait_until` counts 0).
 
 At the start, `check_program_supply()` walks the program as it runs (each repeat's block twice, so
 that the step from its end back to its start is seen), with every value rounded to the register grid
@@ -295,6 +295,7 @@ load's power follows x: V mode takes n = 2 (a resistor); I mode learns n from ea
 | Step down | at once; more than 10 % above the target in one step, to where a resistor would be at the target, from the value the load actually sees (the output voltage in CC); else the normal gain, at most ÷1.25 | A load that comes back after an open circuit sees the high setpoint for one step only. Lower is always safe. |
 | Below the floor | 0.15 A, with a band: once measured, the current counts as measured down to 0.12 A | Below it the power is only roughly known: x rises by ×1.25 (at least 10 register steps), but never past where a resistor would reach the target; holding there is called "approximate". The band keeps a load near the floor from switching between the two rules. |
 | No load | below the floor at the ceiling (or with the other limit holding the output) for 10 s: ends (`no_load`) | It cannot do anything useful there, and must not wait with the ceiling voltage for a load to come back. |
+| Which readings count | at least 180 ms after the last one used, 500 ms in I mode; one more than 10 % above the target at once, unless the loop's own last step is that recent | The settling forecast compares neighbouring readings, and in I mode one 10 mA step of the reading hides a slow rise. Too much power is never waited out. |
 | Anti-windup | V mode in CC, or I mode in CV: x is not raised | The other limit holds the output; the status says which. |
 
 **Why it is stable.** Each step removes 0.6 × n_true / n of the error's logarithm. For a resistor in
@@ -303,8 +304,8 @@ rises as it warms): slower, never faster. A Peltier element in V mode has n = 1 
 2.4 with a back-EMF of 30 % of V (72 % per step). Every step lands short of the target while
 n_true < 3.3 n / 2, and the loop is stable up to twice that. In I mode a warm lamp has n near 6,
 which is why n is learned there. The tests show it settling within 2–4 % without oscillation on a
-10 Ω resistor, a 12 V 21 W lamp (filament time constants 0.4 s and 2 s, V mode and I mode, at most
-6 % above the target on the way in I mode), and a Peltier element (1.5 Ω, back-EMF growing over
+10 Ω resistor, a 12 V 21 W lamp (filament time constants 0.4 s to 4 s, V mode and I mode, at most
+4.5 % above the target on the way in I mode, whenever the other reads fall), and a Peltier element (1.5 Ω, back-EMF growing over
 20 s, V mode and I mode); and holding 1 W on 1 kΩ and 2 W on 100 Ω (both below the floor) without
 climbing past the target.
 
@@ -464,8 +465,9 @@ Tested only against the simulated RD6024 (`test_host/`): every step, condition a
 on a resistor and a diode, constant power on the three load models, STOP, the front panel, link
 loss, failed and refused writes, the read-back, the reboot refusal and auto-off. Not tested yet:
 
-- The poll budget with 2 setpoint writes per second on the real bus (phase 0 measures the rate):
-  that the status stays at 5 Hz and the slow groups fresh.
+- The poll budget with 2 setpoint writes per second on the real bus: an answer takes about 105 ms and
+  a write 143 ms, so 6 to 7 readings a second should remain. The engines' tests run with these times
+  too (`RDC_WIDE=1`).
 - How fast the RD6024's own measurement follows a new setpoint. The engines read only after the
   write was confirmed and at least 500 ms after it; a slower measurement would make sweep points
   and the constant-power loop read early. `settle_s` covers sweeps; constant power may need a

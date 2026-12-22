@@ -409,8 +409,9 @@ constexpr int64_t kUnix0 = 1'800'000'000'000LL;
 // A station whose clock (wall and supply) runs together.
 void run(Station& s, int64_t ms) {
   for (int64_t done = 0; done < ms; done += 500) {
-    s.loop_for(500);
-    s.unix_now += 500;
+    const int64_t from = s.clock.now_ms();
+    s.loop_for(500);  // ends after the transaction under way, so a little later
+    s.unix_now += s.clock.now_ms() - from;
   }
 }
 

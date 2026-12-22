@@ -6,6 +6,30 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-22
+
+### Added
+- The supply's clock is set by itself (Settings › Supply › *Clock*): after a start, at a change to or
+  from daylight saving time, and whenever it is more than 3 s off, but never while a charge or a program
+  controls the output. It can be switched off. The time zone comes from the first browser that opens the
+  web interface and can be changed. The page now also shows what the supply's clock says.
+
+### Changed
+- The supply is read 8 to 9 times a second instead of about 5, with one longer request that also brings
+  the temperatures, the battery voltage, Ah and Wh every time. A supply that cannot answer it is read as
+  before. Recordings of *every reading* hold more readings, so they need about twice the space.
+- Constant power that adjusts the current waits longer for the load to settle (about 10 s more until a
+  slowly warming lamp is at the target), and goes about 4 % above the target at most instead of 9 %
+  (simulated lamps). Far too much power is still lowered with the very next reading.
+- *Readings per second* (Settings › Supply) is what is really measured, not what is asked for, and
+  shows “–” until it is known.
+
+### Fixed
+- *Sync the supply's clock* set it to UTC, so it was wrong by the difference to local time.
+- The time bar of a finished program is full, also when it ended long before its maximum duration.
+- Help, plan and README said that several settings of the supply appear later: they cannot be reached
+  over its connection.
+
 ## [0.1.4] - 2026-12-22
 
 ### Added

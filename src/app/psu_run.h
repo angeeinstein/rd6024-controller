@@ -5,7 +5,7 @@
 //
 // The automation session (core/automation_session.h) and the auto-off watcher (core/auto_off.h)
 // live in the psu service, in PSRAM, under the service's mutex, and the psu task polls them after
-// every status read (and at the latest every 200 ms). A run owns the output as Source::sequence;
+// every status read (8 to 9 a second, and at the latest every 200 ms). A run owns the output as Source::sequence;
 // its setpoints pass the guard as that source. One owner at a time: a run is refused while a charge
 // owns the output and the other way round. STOP from any source ends the run (psu_service_stop()
 // stays lock-free; the psu task sees that the guard gave the output back to manual). A run is

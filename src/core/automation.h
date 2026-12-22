@@ -34,13 +34,13 @@ namespace rdc {
 // setpoints slowly, a program may change them every 0.5 s.
 constexpr int64_t kAutoMissingMs = 5000;
 // A temperature that an abort_if condition needs, missing this long, stops the engine
-// (probe_lost). Temperatures come with the slow groups, every 1-2 s at best.
+// (probe_lost). With short reads temperatures come only every 1-2 s.
 constexpr int64_t kAutoTempMissingMs = 10000;
 // A temperature reading is used up to this age (the battery and temperature groups are read in
 // rotation, or the battery group at 1 Hz in fast mode).
 constexpr int64_t kAutoTempMaxAgeMs = 5000;
 // At most one setpoint write every 500 ms (2 per second): the stock firmware answers fewer than
-// 10 queries per second, 5 of them go to the status block, and the slow groups need the rest.
+// 10 requests per second, and the readings need most of them.
 constexpr int64_t kAutoWriteGapMs = 500;
 // Samples further apart than this: Ah/Wh count the higher of the two instead of the trapezoid, and
 // a condition's "for" time starts again.

@@ -58,7 +58,7 @@ constexpr int kMaxWriteFailures = 3;                  // in a row: end error
 constexpr int64_t kRetryMs = 2000;                    // between write attempts after a failure
 constexpr int64_t kLowSpaceS = 600;                   // low-space warning below 10 minutes left
 constexpr int64_t kFullMarginBytes = 4096;            // a write must leave at least this
-constexpr int64_t kNominalReadsPerS = 5;              // "every reading": about 5 status reads/s
+constexpr int64_t kNominalReadsPerS = 9;              // "every reading": 8 to 9 status reads/s
 
 enum class RecEnd : uint8_t { none, stopped, session_ended, full, max_duration, error, parts };
 const char* rec_end_key(RecEnd e);  // "stopped", ...; nullptr for none

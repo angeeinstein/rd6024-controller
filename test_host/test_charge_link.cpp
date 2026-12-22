@@ -491,6 +491,16 @@ TEST(which_failed_writes_end_a_charge) {
   CHECK(!charge_relevant_write(reg::kVSet, 0));
 }
 
+TEST(only_a_failed_clock_write_leaves_the_queue_alone) {
+  CHECK(clock_only_write(reg::kYear, 6));
+  CHECK(clock_only_write(reg::kYear + 5, 1));
+  CHECK(!clock_only_write(reg::kYear, 7));
+  CHECK(!clock_only_write(reg::kYear - 1, 2));
+  CHECK(!clock_only_write(reg::kYear, 0));
+  CHECK(!clock_only_write(reg::kOutput, 1));
+  CHECK(!clock_only_write(reg::kPresetsFirst + 2, 2));
+}
+
 TEST(only_a_lowered_limit_counts) {
   Limits a{60.0f, 24.0f, 1440.0f};
   Limits b = a;
