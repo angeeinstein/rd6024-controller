@@ -150,8 +150,14 @@ void decode_block(const Model* model, uint16_t start, const uint16_t* regs, size
   if (b.has(reg::kPreset)) s.preset = b.at(reg::kPreset);
   if (b.has(reg::kCurrentRange)) s.current_range = b.at(reg::kCurrentRange);
   if (b.has(reg::kBatteryMode)) s.battery_mode = b.at(reg::kBatteryMode) != 0;
-  if (b.has_all(reg::kExtTempCSign, 2))
-    s.temp_ext_c = signed_value(b.at(reg::kExtTempCSign), b.at(reg::kExtTempC));
+  if (b.has_all(reg::kExtTempCSign, 2)) {
+    // No probe plugged in reads -191 °C: that is "no reading", not a temperature.
+    const float t = signed_value(b.at(reg::kExtTempCSign), b.at(reg::kExtTempC));
+    if (t >= kProbeMinC && t <= kProbeMaxC)
+      s.temp_ext_c = t;
+    else
+      s.temp_ext_c.reset();
+  }
   if (b.has_all(reg::kAhHi, 2)) s.ah = scaled(u32(b.at(reg::kAhHi), b.at(reg::kAhLo)), 1000);
   if (b.has_all(reg::kWhHi, 2)) s.wh = scaled(u32(b.at(reg::kWhHi), b.at(reg::kWhLo)), 1000);
   if (b.has_all(reg::kYear, 6)) {

@@ -488,6 +488,17 @@ TEST(builders_and_number_texts_stay_in_range) {
   CHECK_EQ(t, "-1.000e+20");
   TextBuf(t, sizeof t).dur_ms(INT64_MAX);
   CHECK(std::strlen(t) > 0);
+  // Short holds with tenths: a sweep's 0.5 s compliance once read "for 1 s" on the real supply.
+  TextBuf(t, sizeof t).dur_ms(500);
+  CHECK_EQ(t, "0.5 s");
+  TextBuf(t, sizeof t).dur_ms(1000);
+  CHECK_EQ(t, "1 s");
+  TextBuf(t, sizeof t).dur_ms(2250);
+  CHECK_EQ(t, "2.3 s");
+  TextBuf(t, sizeof t).dur_ms(9960);
+  CHECK_EQ(t, "10 s");
+  TextBuf(t, sizeof t).dur_ms(45000);
+  CHECK_EQ(t, "45 s");
 }
 
 // ---- conditions alone (constant power's abort_if) -------------------------------------------------

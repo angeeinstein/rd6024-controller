@@ -24,8 +24,10 @@ const MAX_STEP_S = 30 * 86400;
 export const num = (v: number) => String(Number(v.toPrecision(6)));
 const fix = (v: number, d: number) => v.toFixed(d);
 
-/** TextBuf::dur_ms */
+/** TextBuf::dur_ms: below 10 s with tenths ("0.5 s") */
 export function dur(s: number): string {
+  const tenths = Math.round(Math.max(0, s) * 10);
+  if (tenths < 100 && tenths % 10 !== 0) return `${Math.floor(tenths / 10)}.${tenths % 10} s`;
   const sec = Math.round(Math.max(0, s));
   if (sec < 120) return `${sec} s`;
   const min = Math.round(sec / 60);
@@ -38,6 +40,18 @@ export interface Caps {
   iMax: number;
   /** the power cap: the limit or the input budget, whichever is lower */
   pAvailable: number;
+}
+
+/** confirmed_mode (automation.h): the CV/CC flag only when the measurement backs it, the current
+    (CC) or the voltage (CV) within 10 % of its setpoint, at least 0.02 A / 0.05 V, at most half the
+    setpoint; otherwise null. The RD6024 reports CC at 0 V with nothing connected. */
+export function confirmedMode(flag: 'CV' | 'CC', v: number | null, i: number | null, vSet: number, iSet: number): 'CV' | 'CC' | null {
+  const cc = flag === 'CC';
+  const got = cc ? i : v;
+  const set = cc ? iSet : vSet;
+  if (got === null || !Number.isFinite(set)) return null;
+  const slack = Math.min(Math.max(set * 0.1, cc ? 0.02 : 0.05), set * 0.5);
+  return got < set - slack ? null : flag;
 }
 
 /** What the engines read each tick; null = not measured. */

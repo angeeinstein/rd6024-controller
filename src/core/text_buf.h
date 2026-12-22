@@ -72,9 +72,14 @@ class TextBuf {
     return *this;
   }
 
-  // A duration: "45 s", "12 min", "2 h 05 min".
+  // A duration: "0.5 s", "45 s", "12 min", "2 h 05 min". Below 10 s with tenths, so a 0.5 s hold
+  // does not read as "1 s".
   TextBuf& dur_ms(int64_t ms) {
     if (ms < 0) ms = 0;
+    if (ms < 9950 && (ms + 50) / 100 % 10 != 0) {
+      const long long tenths = static_cast<long long>((ms + 50) / 100);
+      return i(tenths / 10).s(".").i(tenths % 10).s(" s");
+    }
     if (ms > 1000000000000000LL) ms = 1000000000000000LL;  // 31700 years: no overflow below
     const long long sec = static_cast<long long>((ms + 500) / 1000);
     if (sec < 120) return i(sec).s(" s");

@@ -3,7 +3,7 @@
    sentences of docs/spec/automation.md. */
 import { describe, expect, it } from 'vitest';
 import type { AutoOff, Program, ProgramInfo, Run, RunCheck, RunResults, Status } from '../src/api/types';
-import { parseProgram } from '../mock/automation';
+import { confirmedMode, dur, parseProgram } from '../mock/automation';
 import { ADMIN_PIN, MockDevice, resultsFileName } from '../mock/device';
 
 const FILES = import.meta.glob('../../programs/*.json', { eager: true, import: 'default' }) as Record<string, unknown>;
@@ -148,7 +148,7 @@ describe('mock runs', () => {
     const { start, run, step, status, call } = device(2);
     start({ builder: { kind: 'timed_output', v: 5, i: 1, on_s: 4 } });
     step(400);
-    expect(run()!.text).toMatch(/^Step 2 of 2: holding, \d+ s left\.$/);
+    expect(run()!.text).toMatch(/^Step 2 of 2: holding, \d+(\.\d)? s left\.$/);
     step(1800);
     const r = run()!;
     expect(r.outcome).toBe('ending');
@@ -216,7 +216,7 @@ describe('mock runs', () => {
     const end = (call('GET', '/api/run').body as { run: Run }).run;
     expect(end.outcome).toBe('done');
     expect(end.end).toBe('stop_condition');
-    expect(end.text).toMatch(/^Ended because of the supply in constant current \(CC\) for 1 s, at \d\.\d\d V and 0\.4\d\d A measured\. The output was switched off\.$/);
+    expect(end.text).toMatch(/^Ended because of the supply in constant current \(CC\) for 0\.5 s, at \d\.\d\d V and 0\.4\d\d A measured\. The output was switched off\.$/);
     const res = call('GET', '/api/run/results').body as RunResults;
     // the table names its run by the run's id; every start gets a new one
     expect(typeof end.id).toBe('number');
@@ -413,3 +413,24 @@ describe('mock auto-off', () => {
     expect(evs.some((e) => e.name === 'autooff_rearmed')).toBe(true);
   });
 });
+
+// Mirrors confirmed_mode and TextBuf::dur_ms in the firmware (test_host/test_auto_off.cpp,
+// test_program.cpp): the RD6024 reports CC at 0 V with nothing connected.
+describe('confirmed mode and short durations (as the firmware)', () => {
+  it('keeps the CC flag only with the current at the limit', () => {
+    expect(confirmedMode('CC', 0, 0, 0, 0.4)).toBeNull();
+    expect(confirmedMode('CC', 0, 0.395, 0, 0.4)).toBe('CC');
+    expect(confirmedMode('CC', 0, 0, 0, 0.02)).toBeNull(); // an LED compliance: at most half slack
+    expect(confirmedMode('CC', 0, 0.01, 0, 0.01)).toBe('CC');
+    expect(confirmedMode('CV', 0, 0, 5, 0.4)).toBeNull();
+    expect(confirmedMode('CV', 4.98, 0, 5, 0.4)).toBe('CV');
+    expect(confirmedMode('CC', null, null, 0, 0.4)).toBeNull();
+  });
+  it('shows tenths below 10 s', () => {
+    expect(dur(0.5)).toBe('0.5 s');
+    expect(dur(1)).toBe('1 s');
+    expect(dur(2.25)).toBe('2.3 s');
+    expect(dur(45)).toBe('45 s');
+  });
+});
+

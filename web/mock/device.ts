@@ -39,6 +39,7 @@ import {
   MockPowerRun,
   MockProgramRun,
   type AutoMeas,
+  confirmedMode,
   type MockRun,
   parseProgram,
   powerCheck,
@@ -805,7 +806,8 @@ export class MockDevice {
   /** What the engines read: nothing while the link is lost (missing, never 0). */
   private autoMeas(): AutoMeas {
     const m = this.measure();
-    return { ...m, tempInt: this.linkOverride === 'lost' ? null : Math.round(this.tempInt * 10) / 10 };
+    const mode = m.mode === 'CC' || m.mode === 'CV' ? confirmedMode(m.mode, m.v, m.i, this.out.v_set, this.out.i_set) : m.mode;
+    return { ...m, mode, tempInt: this.linkOverride === 'lost' ? null : Math.round(this.tempInt * 10) / 10 };
   }
 
   /** The supply's limits for a check: the limits in force and the power cap. */

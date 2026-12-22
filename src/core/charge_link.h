@@ -41,10 +41,8 @@ struct Freshness {
   int64_t battery_max_age_ms = 2500;
 };
 
-// The probe readings the supply can mean (an NTC 10 kOhm on registers 34/35). Outside: a broken or
-// unplugged probe, or a garbled register; such a value counts as missing.
-constexpr float kProbeMinC = -40.0f;
-constexpr float kProbeMaxC = 125.0f;
+// kProbeMinC / kProbeMaxC (rd_models.h): the decoder already drops probe readings outside them; the
+// checks here stay for states that do not come from the decoder (tests, the simulated supply).
 
 struct LinkSnapshot {
   const SupplyState* state = nullptr;
