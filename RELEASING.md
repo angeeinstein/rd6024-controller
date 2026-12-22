@@ -29,14 +29,19 @@ did not, when the version is lower than a released one, or when its changelog se
 check it yourself (the released versions are the git tags, so fetch those first):
 
 ```powershell
-git fetch --tags
+git fetch --tags origin main
 ```
 
 ```powershell
-python tools/release.py check
+python tools/release.py check --base origin/main
 ```
 
-A pull request that only changes documents, tests or tools keeps the version, and publishes nothing.
+A pull request that does not touch the firmware's files (`FIRMWARE_PATHS` in `tools/release.py`), such as
+one with only documents, tests or tools, keeps the version and publishes nothing.
+
+Merge the next version only after the last one is published (about 5 minutes). If several merges come
+in quick succession, GitHub skips a run that is still waiting: that version is never published on its own,
+and the next one contains it.
 
 ---
 

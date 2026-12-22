@@ -35,7 +35,7 @@ sources of lessons, not templates to copy.
 python -m unittest discover -s tools/tests -v        # tools: probe, simulator, embed script, profiles
 python tools/gen_profiles.py --check                 # charge profiles valid and built in
 python tools/gen_programs.py --check                 # example programs built in
-python tools/release.py check                        # version raised if the firmware changed (git fetch --tags first)
+python tools/release.py check --base origin/main     # version raised if the firmware changed (git fetch --tags first)
 ```
 
 ```bash

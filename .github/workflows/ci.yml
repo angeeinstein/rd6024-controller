@@ -16,7 +16,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # A newer push replaces a pull request's run. A run on main always finishes: it may be publishing.
+  # A newer push replaces a pull request's run. On main a run that has started always finishes, as it
+  # may be publishing; one still waiting for it is replaced by a newer push, whose version contains it.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -31,7 +32,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # the released versions are the tags
-      - run: python3 tools/release.py check
+      # A pull request is checked out merged into its base: HEAD^1 is that base.
+      - run: python3 tools/release.py check ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
 
   tools:
     name: tools (Python ${{ matrix.python }}, ${{ matrix.os }})

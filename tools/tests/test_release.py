@@ -81,6 +81,17 @@ class ReleaseTest(unittest.TestCase):
                 self.refused("already released, but the firmware has changed")
                 self.git("reset", "-q", "--hard", "HEAD~1")
 
+    def test_forgotten_version_while_the_last_one_is_not_published_yet(self):
+        # No tag: 0.1.1 is merged, but its release is still being made.
+        self.git("branch", "base")
+        self.write("docs/PLAN.md", "plan 2\n")
+        self.assertEqual(release.check(self.root, "base"), ("0.1.1", True))
+        self.write("src/main.cpp", "changed\n")
+        with self.assertRaisesRegex(release.ReleaseError, r"changes \(src/main.cpp\), but the version stays 0.1.1"):
+            release.check(self.root, "base")
+        self.version("0.1.2", "- Notes.")
+        self.assertEqual(release.check(self.root, "base"), ("0.1.2", True))
+
     def test_version_must_go_up(self):
         self.git("tag", "v0.1.10")
         self.version("0.1.9", "- Notes.")

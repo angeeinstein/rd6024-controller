@@ -10,6 +10,8 @@ v<version> exists.
 check fails when
   - the version is already released but something that goes into the firmware image differs from
     that release: the version must be raised, or the change would never reach a release;
+  - with --base <commit> (what the pull request merges into): the firmware differs from that commit
+    but the version does not, also while the version in it is still waiting to be published;
   - the version is not released yet and is not higher than every released one, or CHANGELOG.md has
     no section for it (that section becomes the release notes).
 
@@ -96,23 +98,31 @@ def changelog_section(text: str, version: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def check(root: Path) -> Tuple[str, bool]:
+def firmware_changes(root: Path, since: str) -> str:
+    """The firmware files that differ from a commit, for a sentence; '' when none do."""
+    changed = [c for c in git(root, "diff", "--name-only", since, "HEAD", "--", *FIRMWARE_PATHS).split("\n") if c]
+    more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
+    return ", ".join(changed[:5]) + more
+
+
+RAISE = "Raise FIRMWARE_VERSION in src/version.h and give the new version a section in CHANGELOG.md."
+
+
+def check(root: Path, base: Optional[str] = None) -> Tuple[str, bool]:
     """(version, whether it is still to be released); raises when the version is not in order."""
     version = define(root, "src/version.h", "FIRMWARE_VERSION")
     number = parse_version(version)
     if number is None:
         raise ReleaseError(f'FIRMWARE_VERSION "{version}" is not of the form 1.2.3.')
+    if base and f'FIRMWARE_VERSION "{version}"' in git(root, "show", f"{base}:src/version.h"):
+        changed = firmware_changes(root, base)
+        if changed:
+            raise ReleaseError(f"The firmware changes ({changed}), but the version stays {version}. {RAISE}")
     released = released_versions(root)
     if number in released:
-        changed = git(root, "diff", "--name-only", f"v{version}", "HEAD", "--", *FIRMWARE_PATHS).split("\n")
-        changed = [c for c in changed if c]
+        changed = firmware_changes(root, f"v{version}")
         if changed:
-            more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
-            raise ReleaseError(
-                f"v{version} is already released, but the firmware has changed since "
-                f"({', '.join(changed[:5])}{more}). Raise FIRMWARE_VERSION in src/version.h and give "
-                "the new version a section in CHANGELOG.md."
-            )
+            raise ReleaseError(f"v{version} is already released, but the firmware has changed since ({changed}). {RAISE}")
         return version, False
     if released and number < released[-1]:
         newest = ".".join(str(n) for n in released[-1])
@@ -164,7 +174,8 @@ def publish(root: Path, image_path: Path) -> str:
 def main(argv: Optional[Sequence[str]] = None, root: Path = ROOT) -> int:
     parser = argparse.ArgumentParser(description="Check the firmware version, or publish it as a pre-release.")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check", help="is the version in order?")
+    chk = sub.add_parser("check", help="is the version in order?")
+    chk.add_argument("--base", help="the commit the change merges into, e.g. origin/main")
     pub = sub.add_parser("publish", help="publish the version as a pre-release (CI, on main)")
     pub.add_argument("image", type=Path, help="the built firmware.bin")
     args = parser.parse_args(argv)
@@ -172,7 +183,7 @@ def main(argv: Optional[Sequence[str]] = None, root: Path = ROOT) -> int:
         if args.command == "publish":
             print(publish(root, args.image))
         else:
-            version, due = check(root)
+            version, due = check(root, args.base)
             print(f"v{version}: " + ("new, merging to main publishes it as a pre-release." if due
                                       else "already released, the firmware has not changed since."))
     except (ReleaseError, OSError) as e:
