@@ -47,6 +47,9 @@ export interface WifiAp {
 
 /** Defaults still in use; the UI warns until they are changed. */
 export interface Security {
+  /** false: the admin PIN is switched off and every change is allowed (D17) */
+  pin_required?: boolean;
+  /** the PIN is asked for and is still the factory 1234 */
   default_pin: boolean;
   default_ap_password: boolean;
 }

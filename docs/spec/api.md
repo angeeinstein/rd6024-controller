@@ -59,7 +59,7 @@ successful answer (VibraShock). It is small and complete enough to draw the stat
   "stop_latched": false,
   "local": false,
   "admin": false,
-  "security": {"default_pin": true, "default_ap_password": true},
+  "security": {"pin_required": false, "default_pin": false, "default_ap_password": true},
   "sd": null,
   "heap": {"internal_free": 123456, "psram_free": 7654321}
 }
@@ -168,6 +168,13 @@ click over WS and REST), raises no second event; the answer is still 200.
 - Five wrong PINs in a row give 429 and a lockout of 30 s, doubling with every further round up
   to 15 min; a correct PIN resets it. Changing the PIN ends every other admin session. The PIN
   is 4–12 digits. The unlock answer also carries `default_pin: bool`.
+- `POST /api/admin/required` takes `{"on": false}` or `{"on": true, "pin": "4711"}` and switches the
+  PIN off or on (D17). It needs admin, so switching it off needs the PIN while it is on. Switching
+  it on always sets a new PIN (4–12 digits, not 1234) and ends every admin session. It answers
+  `{"pin_required", "admin"}`, or 422 with a sentence; it raises the event `pin_required`.
+- While the PIN is off, every request has admin rights: `admin` in `/api/info` is `true`,
+  `security.pin_required` is `false` and `security.default_pin` is `false`. A new controller starts
+  with the PIN off; one that had a PIN of its own before this switch existed keeps it on.
 - Admin is needed for: limits, Wi-Fi changes, OTA, configuration restore, reboot, MQTT and
   notification settings and the notification test, the debug
   bridge, and the simulator switch. Reading never needs it.

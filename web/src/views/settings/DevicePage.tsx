@@ -13,7 +13,7 @@ import { groupProfiles } from '../../lib/profiles';
 import { adminAction, confirmDialog } from '../../ui/dialogs';
 import { toast } from '../../ui/overlay-store';
 import { waitForReboot } from '../../ui/reboot';
-import { openApPassword, openChangePin, SecurityNotice, useSecurity } from '../../ui/security';
+import { openApPassword, openChangePin, SecurityNotice, setPinRequired, useSecurity } from '../../ui/security';
 import { navigate } from '../../store/route';
 
 export default function DevicePage() {
@@ -60,20 +60,33 @@ function FirmwareCard() {
 
 function SecurityCard() {
   const sec = useSecurity();
+  // An older firmware without the switch always asks for the PIN.
+  const pinOn = sec?.pin_required !== false;
   return (
     <Card title="Security" testId="security">
       <div className="row">
         <span className="k">
-          Admin PIN
-          <small className="muted block">protects limits, Wi-Fi, firmware and restore</small>
+          Ask for the admin PIN
+          <small className="muted block">{pinOn ? 'before changes to limits, Wi-Fi, firmware and restore' : 'off: anyone who can open this page can change the settings'}</small>
         </span>
         <span className="v">
-          {sec?.default_pin ? <span className="mini warn">factory 1234</span> : sec ? <span className="mini ok">changed</span> : null}{' '}
-          <button className="btn sm" onClick={openChangePin} data-testid="change-pin">
-            Change PIN
-          </button>
+          <Toggle on={sec ? pinOn : null} onChange={setPinRequired} label="Ask for the admin PIN" />
         </span>
       </div>
+      {pinOn ? (
+        <div className="row">
+          <span className="k">
+            Admin PIN
+            <small className="muted block">4 to 12 digits</small>
+          </span>
+          <span className="v">
+            {sec?.default_pin ? <span className="mini warn">factory 1234</span> : <span className="mini ok">changed</span>}{' '}
+            <button className="btn sm" onClick={openChangePin} data-testid="change-pin">
+              Change PIN
+            </button>
+          </span>
+        </div>
+      ) : null}
       <div className="row">
         <span className="k">
           Access point password

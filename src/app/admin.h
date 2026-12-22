@@ -1,6 +1,6 @@
 #pragma once
 
-// Admin PIN (PLAN 7.3, windtunnel D37/D48). Needed for limits, Wi-Fi changes, OTA, configuration
+// Admin PIN (PLAN 7.3, windtunnel D37/D48; can be switched off, D17). When on, needed for limits, Wi-Fi changes, OTA, configuration
 // restore, reboot, the debug bridge and the simulator switch; reading and normal control need none.
 // - The PIN is stored as SHA-256(salt || PIN) with a random 16-byte salt (NVS admin/pin).
 // - With nothing stored, the default PIN "1234" is in effect and flagged (the UI warns, like
@@ -25,7 +25,15 @@ extern "C" {
 
 void admin_init(void);
 
+// True when the PIN is asked for and is still the factory 1234 (false while the PIN is off).
 bool admin_pin_is_default(void);
+
+// False when the PIN is switched off: then every request has admin rights (admin_check is true).
+bool admin_pin_required(void);
+
+// Switches the PIN on (with new_pin, 4..12 digits, not 1234, which becomes the PIN; every session
+// ends, the caller's too) or off. The caller checks admin rights first. 200, or 422/500 with a sentence in err.
+int admin_set_required(bool on, const char *new_pin, char *err, size_t err_len);
 
 // Checks the PIN. 200: a new session; its cookie header value is written to set_cookie (send it as
 // "Set-Cookie"). 401: wrong PIN. 429: locked out (also for the wrong PIN that starts a lockout).

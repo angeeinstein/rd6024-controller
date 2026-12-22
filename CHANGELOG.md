@@ -6,6 +6,15 @@ turns that section into its notes.
 ## [Unreleased]
 
 ### Added
+- The admin PIN can be switched off (Settings › Device and firmware › Security, *Ask for the admin
+  PIN*), and a new controller starts with it off (PLAN D17). Switching it on always sets a new PIN
+  (not 1234); switching it off asks for the PIN once more. A controller that already had a PIN of
+  its own keeps asking for it. `POST /api/admin/required`; `/api/status` reports
+  `security.pin_required`. While it is off, the ⋯ menu has no *Unlock admin* and the setup reminder
+  no longer mentions the PIN.
+- `tools/monitor_hook.py`: before an upload, PlatformIO asks a serial monitor with a remote control
+  (UDP 127.0.0.1:47811) to free the port, and gives it back afterwards, also after a failed upload.
+  Used by the firmware and the bridge; without such a monitor nothing changes.
 - `tools/esp32_bridge`: a small firmware that makes the ESP32-S3 board a USB-TTL adapter for phase 0,
   part B (native USB to UART1 on GPIO17/18, the baud rate the PC sets), so the probe can reach the
   supply's module connector without a separate adapter.
@@ -212,6 +221,8 @@ turns that section into its notes.
   is now 6 KB (was 4 KB), the list is copied on the heap, and every connection logs how much stack
   was left. Settings › Wi-Fi now shows **password refused?** instead of **wrong password**: a router
   that still holds an earlier connection after a restart answers the same way as a wrong password.
+- Every compiler warning in the firmware's own code now fails the build. A new API route that did not
+  fit the route table was only a warning, and the route would have answered 404.
 - Control: OVP and OCP are greyed out while a program or constant power owns the output too (the
   controller refused the change then anyway). Device: the restore question no longer says Wi-Fi
   networks are restored (they are not), and an update refused during a run names a program or

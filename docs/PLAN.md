@@ -525,7 +525,7 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
 - **mDNS:** `rd6024-xxxxxx.local` and a shared `rd6024.local` that can be turned off.
 - **Time:** SNTP, with the browser's clock as a fallback. The supply's clock follows.
 - **Admin PIN** (windtunnel D37/D48) for limits, Wi-Fi, OTA and configuration. Reading and normal
-  control need no PIN.
+  control need no PIN. It can be switched off, and is off on a new controller (D17).
 - **Optional login** for the whole UI (HTTP Basic), with a default-credential warning (can-tool).
 
 ---
@@ -738,6 +738,7 @@ changing the core.
 | D14 | 2026-12-20 | The supply's own features (automation, recording, extras) come before the benchlink integration; phase 3 moves after phases 4–6 | Owner: benchlink will probably need changes to expose everything the supply offers, so it is easier to do once those features exist |
 | D15 | 2026-12-20 | An armed auto-off (manual mode) is re-armed after a controller reboot, but only when the output is still on with the same setpoints as before; otherwise it is not, and an event says so | Owner: without it a reboot would silently drop "off after 2 h" and leave the output on |
 | D16 | 2026-12-20 | Recordings are stored in a compact binary format (fixed-size records with a CRC-16 each; per time step the minimum, maximum and mean), on the flash and later on the SD card alike; CSV is made on download (`/api/recordings/<id>/csv`) and by `tools/rec2csv.py` from the raw files. This replaces the CSV files on the card that section 9.2 first planned. | The flash has 1.8 MB: a value takes 4 bytes instead of about 8 as text, so a recording lasts about twice as long. A fixed record size lets the chart read any time range by arithmetic instead of scanning, and a torn write loses one record, which the CRC finds. One format and one reader for the flash and the card. The cost: a card file does not open in Excel without the export or the tool. |
+| D17 | 2026-12-22 | The admin PIN can be switched off under Settings › Device and firmware, and a new controller starts with it off. Switching it on always sets a new PIN (not 1234). A controller that already had a PIN of its own keeps asking for it after the update. Switching it off needs the PIN while it is on. | Owner: on a bench at home the PIN only gets in the way, for example when changing networks. Whoever can reach the controller can already switch the output, so the PIN guards little there; it is for shared networks, where it can be switched on. |
 
 These move to `docs/decisions.md` with the first code.
 

@@ -208,6 +208,9 @@ export class MockDevice {
   clockSet = false;
   private clockOffset = 0;
   adminPin = ADMIN_PIN;
+  /** D17: the PIN can be switched off; then every request has admin rights. On by default here so
+      the tests exercise it; the dev server starts like a new controller, with it off (plugin.ts). */
+  pinRequired = true;
   /** false until the access point's password is changed from the factory default */
   apPasswordChanged = false;
   mdnsShared = true;
@@ -319,8 +322,9 @@ export class MockDevice {
   private hV: Record<string, (number | null)[]> = {};
   private lastStateJson = '';
 
-  constructor(opts: { now?: () => number; profiles?: unknown[]; chargeSpeed?: number; programs?: { id: string; program: unknown }[] } = {}) {
+  constructor(opts: { now?: () => number; profiles?: unknown[]; chargeSpeed?: number; programs?: { id: string; program: unknown }[]; pinRequired?: boolean } = {}) {
     this.now = opts.now ?? (() => Date.now());
+    if (opts.pinRequired !== undefined) this.pinRequired = opts.pinRequired;
     this.profiles = sortProfiles((opts.profiles ?? []).map(fillProfile));
     for (const b of opts.programs ?? []) {
       const parsed = parseProgram(b.program);
@@ -507,7 +511,7 @@ export class MockDevice {
       stop_latched: s.stop_latched,
       local: s.local,
       admin,
-      security: { default_pin: this.adminPin === ADMIN_PIN, default_ap_password: !this.apPasswordChanged },
+      security: { pin_required: this.pinRequired, default_pin: this.pinRequired && this.adminPin === ADMIN_PIN, default_ap_password: !this.apPasswordChanged },
       sd: null,
       heap: { internal_free: 182_344, psram_free: 7_912_448 },
       charge: s.charge ?? null,
@@ -1384,6 +1388,7 @@ export class MockDevice {
 
   // ------------------------------------------------------------------ admin
   private adminOf(cookie: string | undefined): boolean {
+    if (!this.pinRequired) return true;
     const m = /(?:^|;\s*)rd_admin=([^;]+)/.exec(cookie ?? '');
     return !!m && this.adminTokens.has(m[1]);
   }
@@ -1548,7 +1553,20 @@ export class MockDevice {
         this.lockRounds = 0;
         const tok = `t${this.tokenSeq++}x${Math.floor(this.now() % 100000)}`;
         this.adminTokens.add(tok);
-        return { status: 200, body: { admin: true, expires_s: 600, default_pin: this.adminPin === ADMIN_PIN }, headers: { 'Set-Cookie': `rd_admin=${tok}; HttpOnly; Path=/; SameSite=Strict; Max-Age=600` } };
+        return { status: 200, body: { admin: true, expires_s: 600, default_pin: this.pinRequired && this.adminPin === ADMIN_PIN }, headers: { 'Set-Cookie': `rd_admin=${tok}; HttpOnly; Path=/; SameSite=Strict; Max-Age=600` } };
+      }
+      case 'POST /api/admin/required': {
+        if (!admin) return needAdmin();
+        if (typeof b.on !== 'boolean') return err(422, 'Say whether the PIN is on: {"on": true} or false.');
+        if (b.on) {
+          if (typeof b.pin !== 'string' || !/^\d{4,12}$/.test(b.pin)) return err(422, 'The PIN has 4 to 12 digits.');
+          if (b.pin === ADMIN_PIN) return err(422, 'Choose a PIN other than 1234.');
+          this.adminPin = b.pin;
+          this.adminTokens.clear();
+        }
+        this.pinRequired = b.on;
+        this.event('info', 'pin_required', b.on ? 'The admin PIN was switched on.' : 'The admin PIN was switched off.');
+        return ok({ pin_required: this.pinRequired, admin: !this.pinRequired });
       }
       case 'POST /api/admin/pin': {
         if (b.old !== this.adminPin) return err(401, 'The current PIN is wrong.');

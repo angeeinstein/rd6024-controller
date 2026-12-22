@@ -134,6 +134,25 @@ describe('mock device', () => {
     expect(d.status(false).security?.default_pin).toBe(false);
   });
 
+  it('switches the PIN off and on again (D17)', () => {
+    const { call } = device();
+    const info = (cookie?: string) => call('GET', '/api/status', undefined, cookie).body as { admin: boolean; security: { pin_required: boolean; default_pin: boolean } };
+    // Off needs admin while the PIN is on.
+    expect(call('POST', '/api/admin/required', { on: false }).status).toBe(401);
+    const c = (call('POST', '/api/admin/unlock', { pin: ADMIN_PIN }).headers?.['Set-Cookie'] ?? '').split(';')[0];
+    expect(call('POST', '/api/admin/required', { on: false }, c).status).toBe(200);
+    // Off: every request has admin rights, and the factory PIN is no longer a warning.
+    expect(info()).toMatchObject({ admin: true, security: { pin_required: false, default_pin: false } });
+    expect(call('PUT', '/api/limits', { v_max: 30 }).status).toBe(200);
+    // On again only with a new PIN, not 1234; then admin is needed again.
+    expect(call('POST', '/api/admin/required', { on: true }).status).toBe(422);
+    expect(call('POST', '/api/admin/required', { on: true, pin: ADMIN_PIN }).status).toBe(422);
+    expect(call('POST', '/api/admin/required', { on: true, pin: '4711' }).status).toBe(200);
+    expect(info()).toMatchObject({ admin: false, security: { pin_required: true, default_pin: false } });
+    expect(call('PUT', '/api/limits', { v_max: 20 }).status).toBe(401);
+    expect(call('POST', '/api/admin/unlock', { pin: '4711' }).status).toBe(200);
+  });
+
   it('has no clock until the browser sends one', () => {
     const { d, call } = device();
     expect(d.status(false).utc).toBeNull();

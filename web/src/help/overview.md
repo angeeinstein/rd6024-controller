@@ -19,7 +19,7 @@ Every screen and most dialogs have a **?** button next to their title: it opens 
 ## First steps
 
 1. **Connect.** Join the controller's own Wi-Fi network **RD6024-xxxxxx** and open http://192.168.4.1, or open http://rd6024.local on a network the controller has joined. How to add your network: [Settings: Wi-Fi](help:settings-wifi).
-2. **Finish the setup.** Until you change them, the admin PIN is the factory **1234** and the access point has its factory password: the **⋯** menu shows a dot and *Finish the setup*. Change both under [Settings: Device and firmware](help:settings-device) › Security.
+2. **Finish the setup.** Until you change it, the access point has its factory password: the **⋯** menu shows a dot and *Finish the setup*. Change it under [Settings: Wi-Fi](help:settings-wifi). The admin PIN is off on a new controller; switch it on under [Settings: Device and firmware](help:settings-device) › Security if others share the network.
 3. **Set your limits.** [Settings: Limits](help:settings-limits): for example 5.5 V for a 5 V circuit. The controller then refuses anything above them, from every screen, program, charge and remote program.
 4. **Try it without a supply.** Settings › Device and firmware › *Simulated supply* simulates one, with a resistor or a battery as the load. The **SIM** badge in the status bar shows it is on.
 
@@ -69,7 +69,9 @@ On a phone, the owner, the recording and the remote clients are lines under the 
 
 ## The admin PIN
 
-Reading never needs a PIN. Changing what protects the supply or the controller does: the limits, Wi-Fi, firmware updates, restore, restart, the simulated supply, the instrument interfaces, MQTT and notifications. The page asks for the PIN when it is needed; **⋯ › Unlock admin…** unlocks ahead.
+The admin PIN is **off** on a new controller: nothing asks for it, and anyone who can open the page can change every setting. Switch it on under [Settings: Device and firmware](help:settings-device) › Security when others share the network; switching it on sets your own PIN.
+
+With the PIN on, reading still never needs it. Changing what protects the supply or the controller does: the limits, Wi-Fi, firmware updates, restore, restart, the simulated supply, the instrument interfaces, MQTT and notifications. The page asks for the PIN when it is needed; **⋯ › Unlock admin…** unlocks ahead.
 
 * An admin session lasts 10 minutes, or until **Lock admin** (⋯ menu) or the Lock button on a settings page.
 * After 5 wrong PINs in a row, unlocking is blocked for 30 s; every further round of 5 doubles the wait, up to 15 minutes. A correct PIN resets it.

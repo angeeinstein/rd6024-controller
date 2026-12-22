@@ -36,9 +36,13 @@ If the new firmware does not start, the controller goes back to the old one by i
 
 ## Security
 
-*Security* shows whether the factory admin PIN (1234) and the access point's factory password are still in use. Until both are changed, a reminder is shown here and under the **⋯** menu. **Change PIN** asks for the current PIN and the new one (4 to 12 digits) twice; other open admin sessions end. There is no way to read the PIN back, so keep it somewhere safe. The access point password is changed on [Settings: Wi-Fi](help:settings-wifi).
+*Security*:
 
-The admin PIN protects the limits, Wi-Fi, firmware updates, restore, restart, the simulated supply, the instrument interfaces, MQTT and notifications. Reading never needs it. More: [Getting started](help:overview).
+* **Ask for the admin PIN** is off on a new controller: then nothing asks for a PIN, and anyone who can open this page can change every setting. Switch it on when others share the network. Switching it on asks for a new PIN (4 to 12 digits, not 1234) twice; it then protects the limits, Wi-Fi, firmware updates, restore, restart, the simulated supply, the instrument interfaces, MQTT and notifications. Switching it off asks for the PIN once more. A controller that had a PIN of its own before this switch existed keeps it on.
+* **Change PIN** (while the PIN is on) asks for the current PIN and the new one twice; other open admin sessions end. There is no way to read the PIN back, so keep it somewhere safe.
+* The access point's factory password: until it is changed, a reminder is shown here and under the **⋯** menu. It is changed on [Settings: Wi-Fi](help:settings-wifi).
+
+Reading never needs the PIN. More: [Getting started](help:overview).
 
 ## Configuration and restart
 

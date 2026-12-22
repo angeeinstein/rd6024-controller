@@ -331,6 +331,7 @@ export function StopButton() {
 function QuickMenu() {
   const [open, setOpen] = useState(false);
   const admin = useApp((s) => s.status?.admin ?? false);
+  const pinOff = useApp((s) => s.status?.security?.pin_required === false);
   const theme = useTheme((s) => s.resolved);
   const defaults = defaultsInUse(useSecurity());
   useEffect(() => {
@@ -364,9 +365,11 @@ function QuickMenu() {
           <button role="menuitem" onClick={item(openEvents)}>
             <Icon name="list" /> Recent events
           </button>
-          <button role="menuitem" onClick={item(() => (admin ? void lockAdmin() : unlockAdmin()))}>
-            <Icon name={admin ? 'lock' : 'unlock'} /> {admin ? 'Lock admin' : 'Unlock admin…'}
-          </button>
+          {pinOff ? null : (
+            <button role="menuitem" onClick={item(() => (admin ? void lockAdmin() : unlockAdmin()))}>
+              <Icon name={admin ? 'lock' : 'unlock'} /> {admin ? 'Lock admin' : 'Unlock admin…'}
+            </button>
+          )}
           <button role="menuitem" onClick={item(() => setTheme(theme === 'dark' ? 'light' : 'dark'))}>
             <Icon name={theme === 'dark' ? 'sun' : 'moon'} /> {theme === 'dark' ? 'Light theme' : 'Dark theme'}
           </button>

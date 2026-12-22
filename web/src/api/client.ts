@@ -181,6 +181,8 @@ export const api = {
   adminUnlock: (pin: string) => post<AdminUnlock>('/api/admin/unlock', { pin }),
   adminLock: () => post<unknown>('/api/admin/lock'),
   adminPin: (oldPin: string, newPin: string) => post<unknown>('/api/admin/pin', { old: oldPin, new: newPin }),
+  /** D17: switches the PIN off, or on with a new PIN; needs admin (the PIN while it is on) */
+  adminRequired: (on: boolean, pin?: string) => post<{ pin_required: boolean; admin: boolean }>('/api/admin/required', on ? { on, pin } : { on }),
 
   wifi: () => get<WifiInfo>('/api/wifi'),
   wifiScanStart: () => post<unknown>('/api/wifi/scan'),

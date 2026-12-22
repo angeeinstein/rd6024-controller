@@ -34,6 +34,11 @@ static session_t s_sessions[MAX_SESSIONS];
 static uint8_t s_salt[SALT_LEN];
 static uint8_t s_hash[HASH_LEN];
 static bool s_has_pin = false; // false: the default PIN is in effect
+// The PIN can be switched off (owner's choice, PLAN D17): then every request has admin rights.
+// NVS admin/pin_req (u8, 0/1). Missing: required only if a PIN of one's own was set before this
+// switch existed, so a controller that was protected stays protected after the update.
+static bool s_required = false;
+#define REQUIRED_KEY "pin_req"
 // Lockout state. Global (not per client): it only ever blocks admin unlocking, never normal
 // control or STOP, and an attacker could change client addresses anyway.
 static int s_fails = 0;           // wrong PINs since the last lockout
@@ -73,14 +78,47 @@ void admin_init(void) {
         memcpy(s_salt, rec, SALT_LEN);
         memcpy(s_hash, rec + SALT_LEN, HASH_LEN);
     }
-    if (!s_has_pin) {
+    s_required = store_get_u8(STORE_NS_ADMIN, REQUIRED_KEY, s_has_pin ? 1 : 0) != 0;
+    if (!s_required) {
+        ESP_LOGI(TAG, "admin PIN off: settings can be changed without it");
+    } else if (!s_has_pin) {
         ESP_LOGW(TAG, "admin PIN is the default \"%s\" -- change it in the web UI",
                  ADMIN_DEFAULT_PIN);
     }
 }
 
 bool admin_pin_is_default(void) {
-    return !s_has_pin;
+    return s_required && !s_has_pin;
+}
+
+bool admin_pin_required(void) {
+    return s_required;
+}
+
+int admin_set_required(bool on, const char *new_pin, char *err, size_t err_len) {
+    if (on) {
+        // Always with a new PIN: whoever switches it on sets the PIN they will be asked for,
+        // never the factory 1234 or one set long ago and forgotten.
+        if (!admin_pin_valid(new_pin)) {
+            snprintf(err, err_len, "The PIN has %d to %d digits.", PIN_MIN_DIGITS, PIN_MAX_DIGITS);
+            return 422;
+        }
+        if (strcmp(new_pin, ADMIN_DEFAULT_PIN) == 0) {
+            snprintf(err, err_len, "Choose a PIN other than %s.", ADMIN_DEFAULT_PIN);
+            return 422;
+        }
+        if (!admin_set_pin(new_pin, NULL)) {
+            snprintf(err, err_len, "The PIN could not be saved.");
+            return 500;
+        }
+    }
+    if (!store_set_u8(STORE_NS_ADMIN, REQUIRED_KEY, on ? 1 : 0)) {
+        snprintf(err, err_len, "The setting could not be saved.");
+        return 500;
+    }
+    s_required = on;
+    ESP_LOGI(TAG, "admin PIN %s", on ? "on" : "off");
+    return 200;
 }
 
 bool admin_verify_pin(const char *pin) {
@@ -176,7 +214,7 @@ int admin_unlock(const char *pin, char *set_cookie, size_t cookie_len, char *err
 }
 
 bool admin_check(httpd_req_t *req) {
-    return admin_remaining_s(req) > 0;
+    return !s_required || admin_remaining_s(req) > 0;
 }
 
 int admin_remaining_s(httpd_req_t *req) {
