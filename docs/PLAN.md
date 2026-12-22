@@ -296,10 +296,9 @@ P_out max = min( P_source × η_boost × η_supply × margin ,  P_supply rating 
 ```
 
 - **Efficiencies:**
-  - `η_boost` and `η_supply` start as settings (e.g. 0.92 and 0.90).
-  - The firmware learns them: V in × I in is not measured, but P out and the source's limit are,
+  - One setting holds the product, "usable at the output": 75 % = 0.92 × 0.90 × 0.9 (D23).
+  - Later the firmware can learn it: V in × I in is not measured, but P out and the source's limit are,
     and a trip shows where the edge is.
-  - `margin` defaults to 0.9.
 - **Where the limit is applied, twice, independently:**
   - the supply's own **Max Power** setting (register from `scan-diff`), which lowers the current
     setpoint by itself (voltage priority);
@@ -307,13 +306,13 @@ P_out max = min( P_source × η_boost × η_supply × margin ,  P_supply rating 
     event.
 - **Where `P_source` comes from, an "input source" with a driver per kind:**
   - **manual:** a number in Settings, e.g. "65 W charger";
-  - **USB-C PD controller, later:** a sink controller on the I²C expansion bus reports the
+  - **USB-C PD controller** (built in since 0.1.6, not yet tried on hardware): a sink controller on the I²C expansion bus reports the
     negotiated contract (voltage × current; PPS/AVS ranges), and the budget follows it. When the
     contract changes (cable unplugged, a different charger) the budget changes at once, and a
-    lower budget lowers the setpoints before the source can trip. The controller chip is chosen
-    with the hardware; candidates are the STUSB4500, HUSB238 and AP33772 families, all with I²C.
+    lower budget lowers the setpoints before the source can trip. The firmware knows the HUSB238,
+    STUSB4500 and AP33772S and finds out which one is there.
   - **none:** the supply's rating.
-- **Early warning:** V in (register 14) is the step-up's output. If it sags, the source or the
+- **Early warning (not built: needs the converter's normal voltage, so the hardware):** V in (register 14) is the step-up's output. If it sags, the source or the
   converter is at its limit. The guard lowers the current and raises an event before the source
   cuts out.
 - **After an outage:** a source that dropped out restarts the ESP32 too. The boot shows "power
@@ -746,6 +745,7 @@ changing the core.
 | D20 | 2026-12-22 | One look for every screen (the rules are at the top of `web/src/styles/global.css`): a solid button does something now; a sliding switch is a setting that stays; a selector is one of several, the chosen one with a quiet tint; notes have a tint and an icon and never look like buttons; only STOP is solid red; no coloured edges on panels, no "…" on buttons. The output is a labelled button with a lamp and a line for the state, not a switch. Delete is a red trash can that always asks once. The colours of the quantities are chosen per browser and per theme. | Owner, after a mockup: the coloured edges looked generated, and it was not clear that the old output bar was a button or which way a tap would go. A set of rules keeps later screens the same. The colours are a matter of taste and of eyesight, so they are not in the controller. |
 | D21 | 2026-12-22 | The controller reads registers 4–41 in one request instead of the status block (8–18) plus one other group. A supply that does not answer it falls back to the short reads by itself. | Measured on the owner's RD6024: every answer takes about 105 ms, whatever its length (1 to 120 registers), so the length costs nothing and the number of requests is what limits. 8 to 9 readings a second instead of about 5, and temperatures, battery voltage, Ah and Wh with every one of them. |
 | D22 | 2026-12-22 | The controller sets the supply's clock by itself, in a time zone it stores: the name, and a rule for daylight saving time that the browser works out. The first browser gives its zone when none is stored. Never while a charge or a run controls the output. | The supply's clock shows local time and knows no zones; without a stored zone it would show UTC. The firmware needs no zone database, and the supply is right after every start without a browser. The clock is never urgent, so it waits until nothing else is queued; when its write fails, the writes queued after it still go out. |
+| D23 | 2026-12-22 | The USB-C power delivery input is built in but off: until it is chosen under Settings › Limits, the I²C pins are not touched and no task runs. The controller only reads what the chip agreed on and never asks for a voltage. One percentage (75 %) replaces the three efficiency settings of 4.3. Without an answer from the chip, 15 W are assumed. | Owner: have it ready before the hardware exists. Asking for a voltage could destroy a step-up converter whose range is not known; that comes with the choice of the hardware. Three numbers that are only ever multiplied are one setting. |
 
 These move to `docs/decisions.md` with the first code.
 

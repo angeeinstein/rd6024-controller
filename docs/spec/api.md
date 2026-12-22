@@ -101,7 +101,8 @@ The server pushes; the client mostly listens. Every message is a JSON object wit
   - `limits`: `{"v_max", "i_max", "p_max"}`;
   - `budget` (input power budget, PLAN 4.3): `null` when there is no source, else
     `{"source": "manual"|"usb_pd", "source_w": 65.0, "available_w": 52.6, "text": "USB-C PD 20 V 3.25 A"}`.
-    `available_w` limits V set × I set;
+    `available_w` limits V set × I set; it is `source_w` × `input.usable_pct`. Both are `null` for up to
+    3 s after a start, until the USB-C chip has answered;
   - `battery`: `{"mode": bool, "v": float}` or `null`.
 - `<channel>` is `{"name": "out1.v", "unit": "V", "label": "Voltage"}`. Channels:
   - `out1.v`, `out1.i`, `out1.p`, `out1.v_set`, `out1.i_set`, `out1.on`
@@ -155,14 +156,19 @@ click over WS and REST), raises no second event; the answer is still 200.
 
 ## Limits and admin
 
-- `GET /api/limits` returns `{"v_max", "i_max", "p_max", "hardware": {"v_max", "i_max", "p_max"}, "user": {"v_max", "i_max", "p_max"}, "budget"}`.
+- `GET /api/limits` returns `{"v_max", "i_max", "p_max", "hardware": {"v_max", "i_max", "p_max"}, "user": {"v_max", "i_max", "p_max"}, "budget", "input": {"source", "source_w", "usable_pct", "chip"}}`.
   - `user` holds the owner's own limits; `null` means the hardware value applies.
   - The limits in force are the minimum of the two, per field.
-- `PUT /api/limits` takes `{"v_max"?, "i_max"?, "p_max"?}`. It needs admin; setpoints above
+- `PUT /api/limits` takes `{"v_max"?, "i_max"?, "p_max"?, "input"?}`. It needs admin; setpoints above
   new, lower limits are lowered; it raises the event `limits_changed`.
   - A number sets the owner's limit.
   - `null` removes it, so the supply's rating applies again.
   - A missing key leaves that limit unchanged.
+  - `input` is where the supply's own power comes from: `{"source": "none"|"manual"|"usb_pd",
+    "source_w"?: 1 to 5000, "usable_pct"?: 10 to 100}`; a missing member keeps its value. Setpoints above
+    the new budget are lowered; a charge or a program whose setpoints no longer fit ends. It raises the
+    event `input_power` (also when a USB-C source changes its offer, at most every 10 s).
+  - `input.chip` (read only) is the USB-C chip found, or `null`.
 - `POST /api/admin/unlock` takes `{"pin": "1234"}` and answers 200
   `{"admin": true, "expires_s": 600}` with an `HttpOnly` session cookie, or 401.
 - `POST /api/admin/lock` ends the admin session.

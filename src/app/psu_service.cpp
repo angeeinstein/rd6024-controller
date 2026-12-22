@@ -43,6 +43,7 @@
 #include "charger.h"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
+#include "expansions/input_power.h"
 #include "health.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
@@ -53,12 +54,14 @@
 #include "guard.h"
 #include "pending.h"
 #include "history.h"
+#include "input_source.h"
 #include "mem.h"
 #include "modbus_master.h"
 #include "pins.h"
 #include "poll_scheduler.h"
 #include "psu_charge.h"
 #include "psu_events.h"
+#include "psu_input.h"
 #include "psu_mqtt.h"
 #include "psu_run.h"
 #include "recorder.h"
@@ -276,6 +279,11 @@ struct Service {
     LinkState last_link = LinkState::none;
     bool wrote_since_read = false; // a write to 8..19 since the last status read
     bool check_limits = false;     // enforce the limits after the next status read
+    // Where the supply's own power comes from (PLAN 4.3) and the budget in force because of it.
+    rdc::InputSource input;
+    rdc::InputSource::State input_state;
+    rdc::InputSource::State input_logged; // what the last event said
+    int64_t input_logged_ms = -1;
     // Setpoints we accepted and queued but have not yet seen in a status read. Every new request
     // is checked against the read values overlaid with these, so two requests between two reads
     // (e.g. 30 V, then 10 A) cannot together pass a limit that each passes alone.
@@ -986,6 +994,28 @@ void save_user_limits(const rdc::UserLimits &u) {
     save_scaled("p_max_mw", u.p_max, 1e3);
 }
 
+// The input source. The kind goes last, so a power cut between the writes never leaves a new kind with
+// an old power.
+rdc::InputConfig load_input_config() {
+    rdc::InputConfig c;
+    const uint8_t kind = store_get_u8(kNsLimits, "in_kind", 0);
+    c.kind = kind <= static_cast<uint8_t>(rdc::InputKind::usb_pd) ? static_cast<rdc::InputKind>(kind) : rdc::InputKind::none;
+    c.source_w = static_cast<float>(store_get_u32(kNsLimits, "in_src_mw", 0)) / 1000.0f;
+    c.usable_pct = static_cast<float>(store_get_u32(kNsLimits, "in_share", 750)) / 10.0f;
+    char why[120];
+    if (!c.valid(why, sizeof(why))) {
+        ESP_LOGW(TAG, "stored input source not used: %s", why);
+        return rdc::InputConfig();
+    }
+    return c;
+}
+
+bool save_input_config(const rdc::InputConfig &c) {
+    return store_set_u32(kNsLimits, "in_src_mw", static_cast<uint32_t>(std::lround(c.source_w * 1000.0f))) &&
+           store_set_u32(kNsLimits, "in_share", static_cast<uint32_t>(std::lround(c.usable_pct * 10.0f))) &&
+           store_set_u8(kNsLimits, "in_kind", static_cast<uint8_t>(c.kind));
+}
+
 void preset_key(int n, char *key, size_t len) {
     snprintf(key, len, "pname%d", n);
 }
@@ -1047,9 +1077,10 @@ void apply_mode_locked() {
         s.master = std::make_unique<rdc::ModbusMaster>(*transport, s.clock);
     }
 
-    // A different supply: nothing known about it yet. User limits, a latched STOP and the owner
-    // of the output (a charge, or a resume waiting at boot) stay.
+    // A different supply: nothing known about it yet. User limits, the input
+    // power budget, a latched STOP and the owner of the output (a charge, or a resume waiting at boot) stay.
     const rdc::UserLimits user = s.guard.user_limits();
+    const std::optional<float> budget = s.guard.budget_w();
     const bool latched = s.guard.stop_latched();
     const rdc::Source owner = s.guard.owner();
     const bool battery_fast = s.sched.battery_fast();
@@ -1057,6 +1088,7 @@ void apply_mode_locked() {
     const bool stopped = latched || s.sched.stop_pending();
     s.guard = rdc::Guard();
     s.guard.restore_user_limits(user);
+    s.guard.set_budget(budget, Setpoints());
     if (latched) {
         s.guard.stop();
     } else if (owner != rdc::Source::manual) {
@@ -1369,6 +1401,8 @@ Reply run_tx(rdc::ModbusMaster &m, const PollTx &tx) {
     return m.write_multiple(tx.start, tx.values.data(), tx.count);
 }
 
+void apply_input_locked(int64_t now); // below
+
 void psu_task(void *arg) {
     (void)arg;
     Service &s = *g_svc;
@@ -1391,6 +1425,7 @@ void psu_task(void *arg) {
             master = s.master.get();
             const int64_t now = now_ms();
             check_link_locked(now);
+            apply_input_locked(now);
             engines_poll_locked(now, false); // STOP, a resume waiting, ticks without status reads
             // A forwarded read of an instrument interface: after STOP and the queued writes, ahead
             // of the scheduler's own reads (at most 2 a second, so it never starves them).
@@ -1737,21 +1772,67 @@ void charge_write_failed_locked(int64_t now) {
     }
 }
 
-void abort_run_for_limits_locked(bool lowered); // below
+void abort_run_for_limits_locked(bool lowered, const char *what); // below
 bool run_owns_locked();                          // below
 
 // PUT /api/limits and a configuration restore that lower a limit in force during a charge or a
 // run: it ends (before the lowered setpoints are queued). A refused request, a raise, a removed or
 // an unchanged limit leave it running.
-void abort_charge_for_limits_locked(bool lowered) {
+constexpr const char *kLimitsChanged = "The limits were changed";
+
+void abort_charge_for_limits_locked(bool lowered, const char *what = kLimitsChanged) {
     Service &s = *g_svc;
     if (lowered && s.chg != nullptr && (s.chg->session.running() ||
                              s.chg->session.mode() == rdc::ChargeSession::Mode::resume_pending)) {
-        s.chg->session.abort(g_port, now_ms(), rdc::AbortReason::external,
-                             "The limits were changed during the charge; it stopped.");
+        char text[160];
+        snprintf(text, sizeof(text), "%s during the charge; it stopped.", what);
+        s.chg->session.abort(g_port, now_ms(), rdc::AbortReason::external, text);
         s.state_seq++;
     }
-    abort_run_for_limits_locked(lowered);
+    abort_run_for_limits_locked(lowered, what);
+}
+
+// The input source's budget as it is now, into the guard. A lower one takes the setpoints down with
+// it at once; an engine whose setpoints no longer fit ends first, as with lowered limits. One whose
+// setpoints still fit goes on: the guard refuses it later if it asks for more. Called with every
+// report of the USB-C reader, every change of the setting, and from the psu task's loop (a chip that
+// went silent). Caller holds g_mtx.
+void apply_input_locked(int64_t now) {
+    Service &s = *g_svc;
+    const rdc::InputSource::State st = s.input.state(now);
+    if (!(st == s.input_state)) {
+        s.input_state = st;
+        const rdc::Decision d = s.guard.set_budget(st.budget_w, current_locked());
+        if (d.ok() && s.guard.hardware_known() && (d.setpoints.v_set || d.setpoints.i_set)) {
+            abort_charge_for_limits_locked(true, "The input power dropped");
+            char err[160];
+            if (queue_setpoints_locked(d.setpoints, err, sizeof(err)) == 200) {
+                add_event_locked(rdc::EventLevel::warning, "setpoint_lowered",
+                                 "Setpoints above the input power were lowered.");
+            }
+        }
+        s.check_limits = true; // and again on the next read (retries a lowering that failed)
+        s.state_seq++;
+    }
+    // One event for a change, at most every 10 s: a source may negotiate several times.
+    if (st == s.input_logged || (st.active && !st.budget_w) ||
+        (s.input_logged_ms >= 0 && now - s.input_logged_ms < 10000)) {
+        return;
+    }
+    const bool less = st.fallback || (st.budget_w && s.input_logged.budget_w && *st.budget_w < *s.input_logged.budget_w);
+    char text[160];
+    if (!st.active) {
+        snprintf(text, sizeof(text), "Input power: no source is set any more; only the limits apply.");
+    } else {
+        char src[64], a[16], b[16];
+        s.input.text(now, src, sizeof(src));
+        rdc::format_number(*st.source_w, a, sizeof(a));
+        rdc::format_number(floorf(*st.budget_w * 10.0f) / 10.0f, b, sizeof(b));
+        snprintf(text, sizeof(text), "Input power: %s W (%s), %s W usable at the output.", a, src, b);
+    }
+    add_event_locked(less ? rdc::EventLevel::warning : rdc::EventLevel::info, "input_power", text);
+    s.input_logged = st;
+    s.input_logged_ms = now;
 }
 
 // The 409 reasons of check and start (api.md). `output_too`: also the output state (checked after
@@ -2233,16 +2314,17 @@ void run_write_failed_locked(int64_t now) {
 
 // Lowered limits end a running program or constant power, as they end a charge
 // (abort_charge_for_limits_locked).
-void abort_run_for_limits_locked(bool lowered) {
+void abort_run_for_limits_locked(bool lowered, const char *what) {
     Service &s = *g_svc;
     if (!lowered || s.run == nullptr) {
         return;
     }
     rdc::AutomationSession &x = s.run->session;
     if (x.mode() == rdc::AutomationSession::Mode::running || x.mode() == rdc::AutomationSession::Mode::finishing) {
-        x.abort(g_run_port, now_ms(), rdc::AutoEnd::external,
-                x.kind() == rdc::AutoKind::power ? "The limits were changed during constant power; it stopped."
-                                                 : "The limits were changed during the program; it stopped.");
+        char text[160];
+        snprintf(text, sizeof(text), "%s during %s; it stopped.", what,
+                 x.kind() == rdc::AutoKind::power ? "constant power" : "the program");
+        x.abort(g_run_port, now_ms(), rdc::AutoEnd::external, text);
         s.state_seq++;
     }
 }
@@ -2539,6 +2621,10 @@ struct Snap {
     bool local = false;
     rdc::Source owner = rdc::Source::manual;
     bool hw_known = false;
+    rdc::InputConfig input_cfg;
+    rdc::InputSource::State input;
+    char input_text[96] = "";
+    const char *input_chip = "";
     rdc::Limits limits;
     rdc::Limits hw;
     rdc::UserLimits user;
@@ -2557,6 +2643,8 @@ struct Snap {
     recorder_status_t rec{}; // state.recording (a lock-free copy)
 };
 
+void add_budget(cJSON *o, const Snap &s); // below
+
 // Caller holds g_mtx.
 void snap_locked(Snap &o) {
     Service &s = *g_svc;
@@ -2571,6 +2659,10 @@ void snap_locked(Snap &o) {
     o.local = s.guard.local();
     o.owner = s.guard.owner();
     o.hw_known = s.guard.hardware_known();
+    o.input_cfg = s.input.config();
+    o.input = s.input_state;
+    s.input.text(now_ms(), o.input_text, sizeof(o.input_text));
+    o.input_chip = rdc::pd_chip_name(s.input.device().chip);
     o.limits = s.guard.limits();
     o.hw = s.guard.hardware();
     o.user = s.guard.user_limits();
@@ -2728,9 +2820,7 @@ cJSON *state_object(const Snap &s) {
         cJSON_AddNullToObject(o, "cc_cv_since_ms");
     }
     add_limits(o, "limits", s.limits, s.hw_known);
-    // Input power budget (D10): null while there is no source (no PD controller yet). Later:
-    // {"source": "manual"|"usb_pd", "source_w", "available_w", "text"}.
-    cJSON_AddNullToObject(o, "budget");
+    add_budget(o, s);
     if (s.st.battery_mode) {
         cJSON *b = cJSON_AddObjectToObject(o, "battery");
         cJSON_AddBoolToObject(b, "mode", *s.st.battery_mode);
@@ -2796,6 +2886,99 @@ bool opt_number(const cJSON *o, const char *key, std::optional<float> &out, char
     return true;
 }
 
+// "budget" of the state and of GET /api/limits: null without an input source. The powers are null
+// while the USB-C chip has not been heard yet.
+void add_budget(cJSON *o, const Snap &s) {
+    if (!s.input.active) {
+        cJSON_AddNullToObject(o, "budget");
+        return;
+    }
+    cJSON *b = cJSON_AddObjectToObject(o, "budget");
+    cJSON_AddStringToObject(b, "source", rdc::input_kind_name(s.input_cfg.kind));
+    add_num(b, "source_w", s.input.source_w, 2);
+    // Rounded down: the number shown is never more than what is allowed.
+    std::optional<float> usable = s.input.budget_w;
+    if (usable) {
+        *usable = floorf(*usable * 100.0f + 0.01f) / 100.0f;
+    }
+    add_num(b, "available_w", usable, 2);
+    if (s.input_text[0] != '\0') {
+        cJSON_AddStringToObject(b, "text", s.input_text);
+    } else {
+        cJSON_AddNullToObject(b, "text");
+    }
+}
+
+// The setting, as PUT /api/limits and a restore take it.
+void input_members(cJSON *in, const rdc::InputConfig &c) {
+    cJSON_AddStringToObject(in, "source", rdc::input_kind_name(c.kind));
+    if (c.source_w > 0) {
+        cJSON_AddNumberToObject(in, "source_w", round_to(c.source_w, 3));
+    } else {
+        cJSON_AddNullToObject(in, "source_w");
+    }
+    cJSON_AddNumberToObject(in, "usable_pct", round_to(c.usable_pct, 1));
+}
+
+// "input": {"source", "source_w"?, "usable_pct"?}. Missing members keep their value; a missing
+// "input" leaves `out` empty. False: `err` has the sentence.
+bool read_input(const cJSON *in, std::optional<rdc::InputConfig> &out, char *err, size_t err_len) {
+    if (in == nullptr) {
+        return true;
+    }
+    if (!cJSON_IsObject(in)) {
+        snprintf(err, err_len, "\"input\" must be an object with source, source_w and usable_pct.");
+        return false;
+    }
+    rdc::InputConfig c;
+    if (g_svc != nullptr) {
+        Lock lock;
+        c = g_svc->input.config();
+    }
+    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(in, "source");
+    if (kind != nullptr) {
+        const std::optional<rdc::InputKind> k = rdc::input_kind_from(cJSON_IsString(kind) ? kind->valuestring : nullptr);
+        if (!k) {
+            snprintf(err, err_len, "The input source is \"none\", \"manual\" or \"usb_pd\".");
+            return false;
+        }
+        c.kind = *k;
+    }
+    std::optional<float> w, pct;
+    if (!opt_number(in, "source_w", w, err, err_len) || !opt_number(in, "usable_pct", pct, err, err_len)) {
+        return false;
+    }
+    if (w) c.source_w = *w;
+    if (pct) c.usable_pct = *pct;
+    // The power is kept while another source is chosen, so it must be possible then too.
+    rdc::InputConfig probe = c;
+    if (w) probe.kind = rdc::InputKind::manual;
+    if (!probe.valid(err, err_len)) {
+        return false;
+    }
+    out = c;
+    return true;
+}
+
+// Puts a checked setting in force and stores it. Not under g_mtx.
+int apply_input_config(const rdc::InputConfig &c, char *err, size_t err_len) {
+    {
+        Lock lock;
+        Service &s = *g_svc;
+        const int64_t now = now_ms();
+        s.input.configure(now, c);
+        s.input_logged_ms = -1; // the owner's change gets its event at once
+        apply_input_locked(now);
+        s.state_seq++; // the setting itself is shown too
+    }
+    input_power_update();
+    if (!save_input_config(c)) {
+        snprintf(err, err_len, "The input source works now but could not be saved; it is lost at the next restart.");
+        return 500;
+    }
+    return 200;
+}
+
 }  // namespace
 
 // ================================================================================================
@@ -2832,6 +3015,7 @@ bool psu_service_start(void) {
         }
     }
     s->guard.restore_user_limits(load_user_limits());
+    s->input.configure(now_ms(), load_input_config());
     for (int n = 1; n <= 9; n++) {
         char key[12];
         preset_key(n, key, sizeof(key));
@@ -3141,7 +3325,14 @@ int psu_service_limits_json(char *buf, size_t len) {
     add_num(u, "v_max", s.user.v_max, 3);
     add_num(u, "i_max", s.user.i_max, 4);
     add_num(u, "p_max", s.user.p_max, 2);
-    cJSON_AddNullToObject(o, "budget"); // see state_object()
+    add_budget(o, s);
+    cJSON *in = cJSON_AddObjectToObject(o, "input");
+    input_members(in, s.input_cfg);
+    if (s.input_chip[0] != '\0') {
+        cJSON_AddStringToObject(in, "chip", s.input_chip);
+    } else {
+        cJSON_AddNullToObject(in, "chip");
+    }
     return print_into(o, buf, len);
 }
 
@@ -3976,17 +4167,24 @@ int psu_service_limits_put(psu_source_t src, const char *body, char *err, size_t
     // (docs/spec/api.md). A missing key leaves the limit as it is.
     auto is_null = [o](const char *key) { return cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(o, key)) != 0; };
     const bool clear_v = is_null("v_max"), clear_i = is_null("i_max"), clear_p = is_null("p_max");
+    std::optional<rdc::InputConfig> input;
+    const bool input_ok = ok && read_input(cJSON_GetObjectItemCaseSensitive(o, "input"), input, err, err_len);
     cJSON_Delete(o);
-    if (!ok) {
+    if (!input_ok) {
         return 422;
     }
-    if (!v && !i && !p && !clear_v && !clear_i && !clear_p) {
-        snprintf(err, err_len, "Send at least one of v_max, i_max and p_max (a number, or null to remove that limit).");
+    const bool any_limit = v || i || p || clear_v || clear_i || clear_p;
+    if (!any_limit && !input) {
+        snprintf(err, err_len,
+                 "Send at least one of v_max, i_max and p_max (a number, or null to remove that limit), or input.");
         return 422;
     }
     if (g_svc == nullptr) {
         snprintf(err, err_len, "The supply service is not running.");
         return 409;
+    }
+    if (!any_limit) {
+        return apply_input_config(*input, err, err_len);
     }
     rdc::UserLimits saved;
     {
@@ -4029,7 +4227,7 @@ int psu_service_limits_put(psu_source_t src, const char *body, char *err, size_t
         s.state_seq++;
     }
     save_user_limits(saved); // NVS outside the lock
-    return 200;
+    return input ? apply_input_config(*input, err, err_len) : 200;
 }
 
 int psu_service_sim(psu_source_t src, const char *body, char *err, size_t err_len) {
@@ -4198,6 +4396,7 @@ int psu_service_config_json(char *buf, size_t len) {
     add_num(l, "v_max", s.user.v_max, 6);
     add_num(l, "i_max", s.user.i_max, 6);
     add_num(l, "p_max", s.user.p_max, 3);
+    input_members(cJSON_AddObjectToObject(o, "input"), s.input_cfg);
     cJSON *sim = cJSON_AddObjectToObject(o, "sim");
     {
         bool want_sim = s.sim;
@@ -4276,6 +4475,11 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
             }
         }
     }
+    std::optional<rdc::InputConfig> input; // absent in a backup of a version before 0.1.6
+    if (!read_input(cJSON_GetObjectItemCaseSensitive(o, "input"), input, err, err_len)) {
+        cJSON_Delete(o);
+        return 422;
+    }
     ClockPatch clock; // absent in a backup of a version before 0.1.5: keeps the settings here
     const cJSON *clock_in = cJSON_GetObjectItemCaseSensitive(o, "clock");
     if (cJSON_IsObject(clock_in) && !read_clock_patch(clock_in, clock, err, err_len)) {
@@ -4341,6 +4545,12 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
             s.state_seq++;
         }
         save_user_limits(saved);
+    }
+    if (input) {
+        const int st = apply_input_config(*input, err, err_len);
+        if (st != 200) {
+            status = st;
+        }
     }
     if (clock.has_zone || clock.has_auto) {
         apply_clock_patch(clock);
@@ -4775,6 +4985,27 @@ int psu_service_ws_next(psu_ws_cursor_t *cursor, char *buf, size_t len) {
 }
 
 }  // extern "C"
+
+// ================================================================================================
+// The input source (psu_input.h)
+
+bool psu_service_input_uses_pd() {
+    if (g_svc == nullptr) {
+        return false;
+    }
+    Lock lock;
+    return g_svc->input.config().kind == rdc::InputKind::usb_pd;
+}
+
+void psu_service_input_report(const rdc::PdDevice &dev, const std::optional<rdc::PdContract> &contract) {
+    if (g_svc == nullptr) {
+        return;
+    }
+    Lock lock;
+    const int64_t now = now_ms();
+    g_svc->input.on_chip(now, dev, contract);
+    apply_input_locked(now);
+}
 
 // ================================================================================================
 // The charge session (psu_charge.h)

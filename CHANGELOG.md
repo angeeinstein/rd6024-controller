@@ -6,6 +6,16 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-22
+
+### Added
+- *Input power* (Settings › Limits): when the supply is fed from a source with limited power, set that
+  power by hand, and the controller keeps V set × I set below what is usable at the output (75 % of it
+  at first, for losses and a reserve).
+- Prepared for a USB-C power delivery chip (HUSB238, STUSB4500 or AP33772S) on the controller's I²C pins:
+  the usable power then follows what the charger agreed to deliver. Off until it is chosen, and not yet
+  tried on real hardware.
+
 ## [0.1.5] - 2026-12-22
 
 ### Added
