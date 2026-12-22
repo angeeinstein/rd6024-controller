@@ -1,7 +1,7 @@
 /* Settings › Appearance: light or dark, and the colours of the quantities, for this browser only. */
 import type { CSSProperties } from 'react';
-import { COLOR_KEYS, COLOR_NAME, COLOR_SETS, readable, setOf, STANDARD, type ColorKey } from '../../lib/colors';
-import { applyColorSet, setColor, setTheme, useTheme, type ThemePref } from '../../store/theme';
+import { COLOR_KEYS, COLOR_NAME, COLOR_SETS, colorName, readable, setOf, STANDARD, SUPPLY_COLORS, type ColorKey } from '../../lib/colors';
+import { applyColorSet, setColor, setNamedColor, setTheme, useTheme, type ThemePref } from '../../store/theme';
 import { Card } from '../../ui/Card';
 
 const CHOICES: { v: ThemePref; label: string; what: string }[] = [
@@ -12,6 +12,35 @@ const CHOICES: { v: ThemePref; label: string; what: string }[] = [
 
 const SAMPLE: Record<ColorKey, [string, string]> = { v: ['12.00', 'V'], i: ['1.50', 'A'], p: ['18.00', 'W'], t: ['25', '°C'] };
 
+/** The supply's 15 colours by name. A colour that is none of them is shown as what it is. */
+function NamedSelect({ k }: { k: ColorKey }) {
+  const theme = useTheme((s) => s.resolved);
+  const color = useTheme((s) => s.colors[s.resolved][k]);
+  const { supply, label } = colorName(k, color, theme);
+  return (
+    <select
+      value={supply ?? ''}
+      aria-label={`Colour of ${COLOR_NAME[k].toLowerCase()}, as on the supply`}
+      data-testid={`color-${k}-named`}
+      onChange={(e) => {
+        const c = SUPPLY_COLORS.find((x) => x.name === e.target.value);
+        if (c) setNamedColor(k, c);
+      }}
+    >
+      {supply ? null : (
+        <option value="" disabled>
+          {label}
+        </option>
+      )}
+      <optgroup label="As on the supply">
+        {SUPPLY_COLORS.map((c) => (
+          <option key={c.name}>{c.name}</option>
+        ))}
+      </optgroup>
+    </select>
+  );
+}
+
 function ColorsCard() {
   const theme = useTheme((s) => s.resolved);
   const colors = useTheme((s) => s.colors[s.resolved]);
@@ -19,7 +48,7 @@ function ColorsCard() {
   const hard = COLOR_KEYS.filter((k) => !readable(colors[k], theme));
   return (
     <Card title="Colours of the quantities" help="settings-appearance" testId="colors">
-      <p>Used for the values, the sliders and the charts. The dark and the light theme each keep their own colours; you are changing the {theme} one now. A ready-made set changes both.</p>
+      <p>Used for the values, the sliders and the charts. The dark and the light theme each keep their own colours; you are changing the {theme} one now. A ready-made set and a colour by its name change both.</p>
       <span className="label">Ready-made sets</span>
       <div>
         <div className="seg" role="group" aria-label="Ready-made colour sets" data-testid="color-sets">
@@ -40,6 +69,7 @@ function ColorsCard() {
           <div className="colorrow" key={k} data-testid={`color-${k}`}>
             <input type="color" value={colors[k]} aria-label={`Colour of ${COLOR_NAME[k].toLowerCase()}`} onChange={(e) => setColor(k, e.target.value)} />
             <b>{COLOR_NAME[k]}</b>
+            <NamedSelect k={k} />
             <span className="sample num" style={{ color: `var(--c-${k})` }}>
               {SAMPLE[k][0]} {SAMPLE[k][1]}
             </span>
@@ -50,6 +80,9 @@ function ColorsCard() {
           </div>
         ))}
       </div>
+      <p className="muted small">
+        Any colour: tap the colour field. By name: the list has the 15 colours of the supply’s own screen, to match them by hand; the supply does not share its colours with the controller.
+      </p>
       {hard.length ? (
         <p className="note warn" data-testid="color-hard">
           <b>Hard to read:</b> {hard.map((k) => COLOR_NAME[k]).join(', ')} on the {theme} background. The colour is used anyway; a {theme === 'dark' ? 'lighter' : 'darker'} one reads better.

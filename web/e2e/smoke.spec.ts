@@ -300,6 +300,19 @@ test('the colours of the quantities can be chosen, per theme, and are kept', asy
   await page.getByTestId('theme-light').click();
   expect(await css('--c-i')).toBe('#006f99');
   await expect(page.getByTestId('color-hard')).toHaveCount(0);
+  // a colour of the supply by its name: its shade in each theme
+  const list = page.getByTestId('color-p-named');
+  await list.selectOption('Teal');
+  expect(await css('--c-p')).toBe('#00695c');
+  await page.getByTestId('theme-dark').click();
+  expect(await css('--c-p')).toBe('#1fb5a5');
+  await expect(list).toHaveValue('Teal');
+  await expect(page.getByTestId('color-i-named').locator('option:checked')).toHaveText('My own');
+  await shot(page, 'desktop-dark-named-colours');
+  await page.setViewportSize({ width: 360, height: 1500 });
+  await shot(page, 'phone-dark-named-colours');
+  expect(await page.evaluate<number>('document.documentElement.scrollWidth')).toBeLessThanOrEqual(360);
+  await page.setViewportSize({ width: 1280, height: 900 });
   // kept after a reload, and used on the Control screen
   await page.getByTestId('theme-dark').click();
   await page.goto('/control');

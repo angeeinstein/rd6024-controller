@@ -2,7 +2,7 @@
    Appearance; and the colours of the quantities, chosen there too. Both are kept in this browser
    (localStorage), not in the controller. */
 import { create } from 'zustand';
-import { COLOR_KEYS, parseColors, serializeColors, STANDARD, type ColorChoice, type ColorKey, type ColorSet, type ThemeName } from '../lib/colors';
+import { COLOR_KEYS, parseColors, serializeColors, STANDARD, type ColorChoice, type ColorKey, type ColorSet, type NamedColor, type ThemeName } from '../lib/colors';
 
 export type ThemePref = 'auto' | 'dark' | 'light';
 const KEY = 'rd6024.theme';
@@ -80,6 +80,12 @@ function setColors(colors: ColorChoice): void {
 export function setColor(k: ColorKey, color: string): void {
   const { resolved: r, colors } = useTheme.getState();
   setColors({ ...colors, [r]: { ...colors[r], [k]: color.toLowerCase() } });
+}
+
+/** One of the supply's colours for a quantity: its shade for each theme. */
+export function setNamedColor(k: ColorKey, c: NamedColor): void {
+  const { colors } = useTheme.getState();
+  setColors({ dark: { ...colors.dark, [k]: c.dark }, light: { ...colors.light, [k]: c.light } });
 }
 
 /** A ready-made set, for both themes. */

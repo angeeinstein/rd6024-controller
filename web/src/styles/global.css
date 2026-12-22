@@ -1538,7 +1538,7 @@ input[aria-invalid='true'] {
 }
 .colorrow {
   display: grid;
-  grid-template-columns: 56px 100px minmax(0, 120px) minmax(0, 1fr) auto;
+  grid-template-columns: 56px 100px 150px minmax(0, 120px) minmax(0, 1fr) auto;
   gap: 6px 14px;
   align-items: center;
   padding: 9px 0;
@@ -2468,16 +2468,26 @@ input[aria-invalid='true'] {
   }
   .colorrow {
     grid-template-columns: 56px minmax(0, 1fr) auto;
+    grid-template-areas: 'field name reset' 'field list list' '. sample tag';
   }
-  .colorrow .btn {
-    grid-column: 3;
-    grid-row: 1;
+  .colorrow input[type='color'] {
+    grid-area: field;
+    align-self: start;
   }
-  .colorrow .mini {
-    grid-column: 3;
+  .colorrow b {
+    grid-area: name;
+  }
+  .colorrow select {
+    grid-area: list;
   }
   .colorrow .sample {
-    grid-column: 2;
+    grid-area: sample;
+  }
+  .colorrow .mini {
+    grid-area: tag;
+  }
+  .colorrow .btn {
+    grid-area: reset;
   }
   .sbar .pill {
     padding: 3px 7px;

@@ -1,7 +1,7 @@
 // The colours of the quantities: the ready-made sets can be read in both themes, the standard set
 // is what the style sheet has, and what is stored survives damage.
 import { describe, expect, it } from 'vitest';
-import { COLOR_KEYS, COLOR_SETS, contrast, parseColors, readable, serializeColors, setOf, STANDARD, VALUE_BACKGROUNDS, type ThemeName } from '../src/lib/colors';
+import { COLOR_KEYS, COLOR_SETS, colorName, contrast, parseColors, readable, serializeColors, setOf, STANDARD, SUPPLY_COLORS, VALUE_BACKGROUNDS, type ThemeName } from '../src/lib/colors';
 
 // vitest empties style sheets unless test.css is on (vite.config.ts)
 const css = Object.values(import.meta.glob('../src/styles/global.css', { eager: true, query: '?raw', import: 'default' }) as Record<string, string>)[0];
@@ -21,6 +21,22 @@ describe('colours of the quantities', () => {
 
   it('has only sets that can be read in both themes', () => {
     for (const s of COLOR_SETS) for (const t of ['dark', 'light'] as const) for (const k of COLOR_KEYS) expect(readable(s[t][k], t), `${s.id} ${t} ${k}`).toBe(true);
+  });
+
+  it('has the 15 colours of the supply, each readable and different in both themes', () => {
+    expect(SUPPLY_COLORS.map((c) => c.name).join(' ')).toBe('Red Green Blue White Yellow Magenta Cyan Light blue Gray Brown Orange Olive Teal Pink Maroon');
+    for (const t of ['dark', 'light'] as const) {
+      for (const c of SUPPLY_COLORS) expect(readable(c[t], t), `${c.name} ${t}`).toBe(true);
+      expect(new Set(SUPPLY_COLORS.map((c) => c[t])).size, t).toBe(15);
+    }
+  });
+
+  it('says what a colour is called', () => {
+    const teal = SUPPLY_COLORS.find((c) => c.name === 'Teal')!;
+    expect(colorName('i', teal.dark, 'dark')).toEqual({ supply: 'Teal', label: 'Teal' });
+    expect(colorName('i', STANDARD.dark.i, 'dark')).toEqual({ supply: null, label: 'Standard' });
+    expect(colorName('v', COLOR_SETS[2].light.v, 'light')).toEqual({ supply: null, label: 'Vivid' });
+    expect(colorName('v', '#123456', 'dark')).toEqual({ supply: null, label: 'My own' });
   });
 
   it('measures contrast as WCAG does', () => {
