@@ -158,6 +158,7 @@ static esp_err_t handler_status(httpd_req_t *req) {
     health_add_heap_json(o, "heap");
     // Default credentials still in use: the UI shows a warning (can-tool).
     cJSON *sec = cJSON_AddObjectToObject(o, "security");
+    cJSON_AddBoolToObject(sec, "pin_required", admin_pin_required());
     cJSON_AddBoolToObject(sec, "default_pin", admin_pin_is_default());
     cJSON_AddBoolToObject(sec, "default_ap_password", wifi_manager_ap_password_is_default());
     return http_send_cjson(req, 200, o);
@@ -352,6 +353,39 @@ static esp_err_t handler_admin_pin(httpd_req_t *req) {
     } else {
         psu_service_event(PSU_EV_INFO, "pin_changed", "The admin PIN was changed.");
         r = http_send_ok(req);
+    }
+    cJSON_Delete(o);
+    return r;
+}
+
+// POST /api/admin/required {"on": bool, "pin"}: switches the PIN on (with a new PIN, which every
+// later change asks for) or off. Needs admin rights: the PIN while it is on, nothing while off.
+static esp_err_t handler_admin_required(httpd_req_t *req) {
+    if (!http_require_admin(req)) {
+        return ESP_OK;
+    }
+    cJSON *o = http_read_json(req, HTTP_BODY_MAX);
+    if (o == NULL) {
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
+    }
+    const cJSON *on = cJSON_GetObjectItemCaseSensitive(o, "on");
+    esp_err_t r;
+    if (!cJSON_IsBool(on)) {
+        r = http_send_error(req, 422, "Say whether the PIN is on: {\"on\": true} or false.");
+    } else {
+        char err[96] = "";
+        const bool want = cJSON_IsTrue(on);
+        const int status = admin_set_required(want, body_str(o, "pin"), err, sizeof(err));
+        if (status != 200) {
+            r = http_send_error(req, status, err);
+        } else {
+            psu_service_event(PSU_EV_INFO, "pin_required",
+                              want ? "The admin PIN was switched on." : "The admin PIN was switched off.");
+            cJSON *a = cJSON_CreateObject();
+            cJSON_AddBoolToObject(a, "pin_required", want);
+            cJSON_AddBoolToObject(a, "admin", admin_check(req));
+            r = http_send_cjson(req, 200, a);
+        }
     }
     cJSON_Delete(o);
     return r;
@@ -745,6 +779,7 @@ const httpd_uri_t API_SYSTEM_ROUTES[] = {
     {.uri = "/api/admin/unlock", .method = HTTP_POST, .handler = handler_admin_unlock},
     {.uri = "/api/admin/lock", .method = HTTP_POST, .handler = handler_admin_lock},
     {.uri = "/api/admin/pin", .method = HTTP_POST, .handler = handler_admin_pin},
+    {.uri = "/api/admin/required", .method = HTTP_POST, .handler = handler_admin_required},
     {.uri = "/api/wifi", .method = HTTP_GET, .handler = handler_wifi_get},
     {.uri = "/api/wifi/scan", .method = HTTP_POST, .handler = handler_wifi_scan_start},
     {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = handler_wifi_scan_get},

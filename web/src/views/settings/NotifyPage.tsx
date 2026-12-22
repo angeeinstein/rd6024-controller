@@ -12,6 +12,7 @@ import { onDeviceEvent, useApp } from '../../store/app';
 import { navigate } from '../../store/route';
 import { Card, LoadState, Toggle } from '../../ui/Card';
 import { lockAdmin, unlockAdmin } from '../../ui/dialogs';
+import { usePinRequired } from '../../ui/security';
 import './mqtt.css';
 
 const WHY = 'Changing the notifications needs the admin PIN.';
@@ -34,6 +35,7 @@ type Where = 'ntfy' | 'webhook' | 'events' | 'test';
 export default function NotifyPage() {
   const { data, error, loading, reload, setData } = useLoad(() => api.notify().then((r) => r.notify));
   const admin = useApp((s) => s.status?.admin ?? false);
+  const pinOn = usePinRequired();
   const [busy, setBusy] = useState<Where | null>(null);
   const [errs, setErrs] = useState<Partial<Record<Where, string>>>({});
   const [formKey, setFormKey] = useState(0);
@@ -90,9 +92,11 @@ export default function NotifyPage() {
         testId="notify"
         actions={
           admin ? (
-            <button className="btn sm" onClick={() => void lockAdmin()}>
-              Lock
-            </button>
+            pinOn ? (
+              <button className="btn sm" onClick={() => void lockAdmin()}>
+                Lock
+              </button>
+            ) : null
           ) : (
             <button className="btn sm" onClick={() => unlockAdmin(undefined, WHY)} data-testid="unlock">
               Unlock to change

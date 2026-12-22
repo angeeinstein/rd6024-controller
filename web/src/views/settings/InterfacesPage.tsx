@@ -13,6 +13,7 @@ import { addressLines, ALLOW_MAX, allowEntryProblem, clientSinceText, hostChoice
 import { onDeviceEvent, selectRemote, useApp } from '../../store/app';
 import { Card, LoadState, Toggle } from '../../ui/Card';
 import { confirmDialog, lockAdmin, unlockAdmin } from '../../ui/dialogs';
+import { usePinRequired } from '../../ui/security';
 import { toast } from '../../ui/overlay-store';
 import './interfaces.css';
 
@@ -51,6 +52,7 @@ export default function InterfacesPage() {
   const info = useLoad(() => api.info().catch(() => null));
   const wifi = useLoad(() => api.wifi().catch(() => null));
   const admin = useApp((s) => s.status?.admin ?? false);
+  const pinOn = usePinRequired();
   const staIp = useApp((s) => (s.status?.wifi.sta.connected ? s.status.wifi.sta.ip : null));
   const apIp = useApp((s) => s.status?.wifi.ap.ip ?? null);
   const remote = useApp(selectRemote);
@@ -126,9 +128,11 @@ export default function InterfacesPage() {
         testId="interfaces"
         actions={
           admin ? (
-            <button className="btn sm" onClick={() => void lockAdmin()}>
-              Lock
-            </button>
+            pinOn ? (
+              <button className="btn sm" onClick={() => void lockAdmin()}>
+                Lock
+              </button>
+            ) : null
           ) : (
             <button className="btn sm" onClick={() => unlockAdmin(undefined, WHY)} data-testid="unlock">
               Unlock to change

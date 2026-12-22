@@ -14,7 +14,7 @@ example programs in `programs/` built in as the built-in programs. Recording in 
 named recordings on the controller's flash (by hand, or with a charge or a run; they go on after
 a restart), the always-on long history (2 days at 1 min, 30 days at 10 min) and the CSV export,
 through `/api/recordings` and `/api/history/long` (`docs/spec/recording.md`). Instrument
-interfaces (phase 6, `docs/spec/instruments.md`), off until switched on with the admin PIN: SCPI
+interfaces (phase 6, `docs/spec/instruments.md`), off until switched on in the settings: SCPI
 on port 5025 and over VXI-11 (PyVISA `TCPIP::<host>::INSTR`), Modbus TCP on port 502 with the
 Riden register map, and an RTU bridge on port 8899 (`tools/rd_probe.py --port
 socket://rd6024.local:8899`); the protocols are tested on the PC, the servers are built only.

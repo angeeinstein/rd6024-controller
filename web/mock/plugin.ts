@@ -156,7 +156,9 @@ function attach(middlewares: Connect.Server, httpServer: HttpServer | Http2Secur
 }
 
 export function mockDevicePlugin(): Plugin {
-  const dev = new MockDevice({ profiles: loadProfiles(), programs: loadPrograms() });
+  // Like a new controller the PIN is off (D17); the browser tests run with it on (MOCK_PIN=on), since
+  // they exercise the PIN prompts.
+  const dev = new MockDevice({ profiles: loadProfiles(), programs: loadPrograms(), pinRequired: process.env.MOCK_PIN === 'on' });
   return {
     name: 'rd6024-mock-device',
     configureServer(server) {

@@ -56,4 +56,6 @@ idf_component_register(
 # large local or a temporary copy of a big struct (a whole Program is about 19 KB) is caught only
 # here. It crashed the first boot on a real board. Raise the limit only together with the stack of
 # every task that calls the function.
-target_compile_options(${COMPONENT_LIB} PRIVATE -Werror=stack-usage=3072)
+# Every warning in our code fails the build (CLAUDE.md: 0 warnings). A route table with one entry
+# more than its declared size, for example, is only a warning, and that route would answer 404.
+target_compile_options(${COMPONENT_LIB} PRIVATE -Werror -Werror=stack-usage=3072)

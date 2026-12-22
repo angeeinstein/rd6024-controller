@@ -19,6 +19,7 @@ export default defineConfig({
   projects: [{ name: 'chromium', use: { browserName: 'chromium' } }],
   webServer: {
     command: `npx vite build --logLevel warn && npx vite preview --mode mock --port ${PORT} --strictPort --host 127.0.0.1`,
+    env: { MOCK_PIN: 'on' }, // the tests exercise the admin PIN prompts (mock/plugin.ts)
     url: `http://127.0.0.1:${PORT}/api/status`,
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
