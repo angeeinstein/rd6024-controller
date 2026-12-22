@@ -221,6 +221,11 @@ turns that section into its notes.
   is now 6 KB (was 4 KB), the list is copied on the heap, and every connection logs how much stack
   was left. Settings › Wi-Fi now shows **password refused?** instead of **wrong password**: a router
   that still holds an earlier connection after a restart answers the same way as a wrong password.
+- Uploads over the ESP32-S3's native USB port (the board's "USB" port) broke off after about 10 s
+  whenever the board was restarting in a loop, and left no bootable firmware. The platform's
+  esptool 4.5.1 switches the chip's watchdogs off at a wrong address. The firmware and the bridge
+  now use esptool 4.8.1 (`platform_packages`); `tools/esptool_deps.py` installs the one Python
+  package it needs (`intelhex`) into PlatformIO's Python the first time.
 - Every compiler warning in the firmware's own code now fails the build. A new API route that did not
   fit the route table was only a warning, and the route would have answered 404.
 - Control: OVP and OCP are greyed out while a program or constant power owns the output too (the
