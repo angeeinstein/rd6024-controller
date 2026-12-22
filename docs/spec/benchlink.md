@@ -30,6 +30,10 @@ library 0.2.0, the hub and the dashboard.
   the output stays locked until somebody releases it.
 - While a charge or a program controls the output, `set_output` is refused with a sentence that
   says why.
+- **Releasing a STOP or a tripped protection** is always its own action, for people and AI agents
+  alike. No other action does it on the way: `set_output` is refused while one is active, and says
+  what is active and since when. After a release the output is still off; switching it on is a second
+  action. Both are in the event list, with who did it.
 - A value that is not known is sent as "unknown", never as 0.
 
 ### Actions
@@ -41,7 +45,7 @@ exactly this), **dashboard** (only a person). A person in the dashboard may alwa
 |---|---|---|
 | Output | `get_status`, `set_output`, `set_protection` (OVP, OCP), `get_presets`, `save_preset`, `recall_preset`, `get_auto_off`, `set_auto_off` | free |
 | | `emergency_stop` | always |
-| | `release_stop`, `reset_protection` | dashboard |
+| | `release_stop`, `reset_protection` | free, but only as these actions of their own |
 | Limits | `get_limits` | free |
 | | `set_limits` | ask first |
 | Charging | `list_charge_profiles`, `list_batteries`, `check_charge`, `get_charge_status`, `get_charge_history`, `stop_charge` | free |
@@ -125,6 +129,17 @@ and as text.
 *Suggestion:* let the platform supply the allocator for the JSON documents and the big buffers, so
 they go into external memory where there is some. Default: as today.
 
+**B19. The rule for a lost connection (documents).** `docs/PROTOCOL.md` (section 8, point 6) and
+`docs/DEVICE_SDK.md` say that every device goes to its safe state when the connection is lost. This
+controller goes on, because the charger and the programs supervise themselves (decided by the owner).
+*Suggestion:* the rule stays the default, with an exception for a device that supervises itself and
+says in its description what it does when the connection is lost.
+
+**B20. Who may reset a protection (documents, dashboard).** The roadmap sets `reset_protection` to
+"only a person". The owner wants AI agents to be able to do it, as an action of its own.
+*Suggestion:* the device chooses the level; "only a person" stays the suggestion for devices without
+this rule. The description of the trait says that a reset never switches the output on.
+
 ### Makes it good to use from the dashboard
 
 **B9. `sequencer/1` as a real trait, with a panel.** The roadmap only sketches it. *Suggestion:* the
@@ -182,14 +197,17 @@ the controller reconnects, which works, but shows it offline for a moment.
   as a second way around Benchlink's access levels and its log, and with much more traffic than the
   ESP32 should carry.
 
-## Questions for the owner
+## Decided by the owner (2026-12-22)
 
-1. **Which of B1 to B18?** Recommended: all of B1 to B15. B16 to B18 can come later.
-2. **May an AI agent release a STOP or reset a protection?** Recommended: no, only a person in the
-   dashboard or at the device. Whoever pressed STOP had a reason.
-3. **What happens to the output when Benchlink is gone?** Recommended: it goes on, with the setting
-   to switch it off after a time.
-4. **Is anything missing in the table, or in the wrong column?**
+- **AI agents may release a STOP and reset a protection**, but only as an explicit action of its own.
+  Most trips are a wrong setting or a short touch, and nobody should have to walk to the device for
+  that.
+- **The output goes on when Benchlink is gone**, with the setting to switch it off after a time.
+
+## Open
+
+- **Which of B1 to B20?** Recommended: all but B16 to B18, which can come later.
+- Is anything missing in the table, or in the wrong column?
 
 ## How it will be tested
 
