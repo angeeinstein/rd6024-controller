@@ -223,6 +223,12 @@ export class MockDevice {
   refuseOta = false;
   /** test hook: the next update checks fail as if GitHub could not be reached */
   otaCheckFails = false;
+  /** the version GitHub offers for the current setting */
+  private githubVersion(): string {
+    return this.prereleases ? '0.2.1' : '0.2.0';
+  }
+  /** updates also take pre-releases (default off) */
+  private prereleases = false;
   private otaCheck: { state: 'idle' | 'checking' | 'done' | 'error'; doneAt: number } = { state: 'idle', doneAt: 0 };
   /** lockout rounds: 30 s, doubling each round up to 15 min */
   private lockRounds = 0;
@@ -314,7 +320,7 @@ export class MockDevice {
   ];
   private scanDoneAt = 0;
   private scanStarted = false;
-  private ota = { state: 'idle' as 'idle' | 'downloading' | 'writing' | 'done' | 'error', progress: 0, startedAt: 0 };
+  private ota = { state: 'idle' as 'idle' | 'downloading' | 'writing' | 'done' | 'error', progress: 0, startedAt: 0, error: undefined as string | undefined };
   fwVersion = '0.1.0';
   private rebootAt = 0;
 
@@ -374,7 +380,7 @@ export class MockDevice {
     const aoArmed = ao.state === 'armed' || ao.state === 'watching' || ao.state === 'paused';
     this.adminTokens.clear();
     this.ifc.restarted();
-    this.ota = { state: 'idle', progress: 0, startedAt: 0 };
+    this.ota = { state: 'idle', progress: 0, startedAt: 0, error: undefined };
     this.lastStateJson = '';
     this.event('info', 'boot', `The controller started (start ${this.bootCount}).`);
     // a running recording goes on as a new part from the moment the controller is up
@@ -555,7 +561,7 @@ export class MockDevice {
       this.ota.state = p < 0.7 ? 'downloading' : 'writing';
       if (p >= 1) {
         this.ota.state = 'done';
-        this.fwVersion = '0.2.0';
+        this.fwVersion = this.githubVersion();
         this.rebootAt = t + 1500;
       }
     }
@@ -1747,21 +1753,40 @@ export class MockDevice {
       case 'GET /api/ota/check': {
         const c = this.otaCheck;
         if (c.state === 'checking' && this.now() >= c.doneAt) c.state = this.otaCheckFails ? 'error' : 'done';
-        const base = { current: this.fwVersion, latest: null as string | null, newer: false, installable: false, size: null as number | null, url: null as string | null, error: null as string | null };
-        if (c.state === 'done') return ok({ ...base, state: 'done', latest: '0.2.0', newer: this.fwVersion !== '0.2.0', installable: true, size: 1_482_752, url: 'https://github.com/angeeinstein/rd6024-controller/releases/tag/v0.2.0' });
+        const base = { current: this.fwVersion, latest: null as string | null, newer: false, installable: false, size: null as number | null, url: null as string | null, error: null as string | null, prerelease: false, prereleases: this.prereleases };
+        if (c.state === 'done') {
+          const v = this.githubVersion();
+          return ok({ ...base, state: 'done', latest: v, newer: this.fwVersion !== v, prerelease: this.prereleases, installable: true, size: 1_482_752, url: `https://github.com/angeeinstein/rd6024-controller/releases/tag/v${v}` });
+        }
         if (c.state === 'error') return ok({ ...base, state: 'error', error: 'GitHub could not be reached. Check that the controller’s Wi-Fi has internet access.' });
         return ok({ ...base, state: c.state });
       }
+      case 'PUT /api/ota/settings':
+        if (!admin) return needAdmin();
+        if (typeof b.prereleases !== 'boolean') return err(422, 'Say whether to offer pre-releases: {"prereleases": true} or false.');
+        if (b.prereleases !== this.prereleases) {
+          if (this.otaCheck.state === 'checking' && this.now() < this.otaCheck.doneAt) return err(409, 'An update or check is running. Try again when it is done.');
+          this.prereleases = b.prereleases;
+          this.otaCheck = { state: 'idle', doneAt: 0 };
+        }
+        this.event('info', 'ota_prereleases', this.prereleases ? 'Updates now include pre-releases.' : 'Updates offer full releases only.');
+        return ok({ prereleases: this.prereleases });
       case 'POST /api/ota/install':
         if (!admin) return needAdmin();
+        if (typeof b.version !== 'string' || !b.version) return err(422, 'Say which version to install, as the check showed it: {"version": "0.1.2"}.');
         if (this.ota.state === 'downloading' || this.ota.state === 'writing') return err(409, 'An update is already running.');
-        this.ota = { state: 'downloading', progress: 0, startedAt: this.now() };
+        if (b.version !== this.githubVersion()) {
+          this.otaCheck = { state: 'done', doneAt: this.now() };
+          this.ota = { state: 'error', progress: 0, startedAt: this.now(), error: `GitHub now offers version ${this.githubVersion()} instead of ${b.version}. Nothing was installed.` };
+          return ok({ ok: true }, 202);
+        }
+        this.ota = { state: 'downloading', progress: 0, startedAt: this.now(), error: undefined };
         return ok({ ok: true }, 202);
       case 'GET /api/ota/status':
         return ok({
           state: this.ota.state,
           progress: this.ota.state === 'idle' ? null : Math.round(this.ota.progress * 100) / 100,
-          error: null,
+          error: this.ota.error ?? null,
           source: this.ota.state === 'idle' ? null : 'github',
           partition: this.bootCount % 2 ? 'ota_1' : 'ota_0',
           available: 3 * 1024 * 1024,

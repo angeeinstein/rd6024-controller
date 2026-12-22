@@ -197,7 +197,9 @@ export const api = {
   otaCheckStart: () => post<unknown>('/api/ota/check'),
   /** the last check; state "checking" while it runs */
   otaCheck: () => get<OtaCheck>('/api/ota/check'),
-  otaInstall: () => post<unknown>('/api/ota/install'),
+  /** whether checks and installs also take pre-releases (admin) */
+  otaSettings: (s: { prereleases: boolean }) => put<{ prereleases: boolean }>('/api/ota/settings', s),
+  otaInstall: (version: string) => post<unknown>('/api/ota/install', { version }),
   otaStatus: () => get<OtaStatus>('/api/ota/status'),
   health: () => get<Health>('/api/health'),
   time: (unixMs: number) => post<unknown>('/api/time', { unix_ms: Math.round(unixMs) }),

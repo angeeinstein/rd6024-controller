@@ -828,8 +828,9 @@ many were dropped.
 | `GET /api/info` | `{"name": "rd6024-controller", "version", "build", "idf", "chip", "flash_mb", "psram_mb", "device_id", "hostname", "partition": "ota_0", "ui_hash"}` |
 | `POST /api/ota/upload` | raw body = the `.bin`; admin. Refused with 409 **before** the body is read while the output is on, or a charge or sequence owns it: network STOP cannot run during an upload. A whole upload may take at most 120 s. 200, then a reboot after 1.5 s. |
 | `POST /api/ota/check` | 202; starts a check of GitHub Releases in the background |
-| `GET /api/ota/check` | the last check: `{"state": "idle\|checking\|done\|error", "current", "latest", "newer": bool, "installable": bool, "size", "url", "error"}` (url = the release page; error = a sentence, e.g. when GitHub cannot be reached) |
-| `POST /api/ota/install` | admin; 202; installs `latest`; progress in `GET /api/ota/status` |
+| `GET /api/ota/check` | the last check: `{"state": "idle\|checking\|done\|error", "current", "latest", "newer": bool, "prerelease": bool, "prereleases": bool, "installable": bool, "size", "url", "error"}` (prerelease = `latest` is a pre-release; prereleases = the setting below; url = the release page; error = a sentence, e.g. when GitHub cannot be reached) |
+| `PUT /api/ota/settings` | `{"prereleases": bool}`, admin; whether a check and an install also take GitHub pre-releases (default false: full releases only; not in the configuration backup). Forgets the last check. 409 while a check or an update runs. |
+| `POST /api/ota/install` | `{"version"}` = the `latest` of the check, admin; 202; asks GitHub again and installs that version. If GitHub offers another one by then, nothing is installed and the status gets an error that says so. Progress in `GET /api/ota/status` |
 | `GET /api/ota/status` | `{"state": "idle\|downloading\|writing\|done\|error", "progress": 0.42, "error": null, "source", "partition", "available"}` |
 | `POST /api/time` | `{"unix_ms"}`: the browser's clock, used only while NTP has not synced |
 | `GET /api/health` | `{"reset_reason", "boot_count", "last_crash": {"task", "pc", "backtrace"} \| null, "heap": {...}, "tasks": [...], "boot_stages_ms": {...}}` |

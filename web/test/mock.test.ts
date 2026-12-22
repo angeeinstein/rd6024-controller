@@ -230,6 +230,32 @@ describe('mock device', () => {
     expect(call('GET', '/api/ota/check').body).toMatchObject({ state: 'error', error: expect.stringMatching(/GitHub/) });
   });
 
+  it('offers pre-releases only when that is switched on', () => {
+    const { call, advance } = device();
+    const check = () => {
+      call('POST', '/api/ota/check');
+      advance(1500);
+      return call('GET', '/api/ota/check').body;
+    };
+    expect(check()).toMatchObject({ latest: '0.2.0', prerelease: false, prereleases: false });
+    expect(call('PUT', '/api/ota/settings', { prereleases: true }).status).toBe(401);
+    const c = (call('POST', '/api/admin/unlock', { pin: ADMIN_PIN }).headers?.['Set-Cookie'] ?? '').split(';')[0];
+    expect(call('PUT', '/api/ota/settings', {}, c).status).toBe(422);
+    expect(call('PUT', '/api/ota/settings', { prereleases: true }, c).status).toBe(200);
+    // the last check was made with the other choice
+    expect(call('GET', '/api/ota/check').body).toMatchObject({ state: 'idle', prereleases: true });
+    expect(check()).toMatchObject({ latest: '0.2.1', prerelease: true, prereleases: true });
+    call('POST', '/api/ota/check');
+    expect(call('PUT', '/api/ota/settings', { prereleases: false }, c).status).toBe(409);
+    advance(1500);
+    // only the version that was shown is installed
+    expect(call('POST', '/api/ota/install', {}, c).status).toBe(422);
+    expect(call('POST', '/api/ota/install', { version: '0.2.0' }, c).status).toBe(202);
+    expect(call('GET', '/api/ota/status').body).toMatchObject({ state: 'error', error: expect.stringMatching(/0\.2\.1 instead of 0\.2\.0/) });
+    expect(call('POST', '/api/ota/install', { version: '0.2.1' }, c).status).toBe(202);
+    expect(call('GET', '/api/ota/status').body).toMatchObject({ state: 'downloading', error: null });
+  });
+
   it('doubles the lockout each round, up to 15 min', () => {
     const { call, advance } = device();
     const round = () => {

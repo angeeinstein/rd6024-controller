@@ -36,6 +36,7 @@
 // | notify    | ntfy_token   | str, at most 128 bytes | the ntfy access token (secret) | no token | next |
 // | notify    | wh_secret    | str, at most 128 bytes | the webhook's signing secret (secret) | not signed | next |
 // | notify    | events       | str, notify::Filter::to_text: "+write_failed,-stop", at most 64 entries | the owner's per-event choices (overrides of the defaults) | the defaults | next |
+// | ota       | prerelease   | u8 (0/1)             | updates also take GitHub pre-releases        | 0 (full releases only)| 0.1.2 |
 // | limits    | v_max_mv     | (retired, never reuse) was u32 mV; too coarse                          | -                     | -     |
 // | limits    | i_max_ma     | (retired, never reuse) was u32 mA; too coarse for 0.1 mA models        | -                     | -     |
 // | limits    | v_max_uv     | u32, µV (0 = none)   | user voltage limit                            | the model's rating    | 0.1.0 |
@@ -72,6 +73,7 @@ extern "C" {
 #define STORE_NS_WIFI "wifi"
 #define STORE_NS_BOOT "boot"
 #define STORE_NS_ADMIN "admin"
+#define STORE_NS_OTA "ota"
 
 // Getters return the stored value, or `def` when the key (or namespace) does not exist or has
 // another type. They never fail loudly: a missing setting is a default, not an error.

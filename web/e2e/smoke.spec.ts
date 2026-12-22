@@ -336,6 +336,38 @@ test('firmware upload: progress, restart, page reloads', async ({ page }) => {
   expect(errors.filter((e) => !/Failed to load resource|ERR_|WebSocket/.test(e))).toEqual([]);
 });
 
+test('pre-releases are offered only when switched on', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto('/settings/device');
+  const sw = page.getByRole('switch', { name: 'Offer pre-releases' });
+  await expect(sw).toBeEnabled();
+  await expect(sw).toHaveAttribute('aria-checked', 'false');
+  await sw.click();
+  const pin = page.getByTestId('pin-dialog');
+  for (const d of '1234') await pin.getByRole('button', { name: d, exact: true }).click();
+  await pin.getByRole('button', { name: 'Unlock' }).click();
+  await expect(sw).toHaveAttribute('aria-checked', 'true');
+  await page.getByTestId('ota-check').click();
+  await expect(page.getByTestId('ota-check-result')).toContainText('Pre-release 0.2.1 is available');
+  await expect(page.getByTestId('ota-check-result')).toContainText('may not have been tested');
+  await page.getByTestId('ota').scrollIntoViewIfNeeded();
+  await shot(page, 'phone-prereleases');
+  const setPre = async (prereleases: boolean) => {
+    const r = await page.request.put('/api/ota/settings', { data: { prereleases }, headers: { 'X-RD6024': '1' } });
+    expect(r.status()).toBe(200);
+  };
+  // changed in another browser meanwhile: nothing else than the version shown is installed
+  await setPre(false);
+  await page.getByRole('button', { name: 'Install 0.2.1' }).click();
+  await expect(page.getByText('GitHub now offers version 0.2.0 instead of 0.2.1')).toBeVisible();
+  await expect(page.getByTestId('ota-check-result')).toContainText('Version 0.2.0 is available');
+  await setPre(true);
+  // off again: the result of the other choice goes away
+  await sw.click();
+  await expect(sw).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByTestId('ota-check-result')).toHaveCount(0);
+});
+
 test('check for updates and install: progress, restart, new version', async ({ page }) => {
   const errors = watchErrors(page);
   await page.setViewportSize({ width: 360, height: 740 });

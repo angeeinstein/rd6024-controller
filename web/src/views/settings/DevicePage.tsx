@@ -114,6 +114,7 @@ function UpdateCard() {
   const [hot, setHot] = useState(false);
   const [check, setCheck] = useState<OtaCheck | null>(null);
   const [checking, setChecking] = useState(false);
+  const [prereleases, setPrereleases] = useState<boolean | null>(null);
   const [install, setInstall] = useState<{ state: string; progress: number | null; source?: string | null; partition?: string | null } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const outOn = useApp((s) => (s.supply?.out.on ?? s.status?.out.on) === true);
@@ -158,6 +159,20 @@ function UpdateCard() {
     );
   };
 
+  useEffect(() => {
+    api.otaCheck().then(
+      (c) => setPrereleases(c.prereleases ?? null),
+      () => undefined, // the switch stays greyed out; a check says what is wrong
+    );
+  }, []);
+
+  const applyPrereleases = (on: boolean) =>
+    adminAction(async () => {
+      const s = await api.otaSettings({ prereleases: on });
+      setPrereleases(s.prereleases);
+      setCheck(null); // it was made with the other choice
+    }, 'Changing which updates are offered needs the admin PIN.');
+
   // the check runs on the controller in the background: start it, then ask every second
   const doCheck = async () => {
     setChecking(true);
@@ -167,6 +182,7 @@ function UpdateCard() {
       for (let k = 0; k < 60; k++) {
         await new Promise((r) => setTimeout(r, 1000));
         const c = await api.otaCheck();
+        setPrereleases(c.prereleases ?? null); // it may have been changed in another browser
         if (c.state === 'checking') continue;
         if (c.state === 'error') {
           toast(c.error ?? 'The check for updates failed. Try again later.', 'err');
@@ -183,14 +199,14 @@ function UpdateCard() {
     }
   };
 
-  const doInstall = () => {
+  const doInstall = (version: string) => {
     const why = busyOwner();
     if (why) {
       toast(why, 'warn');
       return;
     }
     adminAction(async () => {
-      await api.otaInstall();
+      await api.otaInstall(version);
       setInstall({ state: 'downloading', progress: 0 });
       for (;;) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -212,6 +228,8 @@ function UpdateCard() {
         }
         if (s.state === 'error') {
           setInstall(null);
+          // the install asked GitHub again: show what it found, which may be another version
+          api.otaCheck().then((c) => setCheck(c.state === 'done' ? c : null), () => undefined);
           toast(s.error ?? 'The update failed. The controller keeps running the old firmware.', 'err');
           return;
         }
@@ -270,18 +288,29 @@ function UpdateCard() {
           {checking ? 'Checking…' : 'Check for updates'}
         </button>
       </div>
+      <div className="row">
+        <span className="k">
+          Offer pre-releases
+          <br />
+          <small className="muted">Also offers versions that may not have been tested on a real supply yet.</small>
+        </span>
+        <span className="v">
+          <Toggle on={prereleases} onChange={applyPrereleases} disabled={checking || install !== null} label="Offer pre-releases" />
+        </span>
+      </div>
       {check ? (
         <div className="note" data-testid="ota-check-result">
           {check.newer && check.latest && check.installable !== false ? (
             <>
-              Version <b>{check.latest}</b> is available (this one is {check.current}
+              {check.prerelease ? 'Pre-release' : 'Version'} <b>{check.latest}</b> is available (this one is {check.current}
               {check.size ? `; ${fmtBytes(check.size)} to download` : ''}).{' '}
+              {check.prerelease ? 'It may not have been tested on a real supply yet. ' : null}
               {check.url ? (
                 <a href={check.url} target="_blank" rel="noreferrer">
                   What is new
                 </a>
               ) : null}{' '}
-              <button className="btn sm pri" disabled={install !== null} onClick={doInstall}>
+              <button className="btn sm pri" disabled={install !== null} onClick={() => doInstall(check.latest!)}>
                 Install {check.latest}
               </button>
             </>
@@ -467,7 +496,7 @@ function BackupCard() {
     );
   return (
     <Card title="Configuration and restart">
-      <p>A backup holds every setting of the controller, without passwords. Keep one before an update.</p>
+      <p>A backup holds the settings of the controller, without passwords. Keep one before an update.</p>
       <input ref={input} type="file" accept=".json,application/json" hidden onChange={(e) => restore(e.target.files?.[0])} />
       <div className="btnrow">
         <button className="btn" onClick={() => void backup()}>

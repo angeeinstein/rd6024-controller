@@ -8,7 +8,8 @@ Every new firmware version is published on GitHub in two steps:
    pre-release into a full release. Nothing is built again: it is the same file that was tested.
 
 Only then does **Settings › Device & firmware › Check for updates** offer it. The device asks GitHub
-for the latest release, and GitHub leaves pre-releases out of that answer.
+for the latest release, and GitHub leaves pre-releases out of that answer. A device with **Offer
+pre-releases** switched on (off by default) takes the highest version, pre-release or not.
 
 Why two steps: passing checks do not prove that a version runs on the board. A version that crashes
 while it starts is undone by the device itself (rollback), but one that crashes later is not, and then
@@ -47,14 +48,16 @@ and the next one contains it.
 
 ## Test the pre-release on the board
 
-1. Open <https://github.com/angeeinstein/rd6024-controller/releases> and download
-   `rd6024-controller-v0.1.2.bin` from the version marked **Pre-release**.
-2. Switch the supply's output off.
-3. In the web UI, open **Settings › Device & firmware** and upload the file. The device installs it and
-   restarts.
+1. Switch the supply's output off.
+2. In the web UI, open **Settings › Device & firmware**, switch on **Offer pre-releases** (once; the
+   device remembers it), then **Check for updates** and **Install**.
+3. Without that switch, or with a version older than 0.1.2 on the device: download
+   `rd6024-controller-v0.1.2.bin` from the version marked **Pre-release** on
+   <https://github.com/angeeinstein/rd6024-controller/releases> and upload it on the same page.
 4. Test it: it starts, joins the Wi-Fi, reads the supply, and whatever the version changed works.
 
-If it fails, leave it a pre-release and fix it in the next version. To go back, upload the file of the
+If it fails, leave it a pre-release and fix it in the next version. Until then, only devices with
+**Offer pre-releases** on are offered it. To go back, upload the file of the
 last good version the same way, or flash over USB.
 
 ## Make it a full release
@@ -80,8 +83,9 @@ Devices with an older version are offered it from then on. Nothing installs by i
   devices refuse images without it), then creates the tag `v<version>` and the pre-release with
   `rd6024-controller-v<version>.bin` attached.
 - A version whose tag exists is never published again.
-- The device asks `https://api.github.com/repos/angeeinstein/rd6024-controller/releases/latest`,
-  compares the version, and downloads the asset with exactly that name.
+- The device asks `https://api.github.com/repos/angeeinstein/rd6024-controller/releases/latest` (with
+  *Offer pre-releases* on: `releases?per_page=5`, the highest version of these), compares the version,
+  and downloads the asset with exactly that name.
 - A local build copies its image to `dist/` under the same name and publishes nothing.
 
 ## Fixing mistakes
@@ -90,14 +94,15 @@ Devices with an older version are offered it from then on. Nothing installs by i
   workflow** on `main`. The version is published as long as its tag does not exist.
 - **A full release turns out to be bad:** make it a pre-release again (tick **Set as a pre-release**).
   Devices are then offered the full release before it. Those that already installed the bad one keep
-  it until a higher version is released.
+  it until a higher version is released. Devices with *Offer pre-releases* on are still offered it, so
+  release the fix soon.
 - **Never reuse a version number:** a fix gets the next one.
 
 ## Troubleshooting: "Check for updates" finds nothing
 
 | Message or symptom | Reason |
 | --- | --- |
-| "No release has been published yet." | There are only pre-releases so far, or none at all. |
+| "No release has been published yet." | There are only pre-releases so far and *Offer pre-releases* is off, or there is none at all. |
 | It says the version is up to date | The latest full release is not higher than the device's version (Device page). |
 | No file to install | The release lacks `rd6024-controller-v<version>.bin`; the name must match exactly. |
 | "GitHub refused the request (rate limit?)" | GitHub allows 60 requests per hour without a login for one internet connection. Wait an hour. |

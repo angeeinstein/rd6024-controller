@@ -19,7 +19,7 @@ An update replaces the firmware and this web page together. Settings are kept.
 
 **Check for updates** asks GitHub for a newer release (at most about a minute). If there is one, **Install** downloads and installs it the same way, with the same conditions; **What is new** opens its release page. If a release has no file the controller can install by itself, open its release page, download the `.bin` and install the file.
 
-Versions marked **Pre-release** on GitHub are not tested on a real supply yet. The check does not offer them; to try one, download its `.bin` and install the file.
+**Offer pre-releases** is off by default. A pre-release is a version that is published but may not have been tested on a real supply yet. With the switch on, the check offers the highest version, pre-release or not, and says which it is. Leave it off unless you want to help testing: if a pre-release crashes after it has started, you may need the USB cable to install another version. Switching it off does not go back to an older version; to do that, install its `.bin` file.
 
 If the new firmware does not start, the controller goes back to the old one by itself.
 
@@ -48,7 +48,7 @@ Reading never needs the PIN. More: [Getting started](help:overview).
 
 ## Configuration and restart
 
-**Download backup** saves the controller's settings as a JSON file, without any password or secret (and without the MQTT broker's CA certificate): your limits, the presets' names, the simulated supply, the baud rate, the instrument interfaces, MQTT and notifications, and the names of the saved Wi-Fi networks. The ntfy topic and the webhook address are in it only while admin is unlocked, because each is the key to your messages. Keep a backup before an update.
+**Download backup** saves the controller's settings as a JSON file, without any password or secret (and without the MQTT broker's CA certificate): your limits, the presets' names, the simulated supply, the baud rate, the instrument interfaces, MQTT and notifications, and the names of the saved Wi-Fi networks. The ntfy topic and the webhook address are in it only while admin is unlocked, because each is the key to your messages. *Offer pre-releases* is not in it, so a restore never switches it on. Keep a backup before an update.
 
 **Restore from a file…** puts them back (admin PIN; it asks first). It restores the limits, the presets' names, the baud rate and the simulated supply, then the interfaces, MQTT and notifications, and the *Also answer as rd6024.local* choice. It does **not** add Wi-Fi networks (the backup has no passwords), and passwords, tokens and secrets that are not in the file stay as they are on this controller. The output is not changed. If one part is refused, the restore stops there with the reason, and the parts before it are already restored.
 
