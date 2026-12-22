@@ -19,7 +19,7 @@ An update replaces the firmware and this web page together. Settings are kept.
 
 **Check for updates** asks GitHub for a newer release (at most about a minute). If there is one, **Install** downloads and installs it the same way, with the same conditions; **What is new** opens its release page. If a release has no file the controller can install by itself, open its release page, download the `.bin` and install the file.
 
-Versions marked **Pre-release** on GitHub are not tested on a real supply yet. The check does not offer them; to try one, download its `.bin` and install the file.
+**Offer pre-releases** is off by default. A pre-release is a version that is published but may not have been tested on a real supply yet. With the switch on, the check offers the highest version, pre-release or not, and says which it is. Leave it off unless you want to help testing: if a pre-release crashes after it has started, you may need the USB cable to install another version. Switching it off does not go back to an older version; to do that, install its `.bin` file.
 
 If the new firmware does not start, the controller goes back to the old one by itself.
 

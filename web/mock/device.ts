@@ -223,6 +223,8 @@ export class MockDevice {
   refuseOta = false;
   /** test hook: the next update checks fail as if GitHub could not be reached */
   otaCheckFails = false;
+  /** updates also take pre-releases (default off) */
+  private prereleases = false;
   private otaCheck: { state: 'idle' | 'checking' | 'done' | 'error'; doneAt: number } = { state: 'idle', doneAt: 0 };
   /** lockout rounds: 30 s, doubling each round up to 15 min */
   private lockRounds = 0;
@@ -1747,11 +1749,22 @@ export class MockDevice {
       case 'GET /api/ota/check': {
         const c = this.otaCheck;
         if (c.state === 'checking' && this.now() >= c.doneAt) c.state = this.otaCheckFails ? 'error' : 'done';
-        const base = { current: this.fwVersion, latest: null as string | null, newer: false, installable: false, size: null as number | null, url: null as string | null, error: null as string | null };
+        const base = { current: this.fwVersion, latest: null as string | null, newer: false, installable: false, size: null as number | null, url: null as string | null, error: null as string | null, prerelease: false, prereleases: this.prereleases };
+        if (c.state === 'done' && this.prereleases) return ok({ ...base, state: 'done', latest: '0.2.1', newer: this.fwVersion !== '0.2.1', prerelease: true, installable: true, size: 1_482_752, url: 'https://github.com/angeeinstein/rd6024-controller/releases/tag/v0.2.1' });
         if (c.state === 'done') return ok({ ...base, state: 'done', latest: '0.2.0', newer: this.fwVersion !== '0.2.0', installable: true, size: 1_482_752, url: 'https://github.com/angeeinstein/rd6024-controller/releases/tag/v0.2.0' });
         if (c.state === 'error') return ok({ ...base, state: 'error', error: 'GitHub could not be reached. Check that the controller’s Wi-Fi has internet access.' });
         return ok({ ...base, state: c.state });
       }
+      case 'PUT /api/ota/settings':
+        if (!admin) return needAdmin();
+        if (typeof b.prereleases !== 'boolean') return err(422, 'Say whether to offer pre-releases: {"prereleases": true} or false.');
+        if (b.prereleases !== this.prereleases) {
+          if (this.otaCheck.state === 'checking' && this.now() < this.otaCheck.doneAt) return err(409, 'An update or check is running. Try again when it is done.');
+          this.prereleases = b.prereleases;
+          this.otaCheck = { state: 'idle', doneAt: 0 };
+        }
+        this.event('info', 'ota_prereleases', this.prereleases ? 'Updates now include pre-releases.' : 'Updates offer full releases only.');
+        return ok({ prereleases: this.prereleases });
       case 'POST /api/ota/install':
         if (!admin) return needAdmin();
         if (this.ota.state === 'downloading' || this.ota.state === 'writing') return err(409, 'An update is already running.');

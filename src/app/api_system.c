@@ -215,6 +215,8 @@ static esp_err_t handler_config_get(httpd_req_t *req) {
     } else {
         cJSON_AddNullToObject(o, "psu");
     }
+    cJSON *upd = cJSON_AddObjectToObject(o, "updates");
+    cJSON_AddBoolToObject(upd, "prereleases", ota_github_get_prereleases());
     // The instrument interfaces, MQTT and the notifications, as their PUTs take them. No secrets:
     // the MQTT password and certificate, the ntfy token and the webhook secret are not in a backup.
     // The ntfy topic and the webhook address only in a backup taken with admin.
@@ -247,7 +249,11 @@ static esp_err_t handler_config_put(httpd_req_t *req) {
     const cJSON *psu = cJSON_GetObjectItemCaseSensitive(o, "psu");
     int status = 200;
     char err[200] = "";
-    if (cJSON_IsObject(psu)) {
+    const cJSON *pre = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(o, "updates"), "prereleases");
+    if (cJSON_IsBool(pre) && !ota_github_set_prereleases(cJSON_IsTrue(pre), err, sizeof(err))) {
+        status = 409;
+    }
+    if (status == 200 && cJSON_IsObject(psu)) {
         char *text = cJSON_PrintUnformatted(psu);
         if (text == NULL) {
             cJSON_Delete(o);
@@ -698,6 +704,8 @@ static esp_err_t handler_ota_check_get(httpd_req_t *req) {
     const bool have = state == OTA_GH_CHECK_DONE;
     add_str_or_null(o, "latest", have ? r.latest : NULL);
     cJSON_AddBoolToObject(o, "newer", have && r.newer);
+    cJSON_AddBoolToObject(o, "prerelease", have && r.prerelease);
+    cJSON_AddBoolToObject(o, "prereleases", ota_github_get_prereleases()); // the setting
     cJSON_AddBoolToObject(o, "installable", have && r.newer && r.asset_url[0] != '\0');
     if (have && r.size > 0) {
         cJSON_AddNumberToObject(o, "size", r.size);
@@ -709,6 +717,31 @@ static esp_err_t handler_ota_check_get(httpd_req_t *req) {
     return http_send_cjson(req, 200, o);
 }
 
+// PUT /api/ota/settings {"prereleases": bool}: whether checks and installs also take pre-releases.
+static esp_err_t handler_ota_settings(httpd_req_t *req) {
+    if (!http_require_admin(req)) {
+        return ESP_OK;
+    }
+    cJSON *o = http_read_json(req, HTTP_BODY_MAX);
+    if (o == NULL) {
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
+    }
+    const cJSON *pre = cJSON_GetObjectItemCaseSensitive(o, "prereleases");
+    const bool valid = cJSON_IsBool(pre);
+    const bool on = cJSON_IsTrue(pre);
+    cJSON_Delete(o);
+    if (!valid) {
+        return http_send_error(req, 422, "Say whether to offer pre-releases: {\"prereleases\": true} or false.");
+    }
+    char err[96];
+    if (!ota_github_set_prereleases(on, err, sizeof(err))) {
+        return http_send_error(req, 409, err);
+    }
+    psu_service_event(PSU_EV_INFO, "ota_prereleases",
+                      on ? "Updates now include pre-releases." : "Updates offer full releases only.");
+    return http_send_json(req, 200, on ? "{\"prereleases\":true}" : "{\"prereleases\":false}", 0);
+}
+
 static esp_err_t handler_ota_install(httpd_req_t *req) {
     if (!http_require_admin(req)) {
         return ESP_OK;
@@ -717,7 +750,9 @@ static esp_err_t handler_ota_install(httpd_req_t *req) {
     if (!ota_github_start_install(err, sizeof(err))) {
         return http_send_error(req, 409, err);
     }
-    psu_service_event(PSU_EV_INFO, "ota_started", "Installing the latest release from GitHub.");
+    psu_service_event(PSU_EV_INFO, "ota_started",
+                      ota_github_get_prereleases() ? "Installing the latest version from GitHub, pre-releases included."
+                                                   : "Installing the latest release from GitHub.");
     return http_send_json(req, 202, "{\"ok\":true}", 0);
 }
 
@@ -790,6 +825,7 @@ const httpd_uri_t API_SYSTEM_ROUTES[] = {
     {.uri = "/api/ota/upload", .method = HTTP_POST, .handler = handler_ota_upload},
     {.uri = "/api/ota/check", .method = HTTP_POST, .handler = handler_ota_check_start},
     {.uri = "/api/ota/check", .method = HTTP_GET, .handler = handler_ota_check_get},
+    {.uri = "/api/ota/settings", .method = HTTP_PUT, .handler = handler_ota_settings},
     {.uri = "/api/ota/install", .method = HTTP_POST, .handler = handler_ota_install},
     {.uri = "/api/ota/status", .method = HTTP_GET, .handler = handler_ota_status},
 };

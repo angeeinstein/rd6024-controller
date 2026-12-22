@@ -355,6 +355,10 @@ export interface OtaCheck {
   current: string;
   latest: string | null;
   newer: boolean;
+  /** latest is a pre-release: published, but not tested on the board yet */
+  prerelease?: boolean;
+  /** the setting: checks and installs also take pre-releases */
+  prereleases?: boolean;
   /** the release has an image this controller can install */
   installable?: boolean;
   /** size of the image in bytes */

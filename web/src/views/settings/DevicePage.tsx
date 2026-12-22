@@ -114,6 +114,7 @@ function UpdateCard() {
   const [hot, setHot] = useState(false);
   const [check, setCheck] = useState<OtaCheck | null>(null);
   const [checking, setChecking] = useState(false);
+  const [prereleases, setPrereleases] = useState<boolean | null>(null);
   const [install, setInstall] = useState<{ state: string; progress: number | null; source?: string | null; partition?: string | null } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const outOn = useApp((s) => (s.supply?.out.on ?? s.status?.out.on) === true);
@@ -157,6 +158,20 @@ function UpdateCard() {
         }, 'A firmware update needs the admin PIN.'),
     );
   };
+
+  useEffect(() => {
+    api.otaCheck().then(
+      (c) => setPrereleases(c.prereleases ?? null),
+      () => undefined, // the switch stays greyed out; a check says what is wrong
+    );
+  }, []);
+
+  const applyPrereleases = (on: boolean) =>
+    adminAction(async () => {
+      const s = await api.otaSettings({ prereleases: on });
+      setPrereleases(s.prereleases);
+      setCheck(null); // it was made with the other choice
+    }, 'Changing which updates are offered needs the admin PIN.');
 
   // the check runs on the controller in the background: start it, then ask every second
   const doCheck = async () => {
@@ -270,12 +285,23 @@ function UpdateCard() {
           {checking ? 'Checking…' : 'Check for updates'}
         </button>
       </div>
+      <div className="row">
+        <span className="k">
+          Offer pre-releases
+          <br />
+          <small className="muted">Also offers versions that may not have been tested on a real supply yet.</small>
+        </span>
+        <span className="v">
+          <Toggle on={prereleases} onChange={applyPrereleases} disabled={checking || install !== null} label="Offer pre-releases" />
+        </span>
+      </div>
       {check ? (
         <div className="note" data-testid="ota-check-result">
           {check.newer && check.latest && check.installable !== false ? (
             <>
-              Version <b>{check.latest}</b> is available (this one is {check.current}
+              {check.prerelease ? 'Pre-release' : 'Version'} <b>{check.latest}</b> is available (this one is {check.current}
               {check.size ? `; ${fmtBytes(check.size)} to download` : ''}).{' '}
+              {check.prerelease ? 'It may not have been tested on a real supply yet. ' : null}
               {check.url ? (
                 <a href={check.url} target="_blank" rel="noreferrer">
                   What is new

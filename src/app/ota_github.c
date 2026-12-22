@@ -14,11 +14,16 @@
 #include "freertos/task.h"
 #include "mem.h"
 #include "ota.h"
+#include "store.h"
 #include "version.h"
 
 static const char *TAG = "ota_github";
 
-#define API_URL "https://api.github.com/repos/" FIRMWARE_GITHUB_REPO "/releases/latest"
+#define API_LATEST_URL "https://api.github.com/repos/" FIRMWARE_GITHUB_REPO "/releases/latest"
+// "latest" never is a pre-release; the list has them, newest first (drafts only with a login).
+// Five are enough: versions only go up, and it keeps the answer (with all notes) small.
+#define API_LIST_URL "https://api.github.com/repos/" FIRMWARE_GITHUB_REPO "/releases?per_page=5"
+#define PRERELEASE_KEY "prerelease"
 #define USER_AGENT FIRMWARE_NAME "/" FIRMWARE_VERSION " (ESP32 OTA)"
 #define API_MAX_BODY (128 * 1024) // the release JSON incl. notes; read into PSRAM
 #define DL_CHUNK 4096
@@ -176,11 +181,71 @@ static void status_error(int status, char *err, size_t err_len) {
 
 // --- check -----------------------------------------------------------------------------------------
 
+// Reads one release object. False when it has no version tag.
+static bool read_release(const cJSON *rel, ota_github_check_t *r) {
+    const cJSON *tag = cJSON_GetObjectItemCaseSensitive(rel, "tag_name");
+    if (!cJSON_IsString(tag) || tag->valuestring == NULL) {
+        return false;
+    }
+    const char *ver = tag->valuestring;
+    if (*ver == 'v' || *ver == 'V') {
+        ver++;
+    }
+    snprintf(r->latest, sizeof(r->latest), "%s", ver);
+    r->prerelease = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rel, "prerelease"));
+    r->page_url[0] = '\0';
+    const cJSON *page = cJSON_GetObjectItemCaseSensitive(rel, "html_url");
+    if (cJSON_IsString(page) && page->valuestring != NULL) {
+        snprintf(r->page_url, sizeof(r->page_url), "%s", page->valuestring);
+    }
+    r->asset_url[0] = '\0';
+    r->size = 0;
+    char want[64];
+    snprintf(want, sizeof(want), "%s-v%s.bin", FIRMWARE_NAME, r->latest);
+    const cJSON *assets = cJSON_GetObjectItemCaseSensitive(rel, "assets");
+    const cJSON *asset;
+    cJSON_ArrayForEach(asset, assets) {
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive(asset, "name");
+        if (!cJSON_IsString(name) || name->valuestring == NULL ||
+            strcmp(name->valuestring, want) != 0) {
+            continue;
+        }
+        const cJSON *url = cJSON_GetObjectItemCaseSensitive(asset, "browser_download_url");
+        const cJSON *size = cJSON_GetObjectItemCaseSensitive(asset, "size");
+        if (cJSON_IsString(url) && url->valuestring != NULL &&
+            strlen(url->valuestring) < sizeof(r->asset_url)) {
+            snprintf(r->asset_url, sizeof(r->asset_url), "%s", url->valuestring);
+        }
+        if (cJSON_IsNumber(size) && size->valuedouble > 0) {
+            r->size = (uint32_t)size->valuedouble;
+        }
+        break;
+    }
+    return true;
+}
+
+// The highest version of a list of releases. False when none has a version tag.
+static bool read_newest(const cJSON *list, ota_github_check_t *r) {
+    const cJSON *best = NULL;
+    const char *best_tag = NULL;
+    const cJSON *rel;
+    cJSON_ArrayForEach(rel, list) {
+        const cJSON *tag = cJSON_GetObjectItemCaseSensitive(rel, "tag_name");
+        if (cJSON_IsString(tag) && tag->valuestring != NULL &&
+            (best == NULL || ota_github_compare_versions(tag->valuestring, best_tag) > 0)) {
+            best = rel;
+            best_tag = tag->valuestring;
+        }
+    }
+    return best != NULL && read_release(best, r);
+}
+
 static void do_check(ota_github_check_t *r) {
     memset(r, 0, sizeof(*r));
     snprintf(r->current, sizeof(r->current), "%s", FIRMWARE_VERSION);
 
-    esp_http_client_handle_t c = client_new(API_URL);
+    const bool prereleases = ota_github_get_prereleases();
+    esp_http_client_handle_t c = client_new(prereleases ? API_LIST_URL : API_LATEST_URL);
     if (c == NULL) {
         snprintf(r->error, sizeof(r->error), "Out of memory.");
         return;
@@ -225,47 +290,18 @@ static void do_check(ota_github_check_t *r) {
         snprintf(r->error, sizeof(r->error), "GitHub's answer could not be read.");
         return;
     }
-    const cJSON *tag = cJSON_GetObjectItemCaseSensitive(root, "tag_name");
-    if (!cJSON_IsString(tag) || tag->valuestring == NULL) {
-        snprintf(r->error, sizeof(r->error), "The latest release has no version tag.");
-        cJSON_Delete(root);
+    const bool none = prereleases && cJSON_IsArray(root) && cJSON_GetArraySize(root) == 0;
+    const bool found = prereleases ? read_newest(root, r) : read_release(root, r);
+    cJSON_Delete(root);
+    if (!found) {
+        snprintf(r->error, sizeof(r->error), "%s",
+                 none ? "No release has been published yet." : "The latest release has no version tag.");
         return;
     }
-    const char *ver = tag->valuestring;
-    if (*ver == 'v' || *ver == 'V') {
-        ver++;
-    }
-    snprintf(r->latest, sizeof(r->latest), "%s", ver);
-    const cJSON *page = cJSON_GetObjectItemCaseSensitive(root, "html_url");
-    if (cJSON_IsString(page) && page->valuestring != NULL) {
-        snprintf(r->page_url, sizeof(r->page_url), "%s", page->valuestring);
-    }
-    char want[64];
-    snprintf(want, sizeof(want), "%s-v%s.bin", FIRMWARE_NAME, r->latest);
-    const cJSON *assets = cJSON_GetObjectItemCaseSensitive(root, "assets");
-    const cJSON *asset;
-    cJSON_ArrayForEach(asset, assets) {
-        const cJSON *name = cJSON_GetObjectItemCaseSensitive(asset, "name");
-        if (!cJSON_IsString(name) || name->valuestring == NULL ||
-            strcmp(name->valuestring, want) != 0) {
-            continue;
-        }
-        const cJSON *url = cJSON_GetObjectItemCaseSensitive(asset, "browser_download_url");
-        const cJSON *size = cJSON_GetObjectItemCaseSensitive(asset, "size");
-        if (cJSON_IsString(url) && url->valuestring != NULL &&
-            strlen(url->valuestring) < sizeof(r->asset_url)) {
-            snprintf(r->asset_url, sizeof(r->asset_url), "%s", url->valuestring);
-        }
-        if (cJSON_IsNumber(size) && size->valuedouble > 0) {
-            r->size = (uint32_t)size->valuedouble;
-        }
-        break;
-    }
-    cJSON_Delete(root);
     r->ok = true;
     r->newer = ota_github_compare_versions(r->latest, r->current) > 0;
-    ESP_LOGI(TAG, "latest release %s (running %s)%s", r->latest, r->current,
-             r->asset_url[0] ? "" : ", no matching .bin asset");
+    ESP_LOGI(TAG, "latest %s %s (running %s)%s", r->prerelease ? "pre-release" : "release",
+             r->latest, r->current, r->asset_url[0] ? "" : ", no matching .bin asset");
 }
 
 // --- download --------------------------------------------------------------------------------------
@@ -427,6 +463,26 @@ void ota_github_get_check(ota_github_check_t *out, ota_github_check_state_t *sta
     if (out->current[0] == '\0') {
         snprintf(out->current, sizeof(out->current), "%s", FIRMWARE_VERSION);
     }
+}
+
+bool ota_github_get_prereleases(void) {
+    return store_get_u8(STORE_NS_OTA, PRERELEASE_KEY, 0) != 0;
+}
+
+bool ota_github_set_prereleases(bool on, char *err, size_t err_len) {
+    if (on == ota_github_get_prereleases()) {
+        return true;
+    }
+    if (s_busy || ota_busy()) {
+        snprintf(err, err_len, "An update or check is running. Try again when it is done.");
+        return false;
+    }
+    if (!store_set_u8(STORE_NS_OTA, PRERELEASE_KEY, on ? 1 : 0)) {
+        snprintf(err, err_len, "The setting could not be saved.");
+        return false;
+    }
+    store_check(NULL, OTA_GH_CHECK_IDLE);
+    return true;
 }
 
 bool ota_github_start_install(char *err, size_t err_len) {

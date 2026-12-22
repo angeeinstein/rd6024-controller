@@ -2,7 +2,8 @@
 
 // Firmware updates from GitHub Releases (PLAN 9.1). The repository is public, so the device reads
 //   GET https://api.github.com/repos/<FIRMWARE_GITHUB_REPO>/releases/latest
-// directly (no proxy in front), takes the asset named "<FIRMWARE_NAME>-v<version>.bin", follows
+// directly (no proxy in front; with pre-releases switched on: the list of the newest releases, of
+// which it takes the highest version), takes the asset named "<FIRMWARE_NAME>-v<version>.bin", follows
 // the redirect to GitHub's download host and streams the image into the OTA core. TLS against the
 // CA bundle; the whole download is retried 3 times. Everything runs on one short-lived task, so
 // the web server stays responsive.
@@ -18,6 +19,7 @@ extern "C" {
 typedef struct {
     bool ok;               // the check reached GitHub and understood the answer
     bool newer;            // latest is newer than the running firmware
+    bool prerelease;       // latest is a pre-release (only with pre-releases switched on)
     char current[24];      // running FIRMWARE_VERSION
     char latest[24];       // latest release version, without "v" ("" if unknown)
     char page_url[160];    // the release page (for the notes)
@@ -44,6 +46,12 @@ void ota_github_get_check(ota_github_check_t *out, ota_github_check_state_t *sta
 // Starts check + download + install in the background; on success the device reboots. Progress:
 // ota_get_status() for bytes, ota_github_get_status() for the phase and errors.
 bool ota_github_start_install(char *err, size_t err_len);
+
+// Whether checks and installs also take pre-releases, which are published before they are tested
+// (NVS ota/prerelease, default off). Setting it forgets the last check, which was made with the
+// other choice; false (with err) while a check or install runs, or when it cannot be stored.
+bool ota_github_get_prereleases(void);
+bool ota_github_set_prereleases(bool on, char *err, size_t err_len);
 
 typedef enum {
     OTA_GH_IDLE,
