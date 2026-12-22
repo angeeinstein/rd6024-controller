@@ -294,6 +294,17 @@ export interface LimitsInfo extends Limits {
   hardware: Limits;
   user?: UserLimits;
   budget?: Budget | null;
+  /** absent from firmware before 0.1.6 */
+  input?: InputSettings;
+}
+
+/** Where the supply's own power comes from (PUT /api/limits {"input": ...} takes the first three). */
+export interface InputSettings {
+  source: 'none' | 'manual' | 'usb_pd';
+  source_w: number | null;
+  usable_pct: number;
+  /** the USB-C chip found, e.g. "HUSB238" */
+  chip: string | null;
 }
 
 export interface AdminUnlock {

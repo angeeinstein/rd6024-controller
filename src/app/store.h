@@ -45,6 +45,9 @@
 // | limits    | v_max_uv     | u32, µV (0 = none)   | user voltage limit                            | the model's rating    | 0.1.0 |
 // | limits    | i_max_ua     | u32, µA (0 = none)   | user current limit                            | the model's rating    | 0.1.0 |
 // | limits    | p_max_mw     | u32, mW              | user power limit                              | the model's rating    | 0.1.0 |
+// | limits    | in_kind      | u8                   | input source: 0 none, 1 set by hand, 2 USB-C chip on I2C (core/input_source.h) | 0 (none) | 0.1.6 |
+// | limits    | in_src_mw    | u32, mW              | power of the source set by hand               | 0                     | 0.1.6 |
+// | limits    | in_share     | u32, 0.1 %           | share of the source's power usable at the output | 750 (75 %)         | 0.1.6 |
 //
 // "next": added after 0.1.0, in the next release.
 // "charger/session" is one blob, so it is written as a whole (NVS keeps the old one until the new

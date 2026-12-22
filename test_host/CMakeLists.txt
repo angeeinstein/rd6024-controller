@@ -41,7 +41,7 @@ set(TESTS modbus_rtu rd_models sim_rd60xx modbus_master poll_scheduler guard pen
           json program sequencer regulator auto_off automation_session
           rec_format rec_writer rec_reader long_history rec_csv rec_session query lfs_layout
           scpi modbus_view modbus_framing oncrpc netmask rx_spill
-          sha256 mqtt_topics mqtt_payloads mqtt_commands ha_discovery notify tz_rule)
+          sha256 mqtt_topics mqtt_payloads mqtt_commands ha_discovery notify tz_rule input_source soft_i2c)
 foreach(t IN LISTS TESTS)
   add_executable(test_${t} test_${t}.cpp test_main.cpp)
   target_include_directories(test_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

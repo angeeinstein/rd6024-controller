@@ -24,11 +24,27 @@ Reading the limits needs nothing; changing them needs the admin PIN.
 
 **Change PIN** (after unlocking) sets a new admin PIN of 4 to 12 digits; other open admin sessions end. The admin session ends after 10 minutes, or with **Lock**.
 
-## Input power budget
+## Input power
 
-The supply is meant to be fed through a step-up converter from a source with a limited power, such as a USB-C charger. If the output asked for more than that source can deliver, the source would shut down, and the supply and the controller with it. So V set × I set must stay below what is **available at the output**: the source's power after the converter's and the supply's losses.
+The supply can be fed from a source with limited power, such as a USB-C charger with a step-up converter behind it. If the output asked for more than that source can deliver, the source would shut down, and the supply and the controller with it. The controller therefore keeps V set × I set below what is **available at the output**.
 
-The card shows the source, its power and what is available. **This firmware does not set an input budget yet** (the setting for a source's power, and a USB-C PD input that reports the charger's power, come later): the card says *No input budget*, and the power limit in force is the limit. The Control screen shows the same as *Available*.
+| Source | Use it when |
+|---|---|
+| **Strong enough for the supply** | The source can deliver everything the supply can. Only the limits above apply. This is the setting at first. |
+| **Limited, set by hand** | You know the power of the source: type it in. |
+| **USB-C, read from its chip** | A USB-C power delivery chip (HUSB238, STUSB4500 or AP33772S) is wired to the controller: data to pin 8, clock to pin 9. The controller reads what the charger agreed to deliver. It has not been tried on real hardware yet. |
+
+**Usable at the output** is the share of the source's power that may be used. 75 % covers the losses of the converter (about 8 %) and of the supply (about 10 %), and a reserve of 10 %. Raise it only when you have measured less loss.
+
+With the USB-C chip:
+
+* A lower offer counts at once. Setpoints above it are lowered, and a charge or a program that no longer fits stops.
+* A higher offer counts after 2 seconds.
+* When the chip does not answer for 3 seconds, or no charger is connected to it, 15 W are assumed (or the last value, if that was less).
+
+The controller only reads the chip and never asks the charger for another voltage: which voltage your converter can take is set on the USB-C board.
+
+The **Control** screen shows the same as *Available*. Changing the source needs the admin PIN.
 
 ## Related
 

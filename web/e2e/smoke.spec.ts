@@ -451,6 +451,39 @@ test('limits need the admin PIN', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test('the input source: by hand, then the USB-C chip, and back to none', async ({ page }) => {
+  const errors = watchErrors(page, []);
+  await resetDevice(page);
+  await post(page, '/api/admin/unlock', { pin: '1234' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/settings/limits');
+  const card = page.getByTestId('input-power');
+  await expect(card.getByTestId('input-now')).toHaveText('100.0 W (set by hand)');
+  await expect(card.getByTestId('input-save')).toBeDisabled();
+  await card.getByTestId('input-w').fill('0');
+  await card.getByTestId('input-save').click();
+  await expect(page.locator('.toast').filter({ hasText: 'from 1 to 5000 W' })).toBeVisible();
+  await card.getByTestId('input-w').fill('65');
+  await card.getByTestId('input-pct').fill('75');
+  await card.getByTestId('input-save').click();
+  await expect(card.getByTestId('input-avail')).toHaveText('48.7 W');
+  await card.getByTestId('input-source').selectOption('usb_pd');
+  await expect(card.getByTestId('input-w')).toHaveCount(0);
+  await card.getByTestId('input-save').click();
+  await expect(card.getByTestId('input-now')).toHaveText('65.0 W (USB-C PD 20 V 3.25 A)');
+  await expect(card.getByText('HUSB238', { exact: true })).toBeVisible();
+  await card.getByTestId('input-source').selectOption('none');
+  await card.getByTestId('input-save').click();
+  await expect(card.getByText('The power limit of 1440 W applies.')).toBeVisible();
+  // as it was, for the other tests
+  await card.getByTestId('input-source').selectOption('manual');
+  await card.getByTestId('input-w').fill('100');
+  await card.getByTestId('input-pct').fill('100');
+  await card.getByTestId('input-save').click();
+  await expect(card.getByTestId('input-now')).toHaveText('100.0 W (set by hand)');
+  expect(errors).toEqual([]);
+});
+
 test('an upload while the output is on is refused at once, before the file is sent', async ({ page }) => {
   const errors = watchErrors(page, [409]);
   await resetDevice(page);

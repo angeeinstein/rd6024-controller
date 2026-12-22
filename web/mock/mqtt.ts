@@ -310,6 +310,7 @@ export const KNOWN_EVENTS: [string, EventLevel, boolean, string][] = [
   ['write_failed', W, false, 'Write to the supply failed'],
   ['front_panel_change', W, false, 'Changed at the front panel'],
   ['limits_changed', I, false, 'Limits changed'],
+  ['input_power', W, false, 'Input power changed'],
   ['local_on', I, false, 'Local mode on'],
   ['local_off', I, false, 'Local mode off'],
   ['sim_on', I, false, 'Simulator on'],

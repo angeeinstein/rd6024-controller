@@ -4,13 +4,14 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import type { LimitsInfo } from '../../api/types';
-import { fmt, fmtU } from '../../lib/format';
+import { fmtU } from '../../lib/format';
 import { useLoad } from '../../lib/hooks';
 import { useApp } from '../../store/app';
-import { Card, LoadState, Row } from '../../ui/Card';
+import { Card, LoadState } from '../../ui/Card';
 import { adminAction, lockAdmin, unlockAdmin } from '../../ui/dialogs';
 import { openChangePin, usePinRequired } from '../../ui/security';
 import { toast } from '../../ui/overlay-store';
+import { InputPowerCard } from './InputPowerCard';
 
 type K = 'v_max' | 'i_max' | 'p_max';
 const FIELDS: { k: K; label: string; unit: string; dig: number }[] = [
@@ -32,9 +33,11 @@ export default function LimitsPage() {
   const pinOn = usePinRequired();
   const [edit, setEdit] = useState<Edit | null>(null);
   const initial = (d: LimitsInfo): Edit => ({ v_max: userOf(d, 'v_max'), i_max: userOf(d, 'i_max'), p_max: userOf(d, 'p_max') });
+  // Only changed limits reset the fields, not every reload (the input power card saves too).
+  const stored = data ? FIELDS.map((f) => userOf(data, f.k)).join('|') : null;
   useEffect(() => {
     if (data) setEdit(initial(data));
-  }, [data]);
+  }, [stored]);
   const changed = !!data && !!edit && FIELDS.some((f) => edit[f.k].trim() !== userOf(data, f.k));
   const bad = (d: LimitsInfo, k: K) => {
     const t = edit?.[k].trim() ?? '';
@@ -62,7 +65,6 @@ export default function LimitsPage() {
       'Changing the limits needs the admin PIN.',
     );
   };
-  const budget = data?.budget ?? null;
   return (
     <>
       <Card
@@ -148,23 +150,7 @@ export default function LimitsPage() {
           </>
         ) : null}
       </Card>
-      {data ? (
-        <Card title="Input power budget" sub="what the input source can deliver">
-          {budget ? (
-            <>
-              <Row k="Source">{budget.source === 'usb_pd' ? 'USB-C power delivery' : 'set by hand'}</Row>
-              <Row k="Source power">{fmtU(budget.source_w, 'W', 0)}</Row>
-              <Row k="Available at the output" title="After the step-up converter's and the supply's losses; V set × I set must stay below it">
-                {fmtU(budget.available_w, 'W', 1)}
-                {budget.text && budget.source !== 'manual' ? ` (${budget.text})` : ''}
-              </Row>
-            </>
-          ) : (
-            <p className="muted">No input budget: the supply’s power ({fmt(data.p_max, 0)} W in force) is the limit.</p>
-          )}
-          <p className="muted small">V set × I set must stay below the available power, so the input source never shuts down.</p>
-        </Card>
-      ) : null}
+      {data?.input ? <InputPowerCard data={data} input={data.input} reload={reload} /> : null}
     </>
   );
 }

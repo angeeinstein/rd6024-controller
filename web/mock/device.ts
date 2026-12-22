@@ -204,8 +204,18 @@ export class MockDevice {
     const r = MODEL_RATINGS[this.model] ?? MODEL_RATINGS.RD6024;
     return { v_max: Math.min(this.userLimits.v_max ?? r.v, r.v), i_max: Math.min(this.userLimits.i_max ?? r.i, r.i), p_max: Math.min(this.userLimits.p_max ?? r.p, r.p) };
   }
-  /** a manual 100 W input budget, so refusals by the budget can be tried */
-  budgetW: number | null = 100;
+  /** a source of 100 W set by hand, so refusals by the budget can be tried */
+  inputSource: { source: 'none' | 'manual' | 'usb_pd'; source_w: number | null; usable_pct: number } = { source: 'manual', source_w: 100, usable_pct: 100 };
+  /** what the USB-C chip of the mock agreed on */
+  pdContract = { v: 20, i: 3.25 };
+  get budgetW(): number | null {
+    const w = this.sourceW();
+    return w === null ? null : Math.floor((w * this.inputSource.usable_pct) / 10 + 1e-6) / 10;
+  }
+  private sourceW(): number | null {
+    const c = this.inputSource;
+    return c.source === 'none' ? null : c.source === 'manual' ? c.source_w : this.pdContract.v * this.pdContract.i;
+  }
   /** the controller's clock is not set until NTP or the browser (POST /api/time) sets it */
   clockSet = false;
   /** the controller's time zone (PUT /api/supply/clock), and whether it sets the supply's clock */
@@ -1850,7 +1860,7 @@ export class MockDevice {
                 : null,
             },
           },
-          version: 1, limits: this.limits, presets: this.presets.map((p) => ({ n: p.n, name: p.name })), wifi: this.wifiSaved.map((n) => ({ ssid: n.ssid, enterprise: n.enterprise })), budget: this.budgetW });
+          version: 1, limits: this.limits, presets: this.presets.map((p) => ({ n: p.n, name: p.name })), wifi: this.wifiSaved.map((n) => ({ ssid: n.ssid, enterprise: n.enterprise })), input: { ...this.inputSource } });
       case 'PUT /api/config':
         if (!admin) return needAdmin();
         if (!b || typeof b !== 'object' || (b as { version?: unknown }).version !== 1) return err(422, 'This is not a configuration backup of this controller.');
@@ -2145,15 +2155,36 @@ export class MockDevice {
   }
 
   private budget(): SupplyState['budget'] {
-    return this.budgetW === null ? null : { source: 'manual', source_w: this.budgetW, available_w: this.budgetW, text: 'set by hand' };
+    const c = this.inputSource;
+    if (c.source === 'none') return null;
+    const text = c.source === 'manual' ? 'set by hand' : `USB-C PD ${num(this.pdContract.v)} V ${num(this.pdContract.i)} A`;
+    return { source: c.source, source_w: this.sourceW(), available_w: this.budgetW, text };
   }
 
   private limitsInfo(): LimitsInfo {
     const r = MODEL_RATINGS[this.model] ?? MODEL_RATINGS.RD6024;
-    return { ...this.limits, hardware: { v_max: r.v, i_max: r.i, p_max: r.p }, user: { ...this.userLimits }, budget: this.budget() };
+    return { ...this.limits, hardware: { v_max: r.v, i_max: r.i, p_max: r.p }, user: { ...this.userLimits }, budget: this.budget(), input: { ...this.inputSource, chip: this.inputSource.source === 'usb_pd' ? 'HUSB238' : null } };
+  }
+
+  /** PUT /api/limits {"input": ...}: the source, then setpoints above its power come down. */
+  private putInput(x: unknown): MockResponse {
+    if (typeof x !== 'object' || x === null || Array.isArray(x)) return err(422, '"input" must be an object with source, source_w and usable_pct.');
+    const next = { ...this.inputSource, ...(x as Partial<MockDevice['inputSource']>) };
+    if (!['none', 'manual', 'usb_pd'].includes(next.source)) return err(422, 'The input source is "none", "manual" or "usb_pd".');
+    if (next.source === 'manual' && !(typeof next.source_w === 'number' && next.source_w >= 1 && next.source_w <= 5000)) return err(422, 'The power of the source must be from 1.0 to 5000.0 W.');
+    if (!(typeof next.usable_pct === 'number' && next.usable_pct >= 10 && next.usable_pct <= 100)) return err(422, 'The usable share must be from 10.0 to 100.0 %.');
+    this.inputSource = { source: next.source, source_w: next.source_w, usable_pct: next.usable_pct };
+    const b = this.budget();
+    if (b && this.budgetW !== null && this.out.v_set > 0 && this.out.v_set * this.out.i_set > this.budgetW + 1e-9) {
+      this.out.i_set = Math.floor((this.budgetW / this.out.v_set) * 100) / 100;
+      this.event('warning', 'setpoint_lowered', 'Setpoints above the input power were lowered.');
+    }
+    this.event('info', 'input_power', b ? `Input power: ${num(b.source_w ?? 0)} W (${b.text}), ${num(b.available_w ?? 0)} W usable at the output.` : 'Input power: no source is set any more; only the limits apply.');
+    return ok(this.limitsInfo());
   }
 
   private putLimits(b: Record<string, unknown>): MockResponse {
+    if (b.input !== undefined && b.v_max === undefined && b.i_max === undefined && b.p_max === undefined) return this.putInput(b.input);
     const hw = this.limitsInfo().hardware;
     const user = { ...this.userLimits };
     for (const k of ['v_max', 'i_max', 'p_max'] as const) {

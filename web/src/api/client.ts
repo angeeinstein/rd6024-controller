@@ -20,6 +20,7 @@ import type {
   MqttConfig,
   Notify,
   NotifyConfig,
+  InputSettings,
   LimitsInfo,
   NetworkAdd,
   OtaCheck,
@@ -179,7 +180,7 @@ export const api = {
   clockSync: () => post<unknown>('/api/supply/clock/sync'),
 
   limits: () => get<LimitsInfo>('/api/limits'),
-  limitsWrite: (l: { v_max?: number | null; i_max?: number | null; p_max?: number | null }) => put<LimitsInfo | null>('/api/limits', l),
+  limitsWrite: (l: { v_max?: number | null; i_max?: number | null; p_max?: number | null; input?: Partial<InputSettings> }) => put<LimitsInfo | null>('/api/limits', l),
   adminUnlock: (pin: string) => post<AdminUnlock>('/api/admin/unlock', { pin }),
   adminLock: () => post<unknown>('/api/admin/lock'),
   adminPin: (oldPin: string, newPin: string) => post<unknown>('/api/admin/pin', { old: oldPin, new: newPin }),

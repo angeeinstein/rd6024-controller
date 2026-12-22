@@ -110,6 +110,20 @@ describe('mock device', () => {
     expect(d.state().budget).toEqual({ source: 'manual', source_w: 100, available_w: 100, text: 'set by hand' });
   });
 
+  it('takes the input source, lowers the setpoints to it and refuses what is not possible', () => {
+    const { d, call } = device();
+    expect(call('PUT', '/api/limits', { input: { source: 'none' } }).status).toBe(401);
+    const c = String(call('POST', '/api/admin/unlock', { pin: '1234' }).headers?.['Set-Cookie']).split(';')[0];
+    call('POST', '/api/output', { v_set: 20, i_set: 4 });
+    expect(call('PUT', '/api/limits', { input: { source: 'usb_pd', usable_pct: 75 } }, c).status).toBe(200);
+    expect(d.state().budget).toEqual({ source: 'usb_pd', source_w: 65, available_w: 48.7, text: 'USB-C PD 20 V 3.25 A' });
+    expect(d.state().out.i_set).toBe(2.43);
+    expect(call('PUT', '/api/limits', { input: { source: 'usb' } }, c).status).toBe(422);
+    expect(call('PUT', '/api/limits', { input: { source: 'manual', source_w: 0 } }, c).status).toBe(422);
+    expect(call('PUT', '/api/limits', { input: { source: 'none' } }, c).status).toBe(200);
+    expect(d.state().budget).toBeNull();
+  });
+
   it('sets OVP/OCP within the rules and refuses with a sentence', () => {
     const { d, call } = device();
     expect(call('PUT', '/api/protection', { ovp: 30, ocp: 10 }).status).toBe(200);

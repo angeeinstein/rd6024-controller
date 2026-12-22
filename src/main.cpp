@@ -27,6 +27,7 @@
 #include "app/button.h"
 #include "app/charge_store.h"
 #include "app/device_id.h"
+#include "app/expansions/input_power.h"
 #include "app/fs.h"
 #include "app/health.h"
 #include "app/instruments.h"
@@ -151,6 +152,7 @@ extern "C" void app_main(void) {
         printf("main: supply not set up -- continuing without it\n");
     }
     ota_set_blocker(psu_service_owns_output_engine);
+    input_power_update(); // the USB-C chip, only when it is chosen as the input source
     health_mark("psu");
 
     // 5b. The recorder task: recordings and the long history (a recording left running goes on).
