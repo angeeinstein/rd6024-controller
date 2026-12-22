@@ -14,6 +14,7 @@ import { onDeviceEvent, useApp } from '../../store/app';
 import { navigate } from '../../store/route';
 import { Card, LoadState, Toggle } from '../../ui/Card';
 import { confirmDialog, lockAdmin, unlockAdmin } from '../../ui/dialogs';
+import { usePinRequired } from '../../ui/security';
 import { toast } from '../../ui/overlay-store';
 import './mqtt.css';
 
@@ -38,6 +39,7 @@ type Where = 'enabled' | 'broker' | 'topics' | 'ha' | 'commands';
 export default function MqttPage() {
   const { data, error, loading, reload, setData } = useLoad(() => api.mqtt().then((r) => r.mqtt));
   const admin = useApp((s) => s.status?.admin ?? false);
+  const pinOn = usePinRequired();
   const [busy, setBusy] = useState<Where | null>(null);
   const [errs, setErrs] = useState<Partial<Record<Where, string>>>({});
   /** bumped after a save: the forms start again from what the controller has */
@@ -99,9 +101,11 @@ export default function MqttPage() {
         testId="mqtt"
         actions={
           admin ? (
-            <button className="btn sm" onClick={() => void lockAdmin()}>
-              Lock
-            </button>
+            pinOn ? (
+              <button className="btn sm" onClick={() => void lockAdmin()}>
+                Lock
+              </button>
+            ) : null
           ) : (
             <button className="btn sm" onClick={() => unlockAdmin(undefined, WHY)} data-testid="unlock">
               Unlock to change

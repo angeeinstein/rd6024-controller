@@ -9,7 +9,7 @@ import { useLoad } from '../../lib/hooks';
 import { useApp } from '../../store/app';
 import { Card, LoadState, Row } from '../../ui/Card';
 import { adminAction, lockAdmin, unlockAdmin } from '../../ui/dialogs';
-import { openChangePin } from '../../ui/security';
+import { openChangePin, usePinRequired } from '../../ui/security';
 import { toast } from '../../ui/overlay-store';
 
 type K = 'v_max' | 'i_max' | 'p_max';
@@ -29,6 +29,7 @@ function userOf(d: LimitsInfo, k: K): string {
 export default function LimitsPage() {
   const { data, error, loading, reload } = useLoad(() => api.limits());
   const admin = useApp((s) => s.status?.admin ?? false);
+  const pinOn = usePinRequired();
   const [edit, setEdit] = useState<Edit | null>(null);
   const initial = (d: LimitsInfo): Edit => ({ v_max: userOf(d, 'v_max'), i_max: userOf(d, 'i_max'), p_max: userOf(d, 'p_max') });
   useEffect(() => {
@@ -70,14 +71,16 @@ export default function LimitsPage() {
         testId="limits"
         actions={
           admin ? (
-            <>
-              <button className="btn sm" onClick={openChangePin}>
-                Change PIN
-              </button>
-              <button className="btn sm" onClick={() => void lockAdmin()}>
-                Lock
-              </button>
-            </>
+            pinOn ? (
+              <>
+                <button className="btn sm" onClick={openChangePin}>
+                  Change PIN
+                </button>
+                <button className="btn sm" onClick={() => void lockAdmin()}>
+                  Lock
+                </button>
+              </>
+            ) : null
           ) : (
             <button className="btn sm" onClick={() => unlockAdmin()} data-testid="unlock">
               Unlock to change

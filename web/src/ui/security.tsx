@@ -15,6 +15,12 @@ export function useSecurity(): Security | null {
   return useApp((s) => s.status?.security ?? null);
 }
 
+/** False while the admin PIN is switched off (D17): then there is nothing to lock or unlock. An older
+    firmware without the switch always asks for the PIN. */
+export function usePinRequired(): boolean {
+  return useApp((s) => s.status?.security?.pin_required !== false);
+}
+
 export function defaultsInUse(sec: Security | null): number {
   return sec ? Number(sec.default_pin) + Number(sec.default_ap_password) : 0;
 }
