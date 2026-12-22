@@ -6,6 +6,10 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+### Changed
+- The web interface has its own logo, also as the icon of the browser tab: the front of a bench supply
+  with its display and two terminals. The *Control* tab has a gauge as its icon.
+
 ## [0.1.3] - 2026-12-22
 
 ### Added

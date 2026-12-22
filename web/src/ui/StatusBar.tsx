@@ -70,9 +70,13 @@ export function StatusBar() {
   return (
     <div className="sbar" data-testid="statusbar">
       <span className="brand">
-        <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
+        {/* the front of a bench supply: display and two terminals; the tab icon in index.html is the same */}
+        <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
           <rect width="32" height="32" rx="7" fill="var(--brand-bg)" />
-          <path d="M5 21h5l3-10 4 14 3-9 2 5h5" fill="none" stroke="var(--accent)" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+          <rect x="4.7" y="5.2" width="22.6" height="14" rx="2.8" fill="none" stroke="#58a6ff" strokeWidth="2.4" />
+          <path d="M17.2 7.4l-4.8 5.5h3.4l-1.1 4.2 4.9-5.5h-3.5z" fill="#f2cc60" />
+          <circle cx="10.8" cy="25" r="2.8" fill="#ff7b72" />
+          <circle cx="21.2" cy="25" r="2.8" fill="#e8eef6" />
         </svg>
         <span className="brand-text">{model}</span>
       </span>
