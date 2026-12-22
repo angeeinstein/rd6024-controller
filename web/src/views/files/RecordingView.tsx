@@ -11,7 +11,7 @@ import { fmtLocal } from '../../lib/format';
 import { Icon } from '../../lib/icons';
 import { channelInfo, dataToPoints, END_TEXT, fmtLength, lengthOf, sizeOf, gapText, SOURCE_TEXT, stepText } from '../../lib/recording';
 import { StaticStore } from '../../store/series';
-import { useTheme } from '../../store/theme';
+import { usePalette } from '../../store/theme';
 import { Card, Row } from '../../ui/Card';
 
 const LEVEL_COLOR = { info: '--accent', warning: '--warn', alarm: '--bad' } as const;
@@ -108,7 +108,7 @@ export function RecordingView({ r, onRename, onDelete, onExport }: { r: Recordin
   const [on, setOn] = useState(() => r.channels.slice(0, 2).map((c) => c.name));
   const [marks, setMarks] = useState<RecMarker[]>([]);
   const [zoomed, setZoomed] = useState(false);
-  const theme = useTheme((s) => s.resolved);
+  const palette = usePalette();
   const series = (keys: string[]): SeriesView[] =>
     r.channels
       .filter((c) => keys.includes(c.name))
@@ -153,7 +153,7 @@ export function RecordingView({ r, onRename, onDelete, onExport }: { r: Recordin
   useEffect(() => {
     const id = requestAnimationFrame(() => chart.current?.readColors());
     return () => cancelAnimationFrame(id);
-  }, [theme]);
+  }, [palette]);
 
   // a running recording grows: what is shown is fetched again, the whole time line only while
   // all of it is shown (a zoomed view keeps its detail), once more after it stopped
@@ -217,7 +217,7 @@ export function RecordingView({ r, onRename, onDelete, onExport }: { r: Recordin
           <button className="iconbtn" aria-label="Rename" onClick={onRename}>
             <Icon name="edit" />
           </button>
-          <button className="iconbtn" aria-label="Delete" onClick={onDelete} disabled={running}>
+          <button className="iconbtn del" aria-label="Delete" title="Delete" onClick={onDelete} disabled={running}>
             <Icon name="trash" />
           </button>
         </>

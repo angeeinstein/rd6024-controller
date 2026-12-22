@@ -6,7 +6,7 @@ The Battery screen charges batteries with a **profile** per chemistry: you keep 
 
 * **Batteries:** your library (at most 32). Tap a battery to see it. **Add** makes a new one.
 * **Profile not available** (yellow, next to a battery): its profile is no longer built into this firmware, e.g. after an update removed or renamed it. The battery and its history stay, but it cannot be checked or charged until you tap **Edit** and choose another profile.
-* **The chosen battery:** its profile, cells in series (with the nominal voltage), capacity, charge current, BMS and probe, your notes and when it was added. **Charge…** starts the charge flow (one charge at a time: *Another battery is charging* otherwise); **Edit** and the bin (delete) are blocked while it charges. Deleting a battery deletes its charge history too, after a question.
+* **The chosen battery:** its profile, cells in series (with the nominal voltage), capacity, charge current, BMS and probe, your notes and when it was added. **Charge** starts the charge flow (one charge at a time: *Another battery is charging* otherwise); **Edit** and the bin (delete) are blocked while it charges. Deleting a battery deletes its charge history too, after a question.
 * **Charge history:** the last 50 charges of this battery, newest first: start, result, duration, Ah and Wh charged, the voltage at the start and the end, the state of charge at the start and the internal resistance (IR). Tap a row for all its values (also the charge current, the final voltage and the highest probe temperature) and the controller's sentence. A rising IR over the months shows the battery ageing.
 * **Profile:** the profile's values per cell and for this battery (cells × volts, C-rate × capacity), its method, its notes and its sources. Values the profile's notes mark as to verify carry a yellow **to verify** mark (found from the words of the notes, so read the full text under the table, headed “Values the profile's notes mark as to verify”). Check those against your battery's datasheet.
 * **The running charge** (on top while one runs): see below.
@@ -19,7 +19,7 @@ The Battery screen charges batteries with a **profile** per chemistry: you keep 
 | Profile | The chemistry and its charge voltage, grouped by family. If unsure, read the cell's datasheet: “4.2 V” is Li-ion NMC/LCO, “3.6 V” or “3.65 V” is LiFePO4, a 12 V car battery is lead-acid. |
 | Cells in series | 1 to 64. A “4S” pack has 4. A 12 V lead-acid battery has 6. |
 | Capacity | In Ah, from 0.001 to 10000. For a supercapacitor: farads of one cell × rated volts per cell ÷ 3600 (100 F × 2.7 V = 0.075 Ah). |
-| Charge current | **The profile's C-rate** (e.g. 0.5C: 2.5 A for 5 Ah), or **At most…** the battery's own maximum from its datasheet. The charge never goes above either. |
+| Charge current | **The profile's C-rate** (e.g. 0.5C: 2.5 A for 5 Ah), or **At most** the battery's own maximum from its datasheet. The charge never goes above either. |
 | BMS | Yes when a protection board or balancer watches every cell. Lithium, sodium and supercapacitor packs of more than one cell **need** one: the controller cannot see single cells and refuses them without. |
 | Temperature probe | Yes when the supply's probe is taped to the battery. Then the charge stops when the battery is too hot or too cold or heats up fast, lead-acid voltages follow the temperature, and nickel may charge faster than C/10. |
 | Notes | Optional, up to 200 bytes (the label shows how many are left). |
@@ -34,7 +34,7 @@ Under the fields, a summary shows what the profile makes of it, for example the 
 2. Switch the supply's output **off** and make sure nothing else charges or loads the battery.
 3. Connect the battery to the right terminal (next step) with the right polarity.
 
-Then tap **Charge…** and choose:
+Then tap **Charge** and choose:
 
 1. **Where the battery is connected.** There is no default; choose each time:
    * **Green battery terminal:** for batteries **without** a BMS. The supply measures the battery there, and its own cut-off ends the charge as a second stop.
@@ -67,11 +67,11 @@ Then tap **Charge…** and choose:
 | Greyed out | The values are not current: the connection or the supply link is down. Stop charge and STOP still work. |
 | **Ending, fetching the result…** | The controller reports that the charge is over, and the page is still asking for its result (done or stopped, and why). It tries again by itself; nothing needs to be done. |
 
-**Close** puts an ended charge away (also after reloading the page); **Charge again…** opens the charge dialog for the same battery. **Stop charge** ends the charge and switches the output off; switching the output off in any other way ends it too. **STOP** (red, top right) works as always: it ends the charge at once and also latches the output off until you release it. While a charge runs, the status bar shows **Charging** with the phase and the state of charge; tap it to come here.
+**Close** puts an ended charge away (also after reloading the page); **Charge again** opens the charge dialog for the same battery. **Stop charge** ends the charge and switches the output off; switching the output off in any other way ends it too. **STOP** (red, top right) works as always: it ends the charge at once and also latches the output off until you release it. While a charge runs, the status bar shows **Charging** with the phase and the state of charge; tap it to come here.
 
 ## When the battery list cannot be read
 
-If the controller's storage is not available, the screen says **The battery list cannot be read.** Your batteries and their histories cannot be shown or changed then, but a battery can still be charged: tap **Charge without the list…**, enter its values (as when adding a battery), tap **Next**, and go on as usual. These values are used for this one charge only: they are not saved, and the charge is not added to a history. Restarting the controller often brings the list back; **Try again** asks for it again.
+If the controller's storage is not available, the screen says **The battery list cannot be read.** Your batteries and their histories cannot be shown or changed then, but a battery can still be charged: tap **Charge without the list**, enter its values (as when adding a battery), tap **Next**, and go on as usual. These values are used for this one charge only: they are not saved, and the charge is not added to a history. Restarting the controller often brings the list back; **Try again** asks for it again.
 
 ## Nickel batteries
 

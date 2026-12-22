@@ -390,7 +390,7 @@ function Editor({ initial, id, close }: { initial: Program; id: string | null; c
                       }}
                       data-testid="ed-step-remove"
                     >
-                      <Icon name="trash" />
+                      <Icon name="x" />
                     </button>
                   </div>
                   {probs.map((t) => (

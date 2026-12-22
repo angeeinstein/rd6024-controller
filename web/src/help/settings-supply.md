@@ -35,4 +35,4 @@ The voltage and current of a preset must be within your limits in force (Setting
 
 The **clock** of the supply follows the controller’s by itself (internet time, or this browser’s clock as a fallback); **Sync the supply’s clock now** sets it at once. Syncing needs the supply to answer and the controller’s clock to be set. The supply’s clock is set to UTC: the controller has no time zone setting yet.
 
-Related: [Control](help:control) (the presets as chips, OVP and OCP), [Settings: Limits](help:settings-limits).
+Related: [Control](help:control) (the presets as buttons, OVP and OCP), [Settings: Limits](help:settings-limits).

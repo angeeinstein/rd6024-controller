@@ -6,6 +6,27 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
+### Added
+- The colours of voltage, current, power and temperature can be chosen (Settings › Appearance): three
+  ready-made sets, one of them colour-blind friendly, or a colour of your own for each, with a hint
+  when it is hard to read. The dark and the light theme keep their own. Stored in the browser.
+
+### Changed
+- One look for the whole web interface (PLAN D20): panels without coloured edges, notes with an icon on
+  a soft tint, a quiet tint for what is chosen, and red only as an outline, except for STOP.
+- The output has a button that says what a tap does (*Switch on*, *Switch off*), next to a lamp and a
+  line that says what the output does. After a tap it says *Switching on…* until the supply itself
+  reports the new state; *Output unknown* when the controller cannot tell.
+- The step of − and + is chosen with a selector that shows every step, instead of a button that
+  cycled through them. Over-voltage and over-current protection have only − value + (0.5 V and 0.1 A a
+  press; tap the number to type one).
+- Deleting a battery, a program or a recording is a red trash can, and always asks once: *Keep* or
+  *Delete*. Taking a step or a condition out of a program that is being edited is a cross.
+- The mode next to *Output* is written out: *Constant voltage*, *Constant current*.
+- Buttons no longer end in "…".
+
 ## [0.1.2] - 2026-12-22
 
 ### Added

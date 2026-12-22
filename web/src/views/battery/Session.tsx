@@ -157,7 +157,7 @@ export function SessionView({ charge: c, ending = false }: { charge: Charge; end
               </button>
               {b && p ? (
                 <button className="btn" onClick={() => openStartDialog(b, p)}>
-                  Charge again…
+                  Charge again
                 </button>
               ) : null}
             </>

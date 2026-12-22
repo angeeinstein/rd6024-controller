@@ -11,7 +11,7 @@ import { coverPath, fmtLength, fmtSize, gapText, lengthOf, sizeOf, SOURCE_TEXT, 
 import { isStale, selectRecording, useApp } from '../../store/app';
 import { loadRecordings, recordingChanged, useRecordings, viewRecording, watchRecordings } from '../../store/recording';
 import { Card } from '../../ui/Card';
-import { confirmDialog, promptText } from '../../ui/dialogs';
+import { deleteDialog, promptText } from '../../ui/dialogs';
 import { HelpButton } from '../../ui/HelpButton';
 import { toast } from '../../ui/overlay-store';
 import { fmtClock } from '../../ui/StatusBar';
@@ -180,12 +180,11 @@ function rename(r: Recording): void {
 }
 
 function remove(r: Recording): void {
-  confirmDialog(
+  deleteDialog(
     `Delete “${r.name}”?`,
     <p>
       The recording ({lengthOf(r.duration_s)}, {sizeOf(r.bytes)}) and its markers are deleted from the controller. This cannot be undone; download its CSV first if you still need it.
     </p>,
-    'Delete',
     () =>
       void api.recordingDelete(r.id).then(
         () => {
@@ -195,7 +194,6 @@ function remove(r: Recording): void {
         },
         (e: unknown) => toast(errorMessage(e), 'err'),
       ),
-    true,
   );
 }
 
@@ -227,7 +225,7 @@ function RecRow({ r }: { r: Recording }) {
         <button className="iconbtn" aria-label={`Rename ${r.name}`} onClick={() => rename(r)} data-testid="rec-rename">
           <Icon name="edit" />
         </button>
-        <button className="iconbtn" aria-label={`Delete ${r.name}`} onClick={() => remove(r)} disabled={running} title={running ? 'Stop the recording first.' : undefined} data-testid="rec-delete">
+        <button className="iconbtn del" aria-label={`Delete ${r.name}`} onClick={() => remove(r)} disabled={running} title={running ? 'Stop the recording first.' : 'Delete'} data-testid="rec-delete">
           <Icon name="trash" />
         </button>
       </span>

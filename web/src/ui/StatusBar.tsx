@@ -367,7 +367,7 @@ function QuickMenu() {
           </button>
           {pinOff ? null : (
             <button role="menuitem" onClick={item(() => (admin ? void lockAdmin() : unlockAdmin()))}>
-              <Icon name={admin ? 'lock' : 'unlock'} /> {admin ? 'Lock admin' : 'Unlock admin…'}
+              <Icon name={admin ? 'lock' : 'unlock'} /> {admin ? 'Lock admin' : 'Unlock admin'}
             </button>
           )}
           <button role="menuitem" onClick={item(() => setTheme(theme === 'dark' ? 'light' : 'dark'))}>

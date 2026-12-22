@@ -503,7 +503,7 @@ function BackupCard() {
           Download backup
         </button>
         <button className="btn" onClick={() => input.current?.click()}>
-          Restore from a file…
+          Restore from a file
         </button>
         <span className="sp" />
         <button className="btn danger" onClick={reboot} data-testid="reboot">

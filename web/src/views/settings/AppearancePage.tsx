@@ -1,5 +1,7 @@
-/* Settings › Appearance: light or dark, for this browser only. */
-import { setTheme, useTheme, type ThemePref } from '../../store/theme';
+/* Settings › Appearance: light or dark, and the colours of the quantities, for this browser only. */
+import type { CSSProperties } from 'react';
+import { COLOR_KEYS, COLOR_NAME, COLOR_SETS, readable, setOf, STANDARD, type ColorKey } from '../../lib/colors';
+import { applyColorSet, setColor, setTheme, useTheme, type ThemePref } from '../../store/theme';
 import { Card } from '../../ui/Card';
 
 const CHOICES: { v: ThemePref; label: string; what: string }[] = [
@@ -8,29 +10,86 @@ const CHOICES: { v: ThemePref; label: string; what: string }[] = [
   { v: 'light', label: 'Light', what: 'Easier to read on a bright bench or in sunlight.' },
 ];
 
+const SAMPLE: Record<ColorKey, [string, string]> = { v: ['12.00', 'V'], i: ['1.50', 'A'], p: ['18.00', 'W'], t: ['25', '°C'] };
+
+function ColorsCard() {
+  const theme = useTheme((s) => s.resolved);
+  const colors = useTheme((s) => s.colors[s.resolved]);
+  const current = setOf(colors, theme);
+  const hard = COLOR_KEYS.filter((k) => !readable(colors[k], theme));
+  return (
+    <Card title="Colours of the quantities" help="settings-appearance" testId="colors">
+      <p>Used for the values, the sliders and the charts. The dark and the light theme each keep their own colours; you are changing the {theme} one now. A ready-made set changes both.</p>
+      <span className="label">Ready-made sets</span>
+      <div>
+        <div className="seg" role="group" aria-label="Ready-made colour sets" data-testid="color-sets">
+          {COLOR_SETS.map((s) => (
+            <button key={s.id} className={current === s ? 'on' : ''} aria-pressed={current === s} onClick={() => applyColorSet(s)} data-testid={`color-set-${s.id}`}>
+              {s.label}
+            </button>
+          ))}
+          {current ? null : (
+            <button className="on" aria-pressed="true" data-testid="color-set-own">
+              My own
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="colorrows">
+        {COLOR_KEYS.map((k) => (
+          <div className="colorrow" key={k} data-testid={`color-${k}`}>
+            <input type="color" value={colors[k]} aria-label={`Colour of ${COLOR_NAME[k].toLowerCase()}`} onChange={(e) => setColor(k, e.target.value)} />
+            <b>{COLOR_NAME[k]}</b>
+            <span className="sample num" style={{ color: `var(--c-${k})` }}>
+              {SAMPLE[k][0]} {SAMPLE[k][1]}
+            </span>
+            <span className={`mini${hard.includes(k) ? ' warn' : ''}`}>{hard.includes(k) ? 'hard to read' : 'easy to read'}</span>
+            <button className="btn sm" disabled={colors[k] === STANDARD[theme][k]} onClick={() => setColor(k, STANDARD[theme][k])} aria-label={`Reset the colour of ${COLOR_NAME[k].toLowerCase()}`}>
+              Reset
+            </button>
+          </div>
+        ))}
+      </div>
+      {hard.length ? (
+        <p className="note warn" data-testid="color-hard">
+          <b>Hard to read:</b> {hard.map((k) => COLOR_NAME[k]).join(', ')} on the {theme} background. The colour is used anyway; a {theme === 'dark' ? 'lighter' : 'darker'} one reads better.
+        </p>
+      ) : null}
+      <span className="label">Preview</span>
+      <div className="ro-grid" aria-hidden="true">
+        {(['v', 'i', 'p'] as const).map((k) => (
+          <div className="readout" key={k} style={{ '--q': `var(--c-${k})` } as CSSProperties}>
+            <span className="ro-label">{COLOR_NAME[k]}</span>
+            <span className="ro-value num">
+              {SAMPLE[k][0]}
+              <small>{SAMPLE[k][1]}</small>
+            </span>
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
 export default function AppearancePage() {
   const pref = useTheme((s) => s.pref);
   return (
-    <Card title="Appearance" help="settings-appearance" testId="appearance">
-      <p>The choice is stored in this browser only; other phones and computers keep their own.</p>
-      <div className="choices" role="radiogroup" aria-label="Theme">
-        {CHOICES.map((c) => (
-          <button key={c.v} role="radio" aria-checked={pref === c.v} className={`choice${pref === c.v ? ' on' : ''}`} onClick={() => setTheme(c.v)} data-testid={`theme-${c.v}`}>
-            <span className={`swatch ${c.v}`} aria-hidden="true" />
-            <span>
-              <b>{c.label}</b>
-              <small>{c.what}</small>
-            </span>
-          </button>
-        ))}
-      </div>
-      <div className="legend-colors">
-        <span className="label">Colours of the quantities</span>
-        <span style={{ color: 'var(--c-v)' }}>■ Voltage</span>
-        <span style={{ color: 'var(--c-i)' }}>■ Current</span>
-        <span style={{ color: 'var(--c-p)' }}>■ Power</span>
-        <span style={{ color: 'var(--c-t)' }}>■ Temperature</span>
-      </div>
-    </Card>
+    <>
+      <Card title="Appearance" help="settings-appearance" testId="appearance">
+        <p>What you choose on this page is stored in this browser only; other phones and computers keep their own.</p>
+        <div className="choices" role="radiogroup" aria-label="Theme">
+          {CHOICES.map((c) => (
+            <button key={c.v} role="radio" aria-checked={pref === c.v} className={`choice${pref === c.v ? ' on' : ''}`} onClick={() => setTheme(c.v)} data-testid={`theme-${c.v}`}>
+              <span className={`swatch ${c.v}`} aria-hidden="true" />
+              <span>
+                <b>{c.label}</b>
+                <small>{c.what}</small>
+              </span>
+            </button>
+          ))}
+        </div>
+      </Card>
+      <ColorsCard />
+    </>
   );
 }

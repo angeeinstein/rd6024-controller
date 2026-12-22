@@ -6,17 +6,21 @@
 }
 .automation .sect {
   margin: 6px 2px -4px;
-  font-size: 12px;
+  font-size: 15px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
 }
 .qgrid {
   display: grid;
   gap: 12px;
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  align-items: start;
+}
+/* the cards of a row are equally high: Check and Start line up at their foot */
+.qgrid > .card {
+  display: flex;
+  flex-direction: column;
+}
+.qgrid .checkstart {
+  margin-top: auto;
 }
 .fgrid {
   display: grid;
@@ -48,7 +52,7 @@
 }
 .dur-input select {
   width: auto;
-  min-width: 64px;
+  min-width: 76px;
 }
 .afield .dur-input .unit-input input {
   width: 100%;
@@ -150,10 +154,10 @@ details.again > summary {
   text-align: center;
 }
 .skind.k-repeat {
-  background: var(--accent2);
+  background: var(--sel);
 }
 .skind.k-measure {
-  background: color-mix(in srgb, var(--c-p) 30%, var(--panel3));
+  background: var(--ok-bg);
 }
 .skind.k-wait_until {
   background: color-mix(in srgb, var(--warn) 30%, var(--panel3));
@@ -228,7 +232,7 @@ details.again > summary {
   margin-top: 8px;
 }
 .socbar.pbar i {
-  background: linear-gradient(90deg, color-mix(in srgb, var(--c-p) 40%, transparent), var(--c-p));
+  background: linear-gradient(90deg, var(--accent2), var(--accent));
 }
 .socbar.tbar i {
   background: linear-gradient(90deg, var(--accent2), var(--accent));

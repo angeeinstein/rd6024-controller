@@ -1,50 +1,90 @@
 /* Light or dark: follows the system (prefers-color-scheme) unless chosen in Settings ›
-   Appearance; the choice is kept in this browser (localStorage). */
+   Appearance; and the colours of the quantities, chosen there too. Both are kept in this browser
+   (localStorage), not in the controller. */
 import { create } from 'zustand';
+import { COLOR_KEYS, parseColors, serializeColors, STANDARD, type ColorChoice, type ColorKey, type ColorSet, type ThemeName } from '../lib/colors';
 
 export type ThemePref = 'auto' | 'dark' | 'light';
 const KEY = 'rd6024.theme';
+const COLORS_KEY = 'rd6024.colors';
 
 function systemDark(): boolean {
   return typeof matchMedia === 'function' ? !matchMedia('(prefers-color-scheme: light)').matches : true;
 }
 
-function readPref(): ThemePref {
+function read(key: string): string | null {
   try {
-    const v = localStorage.getItem(KEY);
-    return v === 'dark' || v === 'light' ? v : 'auto';
+    return localStorage.getItem(key);
   } catch {
-    return 'auto';
+    return null;
   }
 }
 
-const resolve = (p: ThemePref): 'dark' | 'light' => (p === 'auto' ? (systemDark() ? 'dark' : 'light') : p);
+/** Stores the value; an empty one removes the key. */
+function write(key: string, value: string): void {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch {
+    /* private mode: the choice holds until the page is closed */
+  }
+}
+
+function readPref(): ThemePref {
+  const v = read(KEY);
+  return v === 'dark' || v === 'light' ? v : 'auto';
+}
+
+const resolve = (p: ThemePref): ThemeName => (p === 'auto' ? (systemDark() ? 'dark' : 'light') : p);
 
 interface ThemeStore {
   pref: ThemePref;
-  resolved: 'dark' | 'light';
+  resolved: ThemeName;
+  /** the colours of the quantities, per theme */
+  colors: ColorChoice;
 }
 
 export const useTheme = create<ThemeStore>(() => {
   const pref = readPref();
-  return { pref, resolved: resolve(pref) };
+  return { pref, resolved: resolve(pref), colors: parseColors(read(COLORS_KEY)) };
 });
 
+/** Changes whenever a drawn colour changes: a chart (canvas) reads its colours again then. */
+export const usePalette = (): string => useTheme((s) => `${s.resolved} ${COLOR_KEYS.map((k) => s.colors[s.resolved][k]).join(' ')}`);
+
 function apply(): void {
-  const r = useTheme.getState().resolved;
-  document.documentElement.dataset.theme = r;
+  const { resolved: r, colors } = useTheme.getState();
+  const root = document.documentElement;
+  root.dataset.theme = r;
+  for (const k of COLOR_KEYS) {
+    // a standard colour is left to the style sheet
+    if (colors[r][k] === STANDARD[r][k]) root.style.removeProperty(`--c-${k}`);
+    else root.style.setProperty(`--c-${k}`, colors[r][k]);
+  }
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', r === 'dark' ? '#0a0e16' : '#f6f8fa');
 }
 
 export function setTheme(pref: ThemePref): void {
-  try {
-    if (pref === 'auto') localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, pref);
-  } catch {
-    /* private mode: the choice holds until the page is closed */
-  }
+  write(KEY, pref === 'auto' ? '' : pref);
   useTheme.setState({ pref, resolved: resolve(pref) });
   apply();
+}
+
+function setColors(colors: ColorChoice): void {
+  write(COLORS_KEY, serializeColors(colors));
+  useTheme.setState({ colors });
+  apply();
+}
+
+/** One quantity's colour (#rrggbb) in the theme shown now. */
+export function setColor(k: ColorKey, color: string): void {
+  const { resolved: r, colors } = useTheme.getState();
+  setColors({ ...colors, [r]: { ...colors[r], [k]: color.toLowerCase() } });
+}
+
+/** A ready-made set, for both themes. */
+export function applyColorSet(s: ColorSet): void {
+  setColors({ dark: s.dark, light: s.light });
 }
 
 export function initTheme(): void {

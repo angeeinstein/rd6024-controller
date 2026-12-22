@@ -11,7 +11,7 @@ import { blankProgram, conditionText, copyOf, flatten, fmtSec, KIND_TEXT, MAX_SA
 import { selectRun, useApp } from '../../store/app';
 import { loadProgram, loadPrograms, programDeleted, programVersion, refreshProgram, selectProgram, useAutomation } from '../../store/automation';
 import { Card, Row } from '../../ui/Card';
-import { confirmDialog } from '../../ui/dialogs';
+import { deleteDialog } from '../../ui/dialogs';
 import { toast } from '../../ui/overlay-store';
 import { CheckStart } from './Check';
 import { openEditor } from './Editor';
@@ -139,10 +139,9 @@ export function ProgramDetail({ id }: { id: string }) {
   const running = runningId === id;
   const saved = programs?.filter((x) => !x.builtin).length ?? 0;
   const del = () =>
-    confirmDialog(
+    deleteDialog(
       `Delete “${info.name}”?`,
       <p>The program is deleted from the controller. This cannot be undone.</p>,
-      'Delete',
       () =>
         void api.programDelete(id).then(
           () => {
@@ -151,7 +150,6 @@ export function ProgramDetail({ id }: { id: string }) {
           },
           (e: unknown) => toast(errorMessage(e), 'err'),
         ),
-      true,
     );
   const canCopy = !!p && saved < MAX_SAVED && !storageDown;
   return (
@@ -171,7 +169,7 @@ export function ProgramDetail({ id }: { id: string }) {
             <Icon name="plus" /> {info.builtin ? 'Copy to edit' : 'Copy'}
           </button>
           {!info.builtin ? (
-            <button className="btn sm danger" onClick={del} disabled={running} data-testid="prog-delete">
+            <button className="iconbtn del" onClick={del} disabled={running} title={running ? 'It is running: stop it to delete it.' : 'Delete'} data-testid="prog-delete">
               <Icon name="trash" />
               <span className="sr-only">Delete</span>
             </button>

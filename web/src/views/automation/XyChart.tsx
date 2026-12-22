@@ -2,7 +2,7 @@
    that ended the run as a ring, nice axis steps with units, the nearest point's values under the
    pointer. Canvas, redrawn on size, data and theme changes only. */
 import { useEffect, useRef, useState } from 'react';
-import { useTheme } from '../../store/theme';
+import { usePalette } from '../../store/theme';
 
 export interface XyAxis {
   label: string;
@@ -40,7 +40,7 @@ const cssVar = (n: string) => getComputedStyle(document.documentElement).getProp
 
 export function XyChart({ points, x, y, testId }: { points: { x: number; y: number; stop: boolean }[]; x: XyAxis; y: XyAxis; testId?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const theme = useTheme((s) => s.resolved);
+  const palette = usePalette();
   const [size, setSize] = useState({ w: 300, h: 220 });
   const [hover, setHover] = useState<number | null>(null);
 
@@ -141,8 +141,8 @@ export function XyChart({ points, x, y, testId }: { points: { x: number; y: numb
         g.fill();
       }
     }
-    // the size, the data, the axes and the theme decide the picture
-  }, [points, size, hover, theme, x0, x1, y0, y1, x.color, x.label, x.unit, y.color, y.label, y.unit]);
+    // the size, the data, the axes and the colours decide the picture
+  }, [points, size, hover, palette, x0, x1, y0, y1, x.color, x.label, x.unit, y.color, y.label, y.unit]);
 
   const pick = (cx: number, cy: number) => {
     let best = -1;

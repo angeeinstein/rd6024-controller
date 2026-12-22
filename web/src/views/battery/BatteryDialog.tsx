@@ -111,7 +111,7 @@ function BatteryDialog({ b, once, close }: { b: Battery | null; once: boolean; c
       <label className="field">
         <span className="label">Profile (chemistry)</span>
         <select value={f.profile_id} onChange={(e) => set('profile_id', e.target.value)} data-testid="bat-profile" {...field('profile_id')}>
-          <option value="">Choose…</option>
+          <option value="">Choose a profile</option>
           {f.profile_id && profiles.length && !profiles.some((x) => x.id === f.profile_id) ? (
             <option value={f.profile_id} disabled>
               {f.profile_id} (not available)
@@ -149,7 +149,7 @@ function BatteryDialog({ b, once, close }: { b: Battery | null; once: boolean; c
           The profile’s C-rate
         </button>
         <button className={f.limit === 'own' ? 'on' : ''} aria-pressed={f.limit === 'own'} onClick={() => set('limit', 'own')} data-testid="bat-limit-own">
-          At most…
+          At most
         </button>
       </div>
       {f.limit === 'own' ? (
