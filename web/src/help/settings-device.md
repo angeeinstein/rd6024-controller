@@ -48,7 +48,7 @@ Reading never needs the PIN. More: [Getting started](help:overview).
 
 ## Configuration and restart
 
-**Download backup** saves the controller's settings as a JSON file, without any password or secret (and without the MQTT broker's CA certificate): your limits, the presets' names, the simulated supply, the baud rate, the instrument interfaces, MQTT and notifications, and the names of the saved Wi-Fi networks. The ntfy topic and the webhook address are in it only while admin is unlocked, because each is the key to your messages. Keep a backup before an update.
+**Download backup** saves the controller's settings as a JSON file, without any password or secret (and without the MQTT broker's CA certificate): your limits, the presets' names, the simulated supply, the baud rate, the instrument interfaces, MQTT and notifications, and the names of the saved Wi-Fi networks. The ntfy topic and the webhook address are in it only while admin is unlocked, because each is the key to your messages. *Offer pre-releases* is not in it, so a restore never switches it on. Keep a backup before an update.
 
 **Restore from a file…** puts them back (admin PIN; it asks first). It restores the limits, the presets' names, the baud rate and the simulated supply, then the interfaces, MQTT and notifications, and the *Also answer as rd6024.local* choice. It does **not** add Wi-Fi networks (the backup has no passwords), and passwords, tokens and secrets that are not in the file stay as they are on this controller. The output is not changed. If one part is refused, the restore stops there with the reason, and the parts before it are already restored.
 

@@ -56,7 +56,8 @@ and the next one contains it.
    <https://github.com/angeeinstein/rd6024-controller/releases> and upload it on the same page.
 4. Test it: it starts, joins the Wi-Fi, reads the supply, and whatever the version changed works.
 
-If it fails, leave it a pre-release and fix it in the next version. To go back, upload the file of the
+If it fails, leave it a pre-release and fix it in the next version. Until then, only devices with
+**Offer pre-releases** on are offered it. To go back, upload the file of the
 last good version the same way, or flash over USB.
 
 ## Make it a full release
@@ -93,7 +94,8 @@ Devices with an older version are offered it from then on. Nothing installs by i
   workflow** on `main`. The version is published as long as its tag does not exist.
 - **A full release turns out to be bad:** make it a pre-release again (tick **Set as a pre-release**).
   Devices are then offered the full release before it. Those that already installed the bad one keep
-  it until a higher version is released.
+  it until a higher version is released. Devices with *Offer pre-releases* on are still offered it, so
+  release the fix soon.
 - **Never reuse a version number:** a fix gets the next one.
 
 ## Troubleshooting: "Check for updates" finds nothing

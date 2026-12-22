@@ -628,7 +628,7 @@ rd6024-controller/
 - **Releases:**
   - Every pull request that changes the firmware raises `FIRMWARE_VERSION`; CI checks it.
   - After the merge CI publishes that version as a pre-release (`tools/release.py`), with its
-    CHANGELOG section as the notes. The device does not offer pre-releases.
+    CHANGELOG section as the notes. The device offers pre-releases only when that is switched on (D19).
   - The owner tests it on the board and turns it into a full release: the same file, no new build.
 - **First flash:** a full-flash image plus `flasher.pyw` (or esptool-js in the browser). After that
   only OTA.
@@ -740,6 +740,7 @@ changing the core.
 | D16 | 2026-12-20 | Recordings are stored in a compact binary format (fixed-size records with a CRC-16 each; per time step the minimum, maximum and mean), on the flash and later on the SD card alike; CSV is made on download (`/api/recordings/<id>/csv`) and by `tools/rec2csv.py` from the raw files. This replaces the CSV files on the card that section 9.2 first planned. | The flash has 1.8 MB: a value takes 4 bytes instead of about 8 as text, so a recording lasts about twice as long. A fixed record size lets the chart read any time range by arithmetic instead of scanning, and a torn write loses one record, which the CRC finds. One format and one reader for the flash and the card. The cost: a card file does not open in Excel without the export or the tool. |
 | D17 | 2026-12-22 | The admin PIN can be switched off under Settings › Device and firmware, and a new controller starts with it off. Switching it on always sets a new PIN (not 1234). A controller that already had a PIN of its own keeps asking for it after the update. Switching it off needs the PIN while it is on. | Owner: on a bench at home the PIN only gets in the way, for example when changing networks. Whoever can reach the controller can already switch the output, so the PIN guards little there; it is for shared networks, where it can be switched on. |
 | D18 | 2026-12-22 | CI builds and publishes the releases: a merge to `main` with a new `FIRMWARE_VERSION` becomes a GitHub pre-release once every check has passed. After a test on the board the owner makes it a full release, without a new build. The version has no "-beta" in it. This replaces "releases are built locally", taken over from VibraShock. | Owner. The repository is public, so the build minutes are free, and no build tools or GitHub login are needed to publish. Passing checks do not prove that a version runs on the board (the boot loop and the Wi-Fi crash of 2026-12-22 passed them), so the device is offered only what was tested there, and as exactly the file that was tested. |
+| D19 | 2026-12-22 | *Offer pre-releases* in the update settings, off by default: with it, the check and the install take the highest version, pre-release or not. The page names a pre-release as one, an install takes exactly the version shown, and the switch is not in the settings backup. | Owner: testing a version on the board should not need a download and an upload by hand. Off by default, because everyone else should get only tested versions (D18). |
 
 These move to `docs/decisions.md` with the first code.
 

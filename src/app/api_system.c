@@ -215,8 +215,7 @@ static esp_err_t handler_config_get(httpd_req_t *req) {
     } else {
         cJSON_AddNullToObject(o, "psu");
     }
-    cJSON *upd = cJSON_AddObjectToObject(o, "updates");
-    cJSON_AddBoolToObject(upd, "prereleases", ota_github_get_prereleases());
+    // Not in the backup: "Offer pre-releases". A restore must not switch it on.
     // The instrument interfaces, MQTT and the notifications, as their PUTs take them. No secrets:
     // the MQTT password and certificate, the ntfy token and the webhook secret are not in a backup.
     // The ntfy topic and the webhook address only in a backup taken with admin.
@@ -249,11 +248,7 @@ static esp_err_t handler_config_put(httpd_req_t *req) {
     const cJSON *psu = cJSON_GetObjectItemCaseSensitive(o, "psu");
     int status = 200;
     char err[200] = "";
-    const cJSON *pre = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(o, "updates"), "prereleases");
-    if (cJSON_IsBool(pre) && !ota_github_set_prereleases(cJSON_IsTrue(pre), err, sizeof(err))) {
-        status = 409;
-    }
-    if (status == 200 && cJSON_IsObject(psu)) {
+    if (cJSON_IsObject(psu)) {
         char *text = cJSON_PrintUnformatted(psu);
         if (text == NULL) {
             cJSON_Delete(o);
@@ -746,13 +741,24 @@ static esp_err_t handler_ota_install(httpd_req_t *req) {
     if (!http_require_admin(req)) {
         return ESP_OK;
     }
+    cJSON *o = http_read_json(req, HTTP_BODY_MAX);
+    if (o == NULL) {
+        return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
+    }
+    char version[32] = "";
+    const char *v = body_str(o, "version");
+    if (v != NULL && strlen(v) < sizeof(version)) {
+        snprintf(version, sizeof(version), "%s", v);
+    }
+    cJSON_Delete(o);
+    if (version[0] == '\0') {
+        return http_send_error(req, 422, "Say which version to install, as the check showed it: {\"version\": \"0.1.2\"}.");
+    }
     char err[96];
-    if (!ota_github_start_install(err, sizeof(err))) {
+    if (!ota_github_start_install(version, err, sizeof(err))) {
         return http_send_error(req, 409, err);
     }
-    psu_service_event(PSU_EV_INFO, "ota_started",
-                      ota_github_get_prereleases() ? "Installing the latest version from GitHub, pre-releases included."
-                                                   : "Installing the latest release from GitHub.");
+    psu_service_event(PSU_EV_INFO, "ota_started", "Installing an update from GitHub.");
     return http_send_json(req, 202, "{\"ok\":true}", 0);
 }
 
@@ -760,7 +766,7 @@ static esp_err_t handler_ota_status(httpd_req_t *req) {
     ota_status_t st;
     ota_get_status(&st);
     ota_github_phase_t phase;
-    char gh_err[96];
+    char gh_err[160];
     ota_github_get_status(&phase, gh_err, sizeof(gh_err));
 
     const char *state = "idle";
@@ -771,7 +777,7 @@ static esp_err_t handler_ota_status(httpd_req_t *req) {
         state = "done"; // before "downloading": the GitHub task is still alive until the reboot
     } else if (phase == OTA_GH_DOWNLOADING) {
         state = "downloading";
-    } else if (gh_err[0] != '\0') {
+    } else if (gh_err[160] != '\0') {
         state = "error";
         error = gh_err;
     } else if (st.state == OTA_ERROR) {

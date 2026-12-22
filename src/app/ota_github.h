@@ -43,9 +43,10 @@ bool ota_github_start_check(char *err, size_t err_len);
 // The last check result and its state (also the check an install did).
 void ota_github_get_check(ota_github_check_t *out, ota_github_check_state_t *state);
 
-// Starts check + download + install in the background; on success the device reboots. Progress:
+// Starts check + download + install of `version` (the `latest` of a check) in the background. If
+// GitHub offers another version by then, nothing is installed. On success the device reboots. Progress:
 // ota_get_status() for bytes, ota_github_get_status() for the phase and errors.
-bool ota_github_start_install(char *err, size_t err_len);
+bool ota_github_start_install(const char *version, char *err, size_t err_len);
 
 // Whether checks and installs also take pre-releases, which are published before they are tested
 // (NVS ota/prerelease, default off). Setting it forgets the last check, which was made with the

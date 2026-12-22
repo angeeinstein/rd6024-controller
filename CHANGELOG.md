@@ -12,7 +12,11 @@ section becomes the release notes. Changes that are not part of the firmware wai
 - *Offer pre-releases* (Settings › Device and firmware › Firmware update, off by default): with it,
   *Check for updates* also offers versions that are published but may not have been tested on a real
   supply yet, and says so. `PUT /api/ota/settings`; `GET /api/ota/check` reports `prerelease` and
-  `prereleases`; the setting is part of the configuration backup.
+  `prereleases`. The setting is not part of the configuration backup, so a restore never switches it on.
+
+### Changed
+- *Install* installs exactly the version the page showed. If GitHub offers another one by then, nothing
+  is installed and the page shows the new one. `POST /api/ota/install` now needs `{"version"}`.
 
 ## [0.1.1] - 2026-12-22
 

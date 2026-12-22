@@ -39,7 +39,7 @@ typedef enum { JOB_CHECK, JOB_INSTALL } job_t;
 
 static volatile bool s_busy = false;
 static volatile ota_github_phase_t s_phase = OTA_GH_IDLE;
-static char s_err[96] = "";
+static char s_err[160] = "";
 static job_t s_job;
 
 // The last check, for GET /api/ota/check. Written by the OTA task, read by httpd: copied under a
@@ -376,6 +376,10 @@ static int download_once(const char *url, char *err, size_t err_len) {
 
 // --- task ------------------------------------------------------------------------------------------
 
+// The version the user chose to install: with releases published automatically, a newer one can
+// appear between the check on the page and the click.
+static char s_want[sizeof(((ota_github_check_t *)0)->latest)];
+
 static void ota_task(void *arg) {
     (void)arg;
     static ota_github_check_t r; // ~800 bytes: kept off the task stack
@@ -393,10 +397,12 @@ static void ota_task(void *arg) {
         return;
     }
 
-    char err[96] = "";
+    char err[160] = "";
     int result = -1;
     if (!r.ok) {
         snprintf(err, sizeof(err), "%s", r.error);
+    } else if (strcmp(r.latest, s_want) != 0) {
+        snprintf(err, sizeof(err), "GitHub now offers version %s instead of %s. Nothing was installed.", r.latest, s_want);
     } else if (!r.newer) {
         snprintf(err, sizeof(err), "Version %s is already the latest.", r.current);
     } else if (r.asset_url[0] == '\0') {
@@ -485,7 +491,11 @@ bool ota_github_set_prereleases(bool on, char *err, size_t err_len) {
     return true;
 }
 
-bool ota_github_start_install(char *err, size_t err_len) {
+bool ota_github_start_install(const char *version, char *err, size_t err_len) {
+    if (s_busy || ota_busy()) { // s_want belongs to the running job; start() words the refusal
+        return start(JOB_INSTALL, err, err_len);
+    }
+    snprintf(s_want, sizeof(s_want), "%s", version);
     return start(JOB_INSTALL, err, err_len);
 }
 

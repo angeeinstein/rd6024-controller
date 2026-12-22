@@ -247,6 +247,13 @@ describe('mock device', () => {
     expect(check()).toMatchObject({ latest: '0.2.1', prerelease: true, prereleases: true });
     call('POST', '/api/ota/check');
     expect(call('PUT', '/api/ota/settings', { prereleases: false }, c).status).toBe(409);
+    advance(1500);
+    // only the version that was shown is installed
+    expect(call('POST', '/api/ota/install', {}, c).status).toBe(422);
+    expect(call('POST', '/api/ota/install', { version: '0.2.0' }, c).status).toBe(202);
+    expect(call('GET', '/api/ota/status').body).toMatchObject({ state: 'error', error: expect.stringMatching(/0\.2\.1 instead of 0\.2\.0/) });
+    expect(call('POST', '/api/ota/install', { version: '0.2.1' }, c).status).toBe(202);
+    expect(call('GET', '/api/ota/status').body).toMatchObject({ state: 'downloading', error: null });
   });
 
   it('doubles the lockout each round, up to 15 min', () => {

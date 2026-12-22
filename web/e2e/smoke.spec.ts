@@ -352,6 +352,16 @@ test('pre-releases are offered only when switched on', async ({ page }) => {
   await expect(page.getByTestId('ota-check-result')).toContainText('may not have been tested');
   await page.getByTestId('ota').scrollIntoViewIfNeeded();
   await shot(page, 'phone-prereleases');
+  const setPre = async (prereleases: boolean) => {
+    const r = await page.request.put('/api/ota/settings', { data: { prereleases }, headers: { 'X-RD6024': '1' } });
+    expect(r.status()).toBe(200);
+  };
+  // changed in another browser meanwhile: nothing else than the version shown is installed
+  await setPre(false);
+  await page.getByRole('button', { name: 'Install 0.2.1' }).click();
+  await expect(page.getByText('GitHub now offers version 0.2.0 instead of 0.2.1')).toBeVisible();
+  await expect(page.getByTestId('ota-check-result')).toContainText('Version 0.2.0 is available');
+  await setPre(true);
   // off again: the result of the other choice goes away
   await sw.click();
   await expect(sw).toHaveAttribute('aria-checked', 'false');
