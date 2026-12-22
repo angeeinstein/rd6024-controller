@@ -173,9 +173,16 @@ void PollScheduler::set_local(bool on, int64_t now_ms) {
   refresh_all();
 }
 
-void PollScheduler::refresh_all() { due_mask_ |= kAllSlow; }
+void PollScheduler::refresh_all() {
+  due_mask_ |= kAllSlow;
+  retry_mask_ = 0;
+  refused_.fill(0);
+}
 
-void PollScheduler::refresh(GroupId g) { due_mask_ |= bit(g); }
+void PollScheduler::refresh(GroupId g) {
+  due_mask_ |= bit(g);
+  retry_mask_ &= ~bit(g);  // asked for: read until it is answered
+}
 
 void PollScheduler::set_battery_fast(bool on, int64_t now_ms) {
   if (on == battery_fast_) return;
@@ -231,9 +238,21 @@ PollTx PollScheduler::read_tx(GroupId g) const {
   return tx;
 }
 
-GroupId PollScheduler::pick_slow() {
-  for (GroupId g : kRefreshOrder)
-    if ((due_mask_ & bit(g)) && !(wide() && in_wide(g))) return g;  // its bit is cleared when the read succeeds
+GroupId PollScheduler::pick_slow(bool timed) {
+  // Wide: the timed turns belong to the rotation, so groups asked for again and again (the presets
+  // after each OVP write, one that never answers) cannot keep the others from being read. Groups
+  // asked for have the turns between; on a bus with errors there are none, so they get every other
+  // timed one.
+  const bool rotation_turn = wide() && timed && (backoff_ == 0 || asked_turn_);
+  if (!rotation_turn) {
+    for (GroupId g : kRefreshOrder) {
+      if ((due_mask_ & bit(g)) && !(wide() && in_wide(g))) {
+        if (timed) asked_turn_ = true;
+        return g;  // its bit is cleared when the read succeeds
+      }
+    }
+  }
+  asked_turn_ = false;
   for (;;) {
     const GroupId g = kRotation[rotation_pos_];
     rotation_pos_ = (rotation_pos_ + 1) % kRotationLength;
@@ -296,8 +315,10 @@ PollTx PollScheduler::next(int64_t now_ms) {
   if (wide_slow_due(now_ms) && (!status_due || last_read_status_)) {
     writes_in_a_row_ = 0;
     last_read_status_ = false;
-    next_slow_ms_ = now_ms + config_.slow_ms;
-    return read_tx(pick_slow());
+    // A read that refresh() asked for comes on top: it does not use up the rotation's time.
+    const bool timed = now_ms >= next_slow_ms_;
+    if (timed) next_slow_ms_ = now_ms + config_.slow_ms;
+    return read_tx(pick_slow(timed));
   }
 
   if (status_due) {
@@ -324,7 +345,7 @@ PollTx PollScheduler::next(int64_t now_ms) {
 
   if (!wide() && slow_allowed_ && link(now_ms) == LinkState::ok) {
     slow_allowed_ = false;
-    return read_tx(pick_slow());
+    return read_tx(pick_slow(false));
   }
   return PollTx();
 }
@@ -425,7 +446,29 @@ TxOutcome PollScheduler::on_result(const PollTx& tx, Result result, int64_t now_
     }
 
     case PollKind::read:
-      if (result != Result::ok) return TxOutcome::failed;
+      if (result != Result::ok) {
+        const uint32_t b = bit(tx.group);
+        uint8_t& refused = refused_[static_cast<size_t>(tx.group)];
+        if (result == Result::exception && (kAllSlow & b)) {
+          // The supply does not have it: do not ask for it at every turn.
+          if (refused < kRefusedReads) ++refused;
+          if (refused >= kRefusedReads) due_mask_ &= ~b;
+        } else if (bus_error && wide() && (kAllSlow & b)) {
+          // A rotation read that got lost is repeated once, not a whole rotation later.
+          if (retry_mask_ & b) {
+            retry_mask_ &= ~b;
+            due_mask_ &= ~b;
+          } else if (!(due_mask_ & b)) {
+            retry_mask_ |= b;
+            due_mask_ |= b;
+            next_slow_ms_ = now_ms;
+            asked_turn_ = false;
+          }
+        }
+        return TxOutcome::failed;
+      }
+      refused_[static_cast<size_t>(tx.group)] = 0;
+      retry_mask_ &= ~bit(tx.group);
       due_mask_ &= ~bit(tx.group);
       for (GroupId g : {GroupId::temperature, GroupId::battery})
         if (tx.covers(group(g, model_))) due_mask_ &= ~bit(g);

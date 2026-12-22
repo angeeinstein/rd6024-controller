@@ -118,6 +118,7 @@ void Regulator::start(int64_t now_ms, const RegulatorConfig& c, const SupplyCaps
   fixed_ = static_cast<float>(static_cast<double>(units_down(c.adjust_i ? c.v_max : c.i_max, fstep)) * fstep);
   measurable_ = false;
   last_used_t_ = -1;
+  last_write_t_ = -1;
   no_load_since_ = -1;
   p_prev_.reset();
   dp_prev_.reset();
@@ -229,8 +230,14 @@ AutoCommand Regulator::tick(const AutoReading& r, bool write_ready) {
     build();
     return cmd_;
   }
+  // Readings are used at a distance (kMinReadingGapMs), but one far above the target at once: too much
+  // power is not waited out. After a step of our own the distance counts again, so the loop does
+  // not step down twice on one response.
+  const int64_t gap = cfg_.adjust_i ? kMinReadingGapIMs : kMinReadingGapMs;
+  const bool too_much = r.v && r.i && *r.v * *r.i > kFarAbove * cfg_.target_w &&
+                        (last_write_t_ < 0 || t - last_write_t_ >= gap);
   const bool usable = r.new_status && r.settled && write_ready && r.v && r.i && r.output_on && *r.output_on &&
-                      (last_used_t_ < 0 || t - last_used_t_ >= (cfg_.adjust_i ? kMinReadingGapIMs : kMinReadingGapMs));
+                      (last_used_t_ < 0 || t - last_used_t_ >= gap || too_much);
   if (!usable) {
     fill_status(t);
     build();
@@ -313,7 +320,7 @@ AutoCommand Regulator::tick(const AutoReading& r, bool write_ready) {
     // an open circuit): one step to where a resistor would be at the target, from what the load
     // actually sees (in CC the output voltage is below V set). Else the normal gain.
     const float base = std::fmin(x_, ai ? i : v);
-    if (ratio < 1.0f / 1.1f) {
+    if (ratio < 1.0f / kFarAbove) {
       nx = base * std::pow(ratio, 1.0f / n);
     } else {
       nx = x_ * std::exp(std::fmax(-std::log(kMaxStep), kGain * std::log(ratio) / n));
@@ -372,6 +379,7 @@ AutoCommand Regulator::tick(const AutoReading& r, bool write_ready) {
     have_before_ = true;
     x_ = static_cast<float>(static_cast<double>(u) * step);
     dirty_ = true;
+    last_write_t_ = t;
     p_prev_.reset();  // the next reading is the first after this write
     dp_prev_.reset();
   }

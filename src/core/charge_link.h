@@ -153,6 +153,10 @@ bool off_only(const Setpoints& s);
 // settings, presets) do not (a queue they cancel is caught by the read-back comparison).
 bool charge_relevant_write(uint16_t start, uint16_t count);
 
+// A write of the supply's clock (48..53) and nothing else: no other write depends on it, so when it
+// fails, the writes queued after it still go out.
+bool clock_only_write(uint16_t start, uint16_t count);
+
 // True when any limit in force is lower after than before (a raise, a removed limit or an unchanged
 // one is not).
 bool limits_lowered(const Limits& before, const Limits& after);

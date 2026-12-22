@@ -55,9 +55,9 @@ here too. The API is in [`api.md`](api.md#instrument-interfaces).
   "not a number", `9.91E+37`, and Modbus exception 0x0B (gateway target device failed to
   respond). Never 0, never the last value as if it were current. A value counts as current while
   the supply link is `ok` and its register group was read at most 2 s ago (the status block,
-  read 5 times a second) or 5 s ago (the slow groups: temperature, battery, clock, settings,
-  presets, each read about once a second, slower when the scheduler backs off; the recorder's rule
-  too). Identity and calibration never change for one supply: once read, they count while the
+  read 8 to 9 times a second) or 5 s ago (the slow groups: temperature, battery, clock, settings,
+  presets; with the long read the first two come with every status and the others every 3 to 4 s,
+  slower when the scheduler backs off; the recorder's rule too). Identity and calibration never change for one supply: once read, they count while the
   link is `ok`.
 - **Clients:** at most 2 at a time per interface (SCPI: the raw socket and VXI-11 together; the
   RTU bridge: 1), and 1 per address and interface (SCPI: 2, a raw socket and a VXI-11 session from
@@ -204,7 +204,7 @@ in the queue. `*IDN?` names what is not known yet `unknown`.
 | `SYSTem:ERRor[:NEXT]?`, `SYSTem:ERRor:COUNt?` | the error queue (16 entries; on overflow the last is −350) |
 | `SYSTem:VERSion?` | `1999.0` |
 | `SYSTem:BEEPer[:STATe] <bool>` and `?`, `DISPlay:BRIGhtness <0–5>` and `?` | supply settings |
-| `SYSTem:DATE <y>,<m>,<d>` and `?`, `SYSTem:TIME <h>,<m>,<s>` and `?` | the supply's clock, written as a whole: the other half as the supply's clock stands now. That is this client's last clock write (advanced by its age) while the readings do not show it yet: a write is only queued, so `SYST:DATE 2027,1,2;:SYST:TIME 23,59,58` must not take the old date back from the readings. A clock read sent after the write that is within 2 s of it shows it; from then on, or 10 s after the write at the latest (it failed, or someone else set the clock), the readings count: the clock as read, advanced by the age of that reading |
+| `SYSTem:DATE <y>,<m>,<d>` and `?`, `SYSTem:TIME <h>,<m>,<s>` and `?` | the supply's clock (while the controller sets it by itself, Settings › Supply, a time more than 3 s off is soon put right again; the same goes for registers 48–53), written as a whole: the other half as the supply's clock stands now. That is this client's last clock write (advanced by its age) while the readings do not show it yet: a write is only queued, so `SYST:DATE 2027,1,2;:SYST:TIME 23,59,58` must not take the old date back from the readings. A clock read sent after the write that is within 2 s of it shows it; from then on, or 10 s after the write at the latest (it failed, or someone else set the clock), the readings count: the clock as read, advanced by the age of that reading |
 | `SYSTem:STOP` | STOP, exactly as the STOP button (latched). With a parameter it stops anyway, then reports −108 |
 | `SYSTem:STOP:STATe?` | 1 while STOP is latched |
 | `SYSTem:STOP:RELease` | release the latch (the output stays off), as `POST /api/stop/release` |

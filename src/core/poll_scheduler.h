@@ -137,6 +137,7 @@ class PollScheduler {
   static constexpr uint16_t kWideStart = 4;    // temperatures 4..7, status 8..20, battery 32..41
   static constexpr uint16_t kWideCount = 38;
   static constexpr uint8_t kWideStrikes = 3;   // long unanswered, short answered: this often in a row
+  static constexpr uint8_t kRefusedReads = 3;  // a refresh the supply refuses this often is given up
 
   // `tag` names the writer (the firmware: an instrument-interface client), so a failure can be
   // reported to it alone; it comes back in the write's PollTx. A coalesced write takes the newest tag.
@@ -212,7 +213,7 @@ class PollScheduler {
   void clear_queue();
   void note_dropped(uint32_t tag);
   PollTx read_tx(GroupId g) const;
-  GroupId pick_slow();
+  GroupId pick_slow(bool timed);
   bool push_front(const Entry& e);
 
   std::array<uint32_t, kWriteQueueSize> dropped_tags_{};
@@ -250,6 +251,9 @@ class PollScheduler {
   bool try_narrow_ = false;    // the last wide read got no answer: the next one is short, to compare
   uint8_t wide_strikes_ = 0;
   int64_t next_slow_ms_ = 0;
+  bool asked_turn_ = false;    // wide: the last timed turn went to a group refresh() asked for
+  uint32_t retry_mask_ = 0;    // wide: rotation reads that got no answer, asked for once more
+  std::array<uint8_t, kGroupCount> refused_{};  // exceptions in a row, per group
 
   bool wide_slow_due(int64_t now_ms) const;
   void reset_wide();

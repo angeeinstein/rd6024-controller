@@ -18,9 +18,11 @@ section becomes the release notes. Changes that are not part of the firmware wai
 - The supply is read 8 to 9 times a second instead of about 5, with one longer request that also brings
   the temperatures, the battery voltage, Ah and Wh every time. A supply that cannot answer it is read as
   before. Recordings of *every reading* hold more readings, so they need about twice the space.
-- Constant power that adjusts the current waits a little longer for the load to settle (1 to 5 s more
-  until the target), and goes at most 4 % above it on a slowly warming lamp instead of up to 9 %.
-- *Readings per second* (Settings › Supply) is what is really measured, not what is asked for.
+- Constant power that adjusts the current waits longer for the load to settle (about 10 s more until a
+  slowly warming lamp is at the target), and goes about 4 % above the target at most instead of 9 %
+  (simulated lamps). Far too much power is still lowered with the very next reading.
+- *Readings per second* (Settings › Supply) is what is really measured, not what is asked for, and
+  shows “–” until it is known.
 
 ### Fixed
 - *Sync the supply's clock* set it to UTC, so it was wrong by the difference to local time.

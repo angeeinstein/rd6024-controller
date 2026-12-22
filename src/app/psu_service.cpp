@@ -306,7 +306,7 @@ struct Service {
     // Status reads per second as they really come (the supply is slower than status_hz asks).
     int64_t rate_from_ms = -1;
     uint32_t rate_reads = 0;
-    float rate_hz = 0;
+    float rate_hz = NAN; // until a window is complete
     // The controller's time zone and the supply's clock (store.h: tz, tz_name, clock_auto).
     bool zone_known = false;
     rdc::TzRule zone;
@@ -314,6 +314,7 @@ struct Service {
     char zone_tz[rdc::kTzTextSize] = "";
     bool clock_auto = true;
     rdc::ClockKeeper clock_keeper;
+    int64_t clock_set_ms = -1; // our write of it, until a read shows that it worked
     int64_t group_read_ms[rdc::kGroupCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
     // A front-panel change since the charger's last tick (after_status_locked).
     bool front_panel_flag = false;
@@ -1063,6 +1064,9 @@ void apply_mode_locked() {
     }
     s.sched = rdc::PollScheduler(sched_config());
     s.clock_keeper.reset();
+    s.clock_set_ms = -1;
+    s.rate_from_ms = -1;
+    s.rate_hz = NAN;
     s.sched.set_battery_fast(battery_fast, now_ms());
     for (int64_t &t : s.group_read_ms) {
         t = -1;
@@ -1289,6 +1293,9 @@ void check_link_locked(int64_t now) {
         // forget the presets and settings until they are read again.
         s.fresh_read_after_ms = now;
         s.clock_keeper.reset(); // perhaps switched off and on
+        s.clock_set_ms = -1;
+        s.rate_from_ms = -1;
+        s.rate_hz = NAN;
         invalidate_slow_cache_locked();
     }
     s.last_link = link;
@@ -1296,8 +1303,7 @@ void check_link_locked(int64_t now) {
 }
 
 // Sets the supply's clock when it is wrong (called after each read of it). Only while nothing else
-// controls the output: a failed write cancels the writes queued after it, and a charge or a run must
-// not end because of the clock. Holds g_mtx.
+// controls the output and nothing is queued: the clock can wait. Holds g_mtx.
 void keep_clock_locked(int64_t now) {
     Service &s = *g_svc;
     if (!s.clock_auto || !s.zone_known || !time_is_valid() || s.model == nullptr || !s.state.clock ||
@@ -1315,10 +1321,14 @@ void keep_clock_locked(int64_t now) {
         char err[160];
         if (queue_locked(rdc::reg::kYear, regs.data(), regs.size(), err, sizeof(err)) == 200) {
             s.sched.refresh(GroupId::clock);
+            s.clock_set_ms = now; // said only once a read shows that the supply took it
+        }
+    } else if (should && s.clock_set_ms >= 0 && read_ms >= s.clock_set_ms) {
+        if (std::llabs(shown - *should) <= rdc::ClockKeeper::kMaxOffS) {
             char text[120];
-            snprintf(text, sizeof(text), "The supply's clock was wrong; it was set to %02u:%02u:%02u (%s).", local.hour,
-                     local.minute, local.second, s.zone_name);
+            snprintf(text, sizeof(text), "The supply's clock was wrong; it now shows the time in %s.", s.zone_name);
             add_event_locked(rdc::EventLevel::info, "supply_clock", text);
+            s.clock_set_ms = -1;
         }
     }
     if (s.clock_keeper.take_gave_up()) {
@@ -1476,6 +1486,7 @@ void psu_task(void *arg) {
                 if (s.rate_from_ms < 0 || now - s.rate_from_ms > 2 * kRateWindowMs) { // the first, or after a gap
                     s.rate_from_ms = now;
                     s.rate_reads = 0;
+                    s.rate_hz = NAN;
                 } else {
                     s.rate_reads++;
                     if (now - s.rate_from_ms >= kRateWindowMs) {
@@ -1489,8 +1500,20 @@ void psu_task(void *arg) {
             s.state_seq++;
         }
         const bool clock_read = tx.kind == PollKind::read && r.ok() && tx.group == GroupId::clock;
-        if (s.sched.on_result(tx, r.result, now) == rdc::TxOutcome::failed &&
-            (tx.kind == PollKind::write || tx.kind == PollKind::stop)) {
+        const bool write_failed = s.sched.on_result(tx, r.result, now) == rdc::TxOutcome::failed &&
+                                  (tx.kind == PollKind::write || tx.kind == PollKind::stop);
+        if (write_failed && tx.kind == PollKind::write && rdc::clock_only_write(tx.start, tx.count)) {
+            // Nothing else was checked on the assumption that the clock is set: the writes queued after
+            // it (an "output off" among them) still go out. Our own write is tried again by the clock
+            // keeper, which reports a supply that never takes it.
+            if (s.clock_set_ms >= 0) {
+                s.clock_set_ms = -1;
+            } else {
+                g_write_failures.fetch_add(1);
+                count_tag_failure_locked(tx.tag);
+                add_event_locked(rdc::EventLevel::warning, "write_failed", "The supply's clock could not be set. Try again.");
+            }
+        } else if (write_failed) {
             // The write will not happen. Writes queued after it were checked on the assumption
             // that it would (lower I, then raise V): cancel them all, so no later write goes out
             // on its own, and check everything again on fresh read values. A STOP stays.
@@ -2523,7 +2546,7 @@ struct Snap {
     int64_t cc_cv_since_ms = -1;
     rdc::MasterStats stats;
     uint32_t baud = 0;
-    float rate_hz = 0;
+    float rate_hz = NAN;
     char names[10][kPresetNameLen] = {};
     char zone_name[kZoneNameLen] = ""; // "": not set
     char zone_tz[rdc::kTzTextSize] = "";
@@ -2555,7 +2578,7 @@ void snap_locked(Snap &o) {
     o.cc_cv_since_ms = s.cc_cv_since_ms;
     o.stats = s.stats;
     o.baud = s.sim_on ? kDefaultBaud : s.baud;
-    o.rate_hz = o.link == LinkState::ok ? s.rate_hz : 0.0f;
+    o.rate_hz = o.link == LinkState::ok ? s.rate_hz : NAN;
     memcpy(o.names, s.preset_names, sizeof(o.names));
     memcpy(o.zone_name, s.zone_name, sizeof(o.zone_name));
     memcpy(o.zone_tz, s.zone_tz, sizeof(o.zone_tz));
@@ -3083,7 +3106,11 @@ int psu_service_supply_json(char *buf, size_t len) {
     clock_zone_members(ck, s.zone_name, s.zone_tz);
     cJSON *mb = cJSON_AddObjectToObject(o, "modbus");
     cJSON_AddNumberToObject(mb, "baud", s.baud);
-    cJSON_AddNumberToObject(mb, "rate_hz", round_to(s.rate_hz, 2));
+    if (std::isfinite(s.rate_hz)) {
+        cJSON_AddNumberToObject(mb, "rate_hz", round_to(s.rate_hz, 2));
+    } else {
+        cJSON_AddNullToObject(mb, "rate_hz"); // counted over 3 s: not known yet
+    }
     cJSON *errors = cJSON_AddObjectToObject(mb, "errors");
     cJSON_AddNumberToObject(errors, "timeout", s.stats.count(rdc::modbus::Result::timeout));
     cJSON_AddNumberToObject(errors, "crc", s.stats.count(rdc::modbus::Result::crc));

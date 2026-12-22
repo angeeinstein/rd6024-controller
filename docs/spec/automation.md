@@ -295,6 +295,7 @@ load's power follows x: V mode takes n = 2 (a resistor); I mode learns n from ea
 | Step down | at once; more than 10 % above the target in one step, to where a resistor would be at the target, from the value the load actually sees (the output voltage in CC); else the normal gain, at most ÷1.25 | A load that comes back after an open circuit sees the high setpoint for one step only. Lower is always safe. |
 | Below the floor | 0.15 A, with a band: once measured, the current counts as measured down to 0.12 A | Below it the power is only roughly known: x rises by ×1.25 (at least 10 register steps), but never past where a resistor would reach the target; holding there is called "approximate". The band keeps a load near the floor from switching between the two rules. |
 | No load | below the floor at the ceiling (or with the other limit holding the output) for 10 s: ends (`no_load`) | It cannot do anything useful there, and must not wait with the ceiling voltage for a load to come back. |
+| Which readings count | at least 180 ms after the last one used, 500 ms in I mode; one more than 10 % above the target at once, unless the loop's own last step is that recent | The settling forecast compares neighbouring readings, and in I mode one 10 mA step of the reading hides a slow rise. Too much power is never waited out. |
 | Anti-windup | V mode in CC, or I mode in CV: x is not raised | The other limit holds the output; the status says which. |
 
 **Why it is stable.** Each step removes 0.6 × n_true / n of the error's logarithm. For a resistor in
@@ -303,8 +304,8 @@ rises as it warms): slower, never faster. A Peltier element in V mode has n = 1 
 2.4 with a back-EMF of 30 % of V (72 % per step). Every step lands short of the target while
 n_true < 3.3 n / 2, and the loop is stable up to twice that. In I mode a warm lamp has n near 6,
 which is why n is learned there. The tests show it settling within 2–4 % without oscillation on a
-10 Ω resistor, a 12 V 21 W lamp (filament time constants 0.4 s and 2 s, V mode and I mode, at most
-6 % above the target on the way in I mode), and a Peltier element (1.5 Ω, back-EMF growing over
+10 Ω resistor, a 12 V 21 W lamp (filament time constants 0.4 s to 4 s, V mode and I mode, at most
+4.5 % above the target on the way in I mode, whenever the other reads fall), and a Peltier element (1.5 Ω, back-EMF growing over
 20 s, V mode and I mode); and holding 1 W on 1 kΩ and 2 W on 100 Ω (both below the floor) without
 climbing past the target.
 

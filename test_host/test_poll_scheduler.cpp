@@ -892,3 +892,78 @@ TEST(the_wide_read_is_tried_again_after_a_lost_link) {
   const size_t again = count_group(t.run(from + 10000), GroupId::status);
   CHECK(again >= 80);  // the full rate again
 }
+
+namespace {
+
+// The largest age of the clock, settings and presets while running, with every `lose`-th answer lost
+// (0: none) and the presets asked for again every `ask_ms` (0: never).
+int64_t max_slow_age(Wide& t, int64_t for_ms, int lose, int64_t ask_ms) {
+  const GroupId slow[] = {GroupId::clock, GroupId::settings, GroupId::presets};
+  int64_t read[3] = {t.now, t.now, t.now};
+  int64_t worst = 0, next_ask = t.now;
+  int n = 0;
+  const int64_t until = t.now + for_ms;
+  while (t.now < until) {
+    if (ask_ms > 0 && t.now >= next_ask) {
+      t.s.refresh(GroupId::presets);
+      next_ask += ask_ms;
+    }
+    const PollTx tx = t.s.next(t.now);
+    if (tx.none()) {
+      t.now = std::max(t.now + 1, std::min(t.s.next_due_ms(t.now), until));
+      continue;
+    }
+    const bool lost = lose > 0 && ++n % lose == 0;
+    t.now += lost ? 500 : 108;
+    t.s.on_result(tx, lost ? Result::timeout : Result::ok, t.now);
+    for (int k = 0; k < 3; ++k) {
+      if (!lost && tx.group == slow[k]) read[k] = t.now;
+      worst = std::max(worst, t.now - read[k]);
+    }
+  }
+  return worst;
+}
+
+}  // namespace
+
+TEST(wide_mode_keeps_the_slow_groups_fresh) {
+  // The instrument interfaces answer from copies at most 5 s old (kCopySlowMaxAgeMs).
+  for (const int lose : {0, 200, 73, 50}) {
+    Wide t;
+    t.run(5000);
+    const int64_t age = max_slow_age(t, 600000, lose, 0);
+    if (age > 5000) std::printf("    every %d. answer lost: %lld ms\n", lose, static_cast<long long>(age));
+    CHECK(age <= 5000);
+  }
+  for (const int64_t ask : {300, 800, 1000}) {  // OVP/OCP written again and again
+    Wide t;
+    t.run(5000);
+    CHECK(max_slow_age(t, 60000, 0, ask) <= 5000);
+  }
+}
+
+TEST(a_group_the_supply_refuses_is_given_up) {
+  for (const bool wide : {true, false}) {
+    SchedulerConfig c = wide_config();
+    c.wide = wide;
+    if (!wide) c.status_hz = 5.0f;
+    Wide t;
+    t.s = PollScheduler(c);
+    t.s.set_model(rd6024());
+    size_t calibration = 0, clock = 0;
+    while (t.now < 60000) {
+      const PollTx tx = t.s.next(t.now);
+      if (tx.none()) {
+        t.now = std::max(t.now + 1, t.s.next_due_ms(t.now));
+        continue;
+      }
+      t.now += 105;
+      const bool no = tx.group == GroupId::calibration;
+      calibration += no ? 1 : 0;
+      clock += tx.group == GroupId::clock ? 1 : 0;
+      t.s.on_result(tx, no ? Result::exception : Result::ok, t.now);
+    }
+    CHECK_EQ(calibration, size_t{PollScheduler::kRefusedReads});
+    CHECK(clock >= 10);
+  }
+}
