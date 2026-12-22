@@ -229,8 +229,9 @@ turns that section into its notes.
 - A voltage sweep with the default settings ended at its first point on the real supply: at 0 V
   with nothing connected the RD6024 reports constant current (CC) while no current flows, and the
   compliance stop trusted that flag alone. The automation now counts CC only when the measured
-  current is at the current limit (within 10 %, at least 0.02 A), and CV only when the measured
-  voltage is at the set voltage (within 10 %, at least 0.05 V). The same false flag would also have
+  current is at the current limit (within 10 %, at least 0.02 A, at most half the limit, so a
+  20 mA LED compliance is covered too), and CV only when the measured voltage is at the set voltage
+  (likewise, at least 0.05 V). The same false flag would also have
   held constant power at 0 V.
 - No temperature probe plugged in showed "probe −191 °C" on the Control screen (and in MQTT, SCPI
   and recordings). Probe readings outside −40 to 125 °C now count as missing everywhere.

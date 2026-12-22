@@ -77,9 +77,11 @@ AutoReading shifted_reading(const AutoReading& r, int64_t origin);
 // voltage set less it. Otherwise nullopt (no mode, which never makes a condition true). The RD6024
 // (firmware 1.40) reports CC at 0 V with nothing connected and 0.000 A flowing; trusted alone, that
 // ended a voltage sweep at its first point and would hold the constant-power regulator at 0 V.
-// The slack is the larger of 10 % of the setpoint and 0.02 A / 0.05 V: wide enough for the supply's
-// own reading error at small setpoints, far too narrow for a flag with almost nothing flowing.
+// The slack is the larger of 10 % of the setpoint and 0.02 A / 0.05 V, but at most half the
+// setpoint: wide enough for the supply's own reading error at small setpoints, far too narrow for
+// a flag with almost nothing flowing, also at a 0.01-0.02 A LED compliance.
 constexpr float kModeConfirmShortfall = 0.10f;
+constexpr float kModeConfirmMaxShortfall = 0.50f;
 constexpr float kModeConfirmMinA = 0.02f;
 constexpr float kModeConfirmMinV = 0.05f;
 std::optional<OutputMode> confirmed_mode(std::optional<OutputMode> flag, std::optional<float> v,

@@ -896,5 +896,51 @@ TEST(the_cc_flag_counts_only_with_the_current_at_the_limit) {
   st.i_set = 0.05f;
   st.i_out = 0.04f;
   REQUIRE(make_auto_reading(snap, true, true).mode);
+  // But never more than half the limit (found in review): a 0.02 A LED compliance with 0.000 A
+  // flowing is no CC; with the limit flowing it is.
+  st.i_set = 0.02f;
+  st.i_out = 0.0f;
+  CHECK(!make_auto_reading(snap, true, true).mode.has_value());
+  st.i_set = 0.01f;
+  CHECK(!make_auto_reading(snap, true, true).mode.has_value());
+  st.i_out = 0.01f;
+  REQUIRE(make_auto_reading(snap, true, true).mode);
+}
+
+// Found in review: a flag the measurement contradicts counts as "not in that mode", so a "for"
+// time restarts there instead of running on across it.
+TEST(a_contradicted_mode_flag_restarts_the_for_time) {
+  SupplyState st;
+  st.output = true;
+  st.mode = OutputMode::cc;
+  st.v_set = 5.0f;
+  st.v_out = 3.0f;
+  st.i_set = 0.4f;
+  st.i_out = 0.4f;  // confirmed CC
+  LinkSnapshot snap;
+  snap.state = &st;
+  snap.link = LinkState::ok;
+  Condition c;
+  c.what = Quantity::mode;
+  c.mode = OutputMode::cc;
+  c.for_ms = 500;
+  ConditionWatch w;
+  bool fired = false;
+  auto tick = [&](int64_t t) {
+    snap.now_ms = t;
+    snap.status_read_ms = t;
+    fired = w.update(c, make_auto_reading(snap, true, true), 0, 0) || fired;
+  };
+  tick(0);
+  tick(200);
+  st.i_out = 0.0f;  // the CC flag with nothing flowing: contradicted
+  tick(400);
+  st.i_out = 0.4f;
+  tick(600);
+  tick(800);
+  CHECK(!fired);  // 0.6..0.8 s is only 0.2 s of CC since the break
+  tick(1000);
+  tick(1100);
+  CHECK(fired);   // 0.6..1.1 s: 0.5 s without a break
 }
 

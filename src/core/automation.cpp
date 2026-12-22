@@ -28,7 +28,10 @@ std::optional<OutputMode> confirmed_mode(std::optional<OutputMode> flag, std::op
   const std::optional<float> got = cc ? i : v;
   const std::optional<float> set = cc ? i_set : v_set;
   if (!got || !set) return std::nullopt;
-  const float slack = std::max(*set * kModeConfirmShortfall, cc ? kModeConfirmMinA : kModeConfirmMinV);
+  // At most half the setpoint: with a small limit (0.02 A, a usual LED compliance) the fixed part
+  // alone would let 0.000 A count as CC again.
+  const float slack = std::min(std::max(*set * kModeConfirmShortfall, cc ? kModeConfirmMinA : kModeConfirmMinV),
+                               *set * kModeConfirmMaxShortfall);
   if (*got < *set - slack) return std::nullopt;
   return flag;
 }
@@ -173,6 +176,10 @@ bool ConditionWatch::update(const Condition& c, const AutoReading& r, float ah, 
     } else if (r.output_on && r.mode) {
       present = true;
       holds = *r.mode == c.mode;
+    } else if (r.output_on && r.v && r.i) {
+      // A fresh status whose flag the measurement contradicts (confirmed_mode): in no mode that
+      // counts, so a "for" time restarts here instead of running on across it.
+      present = true;
     }
   } else if (const std::optional<float> v = quantity_value(c.what, r, ah, wh)) {
     present = true;
