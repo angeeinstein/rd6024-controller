@@ -85,7 +85,7 @@ A program is a list of **steps**, numbered in reading order: the steps inside a 
 
 ### Edit a program
 
-Built-in examples are read-only: tap **Copy to edit**. In the editor, tap a step to change its fields; **↑ ↓** move it within its list, the bin removes it. **Add** puts a new step after the chosen one (or at the end); on a chosen repeat, **Add inside the repeat** adds to its block. **JSON** shows the same program as text (the format is below; unknown fields are refused, they are usually typos; a saved program can be at most 32 KB). **Check** asks the controller without saving; problems appear in red at their step. **Save** stores it on the controller (the controller checks it again). **Run without saving** runs it once as it is (also when programs cannot be saved). The name has at most 63 characters (fewer with accents or symbols).
+Built-in examples are read-only: tap **Copy to edit**. In the editor, tap a step to change its fields; **↑ ↓** move it within its list, the cross removes it. **Add** puts a new step after the chosen one (or at the end); on a chosen repeat, **Add inside the repeat** adds to its block. **JSON** shows the same program as text (the format is below; unknown fields are refused, they are usually typos; a saved program can be at most 32 KB). **Check** asks the controller without saving; problems appear in red at their step. **Save** stores it on the controller (the controller checks it again). **Run without saving** runs it once as it is (also when programs cannot be saved). The name has at most 63 characters (fewer with accents or symbols).
 
 ### The program as JSON
 
@@ -162,7 +162,7 @@ The card shows the end in plain words and the controller's own sentence under it
 
 ## Auto-off (manual mode)
 
-You keep the knobs; auto-off only switches the output **off**, **once**, when **any** of its conditions is met, then disarms (STOP is not latched: you may switch on again). Arm it here or on the Control screen (**Auto-off · Arm…**).
+You keep the knobs; auto-off only switches the output **off**, **once**, when **any** of its conditions is met, then disarms (STOP is not latched: you may switch on again). Arm it here or on the Control screen (**Auto-off · Set up**).
 
 | Condition | Switches off when |
 |---|---|
@@ -173,7 +173,7 @@ You keep the knobs; auto-off only switches the output **off**, **once**, when **
 | **Voltage above** | one fresh reading is above it |
 | **Probe temperature above** | the probe reads above it |
 
-**Disarm** switches it off without switching the output off. Counting starts when the output comes on and starts again at the next "on". **Change…** while it is watching sets the new conditions only: the time on and the Ah/Wh so far are kept. While it is **switching off…** it cannot be changed or disarmed: the off of one that fired always finishes. **Watching** shows the time on and the Ah and Wh since then; **paused** means a program, constant power or a charge owns the output (they have their own conditions); **switching off…** means the off is on its way. Missing readings never switch off by themselves; after 10 s without readings a warning says so, and the timer and the clock time still work.
+**Disarm** switches it off without switching the output off. Counting starts when the output comes on and starts again at the next "on". **Change** while it is watching sets the new conditions only: the time on and the Ah/Wh so far are kept. While it is **switching off…** it cannot be changed or disarmed: the off of one that fired always finishes. **Watching** shows the time on and the Ah and Wh since then; **paused** means a program, constant power or a charge owns the output (they have their own conditions); **switching off…** means the off is on its way. Missing readings never switch off by themselves; after 10 s without readings a warning says so, and the timer and the clock time still work.
 
 **After a controller restart:** an armed auto-off is armed again only when the output is still on with the same setpoints as before; its time conditions keep their moments (the time of the restart counts), and Ah and Wh go on from the stored count plus the time off at the last current, on the safe side. The card then says **Armed again after a controller restart**. Otherwise it stays disarmed and an event says why.
 

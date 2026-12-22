@@ -116,7 +116,7 @@ export function AutoOffCard() {
           <AutoOffState a={a} />
           <div className="btnrow">
             <button className="btn pri" onClick={openAutoOffDialog} disabled={a.state === 'off_sent'} data-testid="ao-arm">
-              <Icon name="clock" /> {armed ? 'Change…' : 'Arm…'}
+              <Icon name="clock" /> {armed ? 'Change' : 'Set up'}
             </button>
             {armed && a.state !== 'off_sent' ? (
               <button className="btn" onClick={disarm} data-testid="ao-disarm">

@@ -10,7 +10,7 @@ import { longToPoints } from '../lib/longhistory';
 import { useApp } from '../store/app';
 import { devNow, toWall } from '../store/clock';
 import { seriesStore, StaticStore } from '../store/series';
-import { useTheme } from '../store/theme';
+import { usePalette } from '../store/theme';
 import { toast } from '../ui/overlay-store';
 import { liveSource, TimeChart, type ChartSource, type Marker, type SeriesView } from './TimeChart';
 
@@ -127,7 +127,7 @@ export function ChartPanel({ title = 'Live chart', longRanges = false }: { title
   const [range, setRange] = useState<ChartRange>('live');
   const [longStatus, setLongStatus] = useState<{ error: string | null; tier: 'fine' | 'coarse' | null; dt_s: number | null }>({ error: null, tier: null, dt_s: null });
   const longError = longStatus.error;
-  const theme = useTheme((s) => s.resolved);
+  const palette = usePalette();
   const shown = (keys: string[]) => CHART_SERIES.filter((s) => keys.includes(s.key) && (range === 'live' || LONG_CHANNELS.includes(s.key)));
 
   useEffect(() => {
@@ -166,10 +166,10 @@ export function ChartPanel({ title = 'Live chart', longRanges = false }: { title
   }, [on, range]);
 
   useEffect(() => {
-    // colours come from CSS variables: read them again after the theme changed
+    // colours come from CSS variables: read them again after the theme or a colour changed
     const id = requestAnimationFrame(() => chart.current?.readColors());
     return () => cancelAnimationFrame(id);
-  }, [theme]);
+  }, [palette]);
 
   // the menu closes on a tap anywhere else
   const menuRef = useRef<HTMLSpanElement>(null);

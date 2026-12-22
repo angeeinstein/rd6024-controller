@@ -47,10 +47,8 @@ textarea.mono {
   margin: 14px 0 4px;
 }
 .nt-group h3 {
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--muted);
   margin: 0 0 6px;
 }

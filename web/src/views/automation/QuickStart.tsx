@@ -120,8 +120,8 @@ export function SweepCard() {
       <Seg
         value={of}
         options={[
-          ['v', 'Sweep the voltage'],
-          ['i', 'Sweep the current'],
+          ['v', 'Voltage'],
+          ['i', 'Current'],
         ]}
         onChange={setOf}
         label="What to sweep"
@@ -221,8 +221,8 @@ export function PowerCard() {
           <Seg
             value={adjust}
             options={[
-              ['v', 'the voltage'],
-              ['i', 'the current'],
+              ['v', 'Voltage'],
+              ['i', 'Current'],
             ]}
             onChange={(a) => {
               // the start value is a voltage or a current: it does not carry over

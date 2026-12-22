@@ -264,7 +264,7 @@ function StartDialog({ b, p, inline, close }: { b: Battery; p: Profile; inline: 
         </button>
         {canFinish ? (
           <button className={mode === 'finish' ? 'on' : ''} aria-pressed={mode === 'finish'} onClick={() => setMode('finish')} data-testid="cur-finish">
-            Finish by…
+            Finish by
           </button>
         ) : null}
       </div>

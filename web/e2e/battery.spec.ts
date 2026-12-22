@@ -282,7 +282,7 @@ test('without the battery list (storage unavailable) a battery can still be char
   await page.getByTestId('charge-stop').click();
   await expect(card).toHaveAttribute('data-outcome', 'aborted');
   // no history for it; "Charge again" needs a stored battery
-  await expect(page.getByRole('button', { name: 'Charge again…' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Charge again' })).toHaveCount(0);
   await page.getByTestId('session-close').click();
   await expect(card).toHaveCount(0);
   // a reload keeps it put away

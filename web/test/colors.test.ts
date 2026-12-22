@@ -1,0 +1,52 @@
+// The colours of the quantities: the ready-made sets can be read in both themes, the standard set
+// is what the style sheet has, and what is stored survives damage.
+import { describe, expect, it } from 'vitest';
+import { COLOR_KEYS, COLOR_SETS, contrast, parseColors, readable, serializeColors, setOf, STANDARD, VALUE_BACKGROUNDS, type ThemeName } from '../src/lib/colors';
+
+// vitest empties style sheets unless test.css is on (vite.config.ts)
+const css = Object.values(import.meta.glob('../src/styles/global.css', { eager: true, query: '?raw', import: 'default' }) as Record<string, string>)[0];
+/** A custom property as the style sheet sets it for a theme. */
+function cssVar(theme: ThemeName, name: string): string | undefined {
+  const block = css.slice(css.indexOf(`[data-theme='${theme}'] {`)).split('\n}')[0];
+  return new RegExp(`--${name}: ([^;]+);`).exec(block)?.[1].toLowerCase().replace(/^#(.)(.)(.)$/, '#$1$1$2$2$3$3');
+}
+
+describe('colours of the quantities', () => {
+  it('has the standard set and the backgrounds as in the style sheet', () => {
+    for (const t of ['dark', 'light'] as const) {
+      for (const k of COLOR_KEYS) expect(cssVar(t, `c-${k}`), `${t} --c-${k}`).toBe(STANDARD[t][k]);
+      expect([cssVar(t, 'bg2'), cssVar(t, 'panel')], t).toEqual(VALUE_BACKGROUNDS[t]);
+    }
+  });
+
+  it('has only sets that can be read in both themes', () => {
+    for (const s of COLOR_SETS) for (const t of ['dark', 'light'] as const) for (const k of COLOR_KEYS) expect(readable(s[t][k], t), `${s.id} ${t} ${k}`).toBe(true);
+  });
+
+  it('measures contrast as WCAG does', () => {
+    expect(contrast('#ffffff', '#000000')).toBeCloseTo(21, 5);
+    expect(contrast('#777777', '#ffffff')).toBeCloseTo(4.48, 2);
+    expect(readable('#ffff99', 'light')).toBe(false);
+    expect(readable('#ffff99', 'dark')).toBe(true);
+  });
+
+  it('knows a ready-made set from own colours', () => {
+    for (const s of COLOR_SETS) for (const t of ['dark', 'light'] as const) expect(setOf(s[t], t)).toBe(s);
+    expect(setOf({ ...STANDARD.dark, i: '#123456' }, 'dark')).toBeNull();
+  });
+
+  it('stores only what differs from the standard set', () => {
+    expect(serializeColors(STANDARD)).toBe('');
+    const own = { dark: { ...STANDARD.dark, p: '#abcdef' }, light: STANDARD.light };
+    expect(serializeColors(own)).toBe('{"dark":{"p":"#abcdef"}}');
+    expect(parseColors(serializeColors(own))).toEqual(own);
+    const vivid = { dark: COLOR_SETS[2].dark, light: COLOR_SETS[2].light };
+    expect(parseColors(serializeColors(vivid))).toEqual(vivid);
+  });
+
+  it('falls back to the standard set for anything missing or damaged', () => {
+    const std = { dark: STANDARD.dark, light: STANDARD.light };
+    for (const t of [null, '', '{', 'null', '3', '"x"', '[]', '{"dark":null}', '{"dark":{"v":"red","i":5,"p":"#12345","t":"#fff;}"}}']) expect(parseColors(t), String(t)).toEqual(std);
+    expect(parseColors('{"dark":{"v":"#010203"}}').dark).toEqual({ ...STANDARD.dark, v: '#010203' });
+  });
+});

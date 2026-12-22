@@ -4,10 +4,10 @@ The Control screen sets the supply’s output by hand and shows what it delivers
 
 ## Set a voltage and switch the output on
 
-1. Under **Setpoints**, tap the big voltage number and type the voltage, for example `12`, then **Set**. The slider and the **−** / **+** buttons work too; tap **step** to change how much one press moves (0.1, 1 or 0.01). While you drag the slider, the controller gets a new value at most every 150 ms, and the last position always.
+1. Under **Setpoints**, tap the big voltage number and type the voltage, for example `12`, then **Set**. The slider and the **−** / **+** buttons work too; the selector between them sets how much one press moves (0.01, 0.1 or 1). While you drag the slider, the controller gets a new value at most every 150 ms, and the last position always.
 2. Set the **current limit** the same way. The supply never lets more current flow than this.
-3. Tap **Output OFF** to switch the output on. It turns green and says **Output ON**.
-4. Watch the readouts: **CV** (constant voltage) means the load takes less than the current limit. **CC** (constant current) means the load wants more, so the supply holds the current and the voltage drops. *for 3 min* next to it says how long the supply has been in that mode.
+3. Tap **Switch on**. The line next to the button says **Switching on…** until the supply itself reports the new state, then **Output is on** with a green lamp and the measured voltage and current. The button says **Switch off** now. If the supply does not confirm within 3 s, the line shows the state as last read again.
+4. Watch the readouts: **Constant voltage** (CV) means the load takes less than the current limit. **Constant current** (CC) means the load wants more, so the supply holds the current and the voltage drops. *for 3 min* next to it says how long the supply has been in that mode.
 
 Every value you set goes through the controller first: it is refused above the limits in force (Settings › Limits) or above the available power, with a message that says why. Nothing is sent to the supply then.
 
@@ -25,7 +25,7 @@ A **—** means the value is not known; it is never shown as 0.
 
 ## When the setpoints cannot be changed
 
-The output switch and the setpoints are greyed out, with a yellow line that says why:
+The output button and the setpoints are greyed out, and the line next to the button says why. It says **Output unknown** when the controller cannot tell whether the output is on (no connection, no answer from the supply, or Local mode):
 
 | The line says | Why, and what to do |
 |---|---|
@@ -58,7 +58,7 @@ The output switch and the setpoints are greyed out, with a yellow line that says
 
 ## The supply's own protection (OVP and OCP)
 
-Under *Protection of the supply*, **OVP** (over-voltage) and **OCP** (over-current) are the supply's own limits: above them it switches the output off by itself, even if the controller stops. Set them like the voltage: tap the number and type, or use the slider and − / + (step 0.5, 1 or 0.1). The controller refuses:
+Under *Protection of the supply*, **Over-voltage (OVP)** and **Over-current (OCP)** are the supply's own limits: above them it switches the output off by itself, even if the controller stops. Set them like the voltage: tap the number and type, or use − / + (0.5 V and 0.1 A a press). The controller refuses:
 
 * OVP below the voltage setpoint, and OCP below the current limit: the supply would trip at once;
 * OVP above the model's maximum × 62/60 (62 V on the RD6024), and OCP above 1.05 × its maximum current (25.2 A on the RD6024).
@@ -67,15 +67,15 @@ They can be changed only in manual control while the supply answers. While a cha
 
 ## Presets
 
-The chips **M1** to **M9** under the setpoints are the supply's stored presets, with their name or voltage. Tap one to recall it: its voltage and current go through your limits like any other setpoint, and its OVP and OCP come into force. The output switches on only if the supply's *Output on when recalling a preset* setting is on. To change a preset: [Settings: Supply](help:settings-supply).
+The buttons **M1** to **M9** under the setpoints are the supply's stored presets, with their name or voltage. Tap one to recall it: its voltage and current go through your limits like any other setpoint, and its OVP and OCP come into force. The output switches on only if the supply's *Output on when recalling a preset* setting is on. To change a preset: [Settings: Supply](help:settings-supply).
 
 ## Local mode
 
-While the controller talks to the supply, the supply’s keypad is locked (even its output key). Tap **Local** next to *Setpoints* to stop all traffic: the front panel unlocks within 3 s, and the values here stay as last read, greyed out. **Back to remote** (yellow bar) reads the supply again and picks up what was changed on the front panel. Local is not possible while a charge, a program or constant power runs, because it would run unsupervised. STOP works in Local mode too, and ends it.
+While the controller talks to the supply, the supply’s keypad is locked (even its output key). Tap **Local control** next to *Setpoints* to stop all traffic: the front panel unlocks within 3 s, and the values here stay as last read, greyed out. **Back to remote** (yellow bar) reads the supply again and picks up what was changed on the front panel. Local is not possible while a charge, a program or constant power runs, because it would run unsupervised. STOP works in Local mode too, and ends it.
 
 ## Auto-off
 
-At the bottom of *Setpoints*, **Auto-off** switches the output off once, when a condition you choose is met: after a time on, at a time of day, when the current stays below a value for a while, after a number of Ah or Wh, above a voltage or a probe temperature. Tap **Arm…** to choose the conditions; the line then shows **armed** (waiting for the output to come on), **watching** (with the time on and the Ah and Wh), **paused** (a program, constant power or a charge owns the output) or **switching off…**. After it fired it is **not armed** again, and the output can be switched on as usual. The Automation screen has the same in a card; [its help](help:automation) explains every condition and what happens after a controller restart.
+At the bottom of *Setpoints*, **Auto-off** switches the output off once, when a condition you choose is met: after a time on, at a time of day, when the current stays below a value for a while, after a number of Ah or Wh, above a voltage or a probe temperature. Tap **Set up** to choose the conditions; the line then shows **armed** (waiting for the output to come on), **watching** (with the time on and the Ah and Wh), **paused** (a program, constant power or a charge owns the output) or **switching off…**. After it fired it is **not armed** again, and the output can be switched on as usual. The Automation screen has the same in a card; [its help](help:automation) explains every condition and what happens after a controller restart.
 
 ## The chart
 

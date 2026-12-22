@@ -1,5 +1,5 @@
-/* A setpoint: the value (tap it for the keypad), a slider, and − / + buttons with a step that
-   can be changed (windtunnel D38). While the slider moves, values go out at most every 150 ms
+/* A setpoint: the value (tap it for the keypad), a slider, and − / + buttons with a selector for
+   their step (windtunnel D38). The compact one is only − value +. While the slider moves, values go out at most every 150 ms
    (the last position always); the dragged position is shown until the device's value catches
    up, or the device's value again when it was refused. */
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -15,7 +15,7 @@ export interface ValueInputProps {
   min: number;
   max: number;
   digits: number;
-  /** the steps the ± buttons can use; the first is the default */
+  /** the steps the − and + buttons can use; the first is the default (a compact one has only that) */
   steps: number[];
   /** CSS colour variable of the quantity, e.g. "--c-v" */
   color: string;
@@ -25,14 +25,14 @@ export interface ValueInputProps {
   /** sends a value; resolves false when it was refused (the caller shows why) */
   send: (v: number) => Promise<boolean>;
   testId?: string;
-  /** smaller, for secondary values (the supply's protection) */
+  /** only the value between − and +, for secondary values (the supply's protection) */
   compact?: boolean;
 }
 
 export function ValueInput({ label, unit, value, min, max, digits, steps, color, disabled, note, send, testId, compact }: ValueInputProps) {
   const [local, setLocal] = useState<number | null>(null);
-  const [stepIx, setStepIx] = useState(0);
-  const step = steps[Math.min(stepIx, steps.length - 1)];
+  const [chosen, setStep] = useState(steps[0]);
+  const step = steps.includes(chosen) ? chosen : steps[0];
   const lastSent = useRef(0);
   const trailing = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latest = useRef(0);
@@ -75,30 +75,56 @@ export function ValueInput({ label, unit, value, min, max, digits, steps, color,
   const shown = local ?? value;
   const base = shown ?? min;
   const pct = max > min ? ((clamp(base, min, max) - min) / (max - min)) * 100 : 0;
+  const off = disabled || shown === null;
+  const valueButton = (
+    <button
+      className="vin-value num"
+      disabled={disabled}
+      aria-label={`${label}: ${fmt(shown, digits)} ${unit}. Tap to type a value.`}
+      data-testid={testId ? `${testId}-value` : undefined}
+      onClick={() =>
+        keypad({
+          title: label,
+          unit,
+          value: shown,
+          min,
+          max,
+          dig: digits,
+          onOk: (v) => push(v, true),
+        })
+      }
+    >
+      {fmt(shown, digits)}
+      <small>{unit}</small>
+    </button>
+  );
+  const down = (
+    <button className="btn icon" disabled={off} aria-label={`${label} down by ${step} ${unit}`} onClick={() => push(base - step, true)}>
+      <Icon name="minus" />
+    </button>
+  );
+  const up = (
+    <button className="btn icon" disabled={off} aria-label={`${label} up by ${step} ${unit}`} onClick={() => push(base + step, true)}>
+      <Icon name="plus" />
+    </button>
+  );
+  const style = { '--q': `var(${color})` } as CSSProperties;
+  if (compact)
+    return (
+      <div className={`vin compact${disabled ? ' off' : ''}`} style={style} data-testid={testId}>
+        <span className="label">{label}</span>
+        <div className="vin-steps">
+          {down}
+          {valueButton}
+          {up}
+        </div>
+      </div>
+    );
   return (
-    <div className={`vin${compact ? ' compact' : ''}${disabled ? ' off' : ''}`} style={{ '--q': `var(${color})` } as CSSProperties} data-testid={testId}>
+    <div className={`vin${disabled ? ' off' : ''}`} style={style} data-testid={testId}>
       <div className="vin-head">
         <span className="vin-label">{label}</span>
-        <button
-          className="vin-value num"
-          disabled={disabled}
-          aria-label={`${label}: ${fmt(shown, digits)} ${unit}. Tap to type a value.`}
-          data-testid={testId ? `${testId}-value` : undefined}
-          onClick={() =>
-            keypad({
-              title: label,
-              unit,
-              value: shown,
-              min,
-              max,
-              dig: digits,
-              onOk: (v) => push(v, true),
-            })
-          }
-        >
-          {fmt(shown, digits)}
-          <small>{unit}</small>
-        </button>
+        {valueButton}
       </div>
       <input
         type="range"
@@ -112,15 +138,17 @@ export function ValueInput({ label, unit, value, min, max, digits, steps, color,
         onChange={(e) => push(Number(e.target.value), false)}
       />
       <div className="vin-steps">
-        <button className="btn icon" disabled={disabled || shown === null} aria-label={`${label} down by ${step} ${unit}`} onClick={() => push(base - step, true)}>
-          <Icon name="minus" />
-        </button>
-        <button className="btn step" disabled={disabled || steps.length < 2} title="Change the step of the − and + buttons" onClick={() => setStepIx((stepIx + 1) % steps.length)}>
-          step {fmt(step, stepDigits(step))} {unit}
-        </button>
-        <button className="btn icon" disabled={disabled || shown === null} aria-label={`${label} up by ${step} ${unit}`} onClick={() => push(base + step, true)}>
-          <Icon name="plus" />
-        </button>
+        {down}
+        <div className="seg" role="group" aria-label={`Step of − and + for ${label}`} data-testid={testId ? `${testId}-steps` : undefined}>
+          {[...steps]
+            .sort((a, b) => a - b)
+            .map((x) => (
+              <button key={x} className={x === step ? 'on' : ''} aria-pressed={x === step} disabled={disabled} onClick={() => setStep(x)}>
+                {fmt(x, stepDigits(x))} {unit}
+              </button>
+            ))}
+        </div>
+        {up}
       </div>
       {note ? <div className="vin-note">{note}</div> : null}
     </div>

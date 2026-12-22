@@ -55,7 +55,7 @@ export function ConditionList({ list, onChange, problems, testId, empty, addLabe
         <div key={k} className={`cond-row${problems?.get(k)?.length ? ' bad' : ''}`}>
           <ConditionFields c={c} onChange={(x) => onChange(list.map((y, j) => (j === k ? x : y)))} testId={`${testId}-${k}`} />
           <button type="button" className="iconbtn" aria-label="Remove this condition" onClick={() => onChange(list.filter((_, j) => j !== k))}>
-            <Icon name="trash" />
+            <Icon name="x" />
           </button>
           {problems?.get(k)?.map((p) => (
             <span key={p} className="err-text small block">

@@ -12,7 +12,7 @@ import { selectCharge, useApp } from '../../store/app';
 import { isEnding, loadBatteries, loadLast, loadProfiles, loadSessions, selectBattery, shownCharge, useBattery, watchCharge } from '../../store/battery';
 import { modelInfo } from '../../lib/models';
 import { Card, Row } from '../../ui/Card';
-import { confirmDialog } from '../../ui/dialogs';
+import { deleteDialog } from '../../ui/dialogs';
 import { toast } from '../../ui/overlay-store';
 import { openBatteryDialog } from './BatteryDialog';
 import { HistoryCard } from './History';
@@ -54,7 +54,7 @@ function Library() {
           <b>The battery list cannot be read.</b> {error} A battery can still be charged: enter its values for this one charge. They are not saved, and the charge is not added to a history.
           <div className="btnrow">
             <button className="btn pri" disabled={!profiles} onClick={() => openBatteryDialog(null, true)} data-testid="bat-once">
-              <Icon name="play" /> Charge without the list…
+              <Icon name="play" /> Charge without the list
             </button>
             <button className="btn" onClick={() => void loadBatteries()}>
               Try again
@@ -119,12 +119,11 @@ function Detail({ b }: { b: Battery }) {
   const thisCharging = running && charge?.battery.id === b.id;
   const nSessions = useBattery((s) => s.sessions[b.id]?.list?.length ?? null);
   const del = () =>
-    confirmDialog(
+    deleteDialog(
       `Delete ${b.name}?`,
       <>
         <p>The battery and its charge history{nSessions ? ` (${nSessions} ${nSessions === 1 ? 'session' : 'sessions'})` : ''} are deleted from the controller. This cannot be undone.</p>
       </>,
-      'Delete',
       () =>
         void api.batteryDelete(b.id).then(
           () => {
@@ -133,7 +132,6 @@ function Detail({ b }: { b: Battery }) {
           },
           (e: unknown) => toast(errorMessage(e), 'err'),
         ),
-      true,
     );
   const iDig = useApp((s) => modelInfo(s.supply?.psu.model ?? s.status?.psu.model).i_dig);
   const cur = p ? profileCurrent(p, b, iDig) : null;
@@ -148,7 +146,7 @@ function Detail({ b }: { b: Battery }) {
           <button className="btn sm" onClick={() => openBatteryDialog(b)} disabled={thisCharging} title={thisCharging ? 'It is charging: stop the charge to edit it.' : undefined} data-testid="bat-edit">
             <Icon name="edit" /> Edit
           </button>
-          <button className="btn sm danger" onClick={del} disabled={thisCharging} title={thisCharging ? 'It is charging: stop the charge to delete it.' : undefined} data-testid="bat-delete">
+          <button className="iconbtn del" onClick={del} disabled={thisCharging} title={thisCharging ? 'It is charging: stop the charge to delete it.' : 'Delete'} data-testid="bat-delete">
             <Icon name="trash" />
             <span className="sr-only">Delete</span>
           </button>
@@ -180,7 +178,7 @@ function Detail({ b }: { b: Battery }) {
       ) : null}
       <div className="btnrow">
         <button className="btn pri" disabled={!p || running} onClick={() => p && openStartDialog(b, p)} data-testid="bat-charge">
-          <Icon name="play" /> Charge…
+          <Icon name="play" /> Charge
         </button>
         {running && !thisCharging ? <span className="muted small">Another battery is charging.</span> : null}
         {thisCharging ? <span className="muted small">Charging now (above).</span> : null}

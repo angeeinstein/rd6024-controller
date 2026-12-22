@@ -1,4 +1,4 @@
-/* Control: what the output does now (V, I, P), the setpoints, the output switch, the
+/* Control: what the output does now (V, I, P), the setpoints, the output button, the
    protection values, the power that is available, presets, Local mode, and the live chart. */
 import { useEffect, useState, type CSSProperties } from 'react';
 import { api, ApiError, errorMessage } from '../api/client';
@@ -80,13 +80,14 @@ function ReadoutCard() {
   const out = s?.out ?? status?.out;
   const m = modelInfo(s?.psu.model ?? status?.psu.model);
   const mode = out?.on === false ? 'OFF' : (out?.mode ?? null);
+  const modeText = mode === 'CV' ? 'Constant voltage' : mode === 'CC' ? 'Constant current' : mode === 'OFF' ? 'Off' : DASH;
   const since = s?.cc_cv_since_ms;
   return (
     <section className="card readouts" data-testid="readouts">
       <h2>
         Output
         <span className={`mode ${mode ? mode.toLowerCase() : 'unknown'}${stale ? ' stale' : ''}`} data-testid="mode">
-          {mode ?? DASH}
+          {modeText}
         </span>
         {mode && mode !== 'OFF' && isNum(since) ? <span className="sub">for {fmtDuration((now - since) / 1000)}</span> : null}
         <span className="sp" />
@@ -126,26 +127,63 @@ function ReadoutCard() {
   );
 }
 
-function OutputSwitch({ on, disabled }: { on: boolean | null; disabled: boolean }) {
-  const [busy, setBusy] = useState(false);
+/** How long "Switching on…" waits for the supply's answer before it shows the state as read again. */
+const CONFIRM_MS = 3000;
+
+/** The output: a lamp and a sentence say what it does, the button says what a tap does. After a
+    tap it says "Switching on…" until the supply itself reports the new state. */
+function OutputControl({ reason }: { reason: string | null }) {
+  const s = useApp((x) => x.supply);
+  const status = useApp((x) => x.status);
+  const online = useApp((x) => x.online);
+  const out = s?.out ?? status?.out;
+  const on = out?.on ?? null;
+  const m = modelInfo(s?.psu.model ?? status?.psu.model);
+  const [want, setWant] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (want === null) return;
+    if (on === want) {
+      setWant(null);
+      return;
+    }
+    const id = setTimeout(() => setWant(null), CONFIRM_MS);
+    return () => clearTimeout(id);
+  }, [on, want]);
+  // the last state read says nothing about the output now
+  const unknown = on === null || !online || !s || s.local || s.psu.link === 'none' || s.psu.link === 'lost';
+  const busy = want !== null && reason === null;
+  const lamp = unknown || busy ? 'warn' : on ? 'live' : s.stop_latched ? 'bad' : '';
+  const title = unknown ? 'Output unknown' : busy ? (want ? 'Switching on…' : 'Switching off…') : on ? 'Output is on' : 'Output is off';
+  const line =
+    reason ??
+    (busy
+      ? 'Waiting for the supply to confirm.'
+      : on
+        ? `${fmtU(out?.v, 'V', m.v_dig)} · ${fmtU(out?.i, 'A', m.i_dig)}`
+        : `Ready: ${fmtU(out?.v_set, 'V', m.v_dig)}, up to ${fmtU(out?.i_set, 'A', m.i_dig)}`);
   return (
-    <button
-      className={`outswitch${on ? ' on' : ''}`}
-      role="switch"
-      aria-checked={!!on}
-      disabled={disabled || busy || on === null}
-      data-testid="out-switch"
-      onClick={() => {
-        setBusy(true);
-        void sendOutput({ on: !on }).finally(() => setBusy(false));
-      }}
-    >
-      <Icon name="power" size={22} />
-      <span>
-        <b>Output {on === null ? DASH : on ? 'ON' : 'OFF'}</b>
-        <small>{on ? 'Tap to switch off' : 'Tap to switch on'}</small>
-      </span>
-    </button>
+    <div className={`outctl${reason ? ' why' : ''}`} data-testid="out-control">
+      <span className={`dot ${lamp}`} aria-hidden="true" />
+      <b role="status" data-testid="out-state">
+        {title}
+      </b>
+      <small className={reason ? 'warn-text' : 'muted num'} data-testid="out-line">
+        {line}
+      </small>
+      <button
+        className={`btn big ${on ? 'off' : 'go'}`}
+        disabled={reason !== null || busy || on === null}
+        data-testid="out-switch"
+        onClick={() => {
+          setWant(!on);
+          void sendOutput({ on: !on }).then((ok) => {
+            if (!ok) setWant(null);
+          });
+        }}
+      >
+        <Icon name="power" size={20} /> {on ? 'Switch off' : 'Switch on'}
+      </button>
+    </div>
   );
 }
 
@@ -174,46 +212,47 @@ function SetpointCard() {
         <span className="sp" />
         <LocalButton disabled={!online || !s || s.local || s.owner !== 'manual'} />
       </h2>
-      <OutputSwitch on={out?.on ?? null} disabled={blocked} />
-      {reason ? <p className="note warn">{reason}</p> : null}
-      <ValueInput
-        label="Voltage"
-        unit="V"
-        value={out?.v_set ?? null}
-        min={0}
-        max={vMax}
-        digits={m.v_dig}
-        steps={[0.1, 1, 0.01]}
-        color="--c-v"
-        disabled={blocked}
-        send={(v) => sendOutput({ v_set: v })}
-        testId="set-v"
-      />
-      <ValueInput
-        label="Current limit"
-        unit="A"
-        value={out?.i_set ?? null}
-        min={0}
-        max={iMax}
-        digits={m.i_dig}
-        steps={[0.1, 1, 0.01]}
-        color="--c-i"
-        disabled={blocked}
-        send={(v) => sendOutput({ i_set: v })}
-        testId="set-i"
-      />
+      <OutputControl reason={reason} />
+      <div className="vinbox">
+        <ValueInput
+          label="Voltage"
+          unit="V"
+          value={out?.v_set ?? null}
+          min={0}
+          max={vMax}
+          digits={m.v_dig}
+          steps={[0.1, 1, 0.01]}
+          color="--c-v"
+          disabled={blocked}
+          send={(v) => sendOutput({ v_set: v })}
+          testId="set-v"
+        />
+        <ValueInput
+          label="Current limit"
+          unit="A"
+          value={out?.i_set ?? null}
+          min={0}
+          max={iMax}
+          digits={m.i_dig}
+          steps={[0.1, 1, 0.01]}
+          color="--c-i"
+          disabled={blocked}
+          send={(v) => sendOutput({ i_set: v })}
+          testId="set-i"
+        />
+      </div>
       <div className="prot">
-        <span className="label">Protection of the supply</span>
-        <span className="muted small">Over-voltage (OVP) and over-current (OCP): the supply switches the output off by itself above these, even if the controller stops.</span>
+        <h3>Protection of the supply</h3>
+        <span className="muted small">The supply switches the output off by itself above these, even if the controller stops.</span>
         <div className="prot-grid">
           <ValueInput
-            label="OVP"
+            label="Over-voltage (OVP)"
             unit="V"
             value={s?.ovp ?? null}
             min={0}
             max={m.v_max + 2}
             digits={m.v_dig}
-            steps={[0.5, 1, 0.1]}
+            steps={[0.5]}
             color="--c-v"
             compact
             disabled={protOff}
@@ -221,13 +260,13 @@ function SetpointCard() {
             testId="set-ovp"
           />
           <ValueInput
-            label="OCP"
+            label="Over-current (OCP)"
             unit="A"
             value={s?.ocp ?? null}
             min={0}
             max={Math.round(m.i_max * 1.05 * 100) / 100}
             digits={m.i_dig}
-            steps={[0.1, 1, 0.01]}
+            steps={[0.1]}
             color="--c-i"
             compact
             disabled={protOff}
@@ -276,14 +315,14 @@ function AutoOffLine() {
     );
   return (
     <div className={`aoline${stale ? ' ao-stale' : ''}`} data-testid="ctl-autooff" title={stale ? 'Not current: the last state received.' : undefined}>
-      <span className="label">Auto-off</span>
+      <h3>Auto-off</h3>
       <div className="aoline-row">
         <span className={`pill ${AUTO_OFF_PILL[a.state]}`} data-testid="ctl-autooff-state">
           {AUTO_OFF_STATE[a.state]}
         </span>
         <span className="small aoline-text">{a.state === 'off_sent' ? OFF_SENT_TEXT : armed ? (a.state === 'watching' || a.state === 'paused' ? a.text : autoOffSentence(a.config)) : 'Switches the output off once, when a condition is met: a time, a low current, Ah or Wh, a voltage, the probe.'}</span>
         <button className="btn sm" onClick={open} disabled={a.state === 'off_sent'} data-testid="ctl-autooff-open">
-          {armed ? 'Change…' : 'Arm…'}
+          {armed ? 'Change' : 'Set up'}
         </button>
       </div>
       {a.rearmed ? <span className="muted small">Armed again after a controller restart (the output was still on with the same setpoints).</span> : null}
@@ -314,7 +353,7 @@ function LocalButton({ disabled }: { disabled: boolean }) {
         )
       }
     >
-      Local
+      Local control
     </button>
   );
 }
@@ -332,12 +371,12 @@ function Presets({ disabled }: { disabled: boolean }) {
   if (!presets?.length) return null;
   return (
     <div className="presets">
-      <span className="label">Presets</span>
+      <h3>Presets</h3>
       <div className="chips">
         {presets.map((p) => (
           <button
             key={p.n}
-            className="chip preset"
+            className="btn preset"
             disabled={disabled}
             title={`M${p.n}: ${fmtU(p.v, 'V')}, ${fmtU(p.i, 'A')} — tap to recall`}
             onClick={() =>

@@ -7,7 +7,7 @@ import { liveSocket } from '../store/live';
 import { Modal } from './Modal';
 import { openOverlay, toast, type Close } from './overlay-store';
 
-export function confirmDialog(title: string, text: ReactNode, okLabel: string, fn: () => void, danger = false): void {
+export function confirmDialog(title: string, text: ReactNode, okLabel: string, fn: () => void, danger = false, cancelLabel = 'Cancel'): void {
   openOverlay((close) => (
     <Modal
       title={title}
@@ -16,7 +16,7 @@ export function confirmDialog(title: string, text: ReactNode, okLabel: string, f
       footer={
         <>
           <button className="btn" onClick={close}>
-            Cancel
+            {cancelLabel}
           </button>
           <button
             className={`btn ${danger ? 'danger' : 'pri'}`}
@@ -33,6 +33,11 @@ export function confirmDialog(title: string, text: ReactNode, okLabel: string, f
       <div className="lead">{text}</div>
     </Modal>
   ));
+}
+
+/** The one question after every trash can: Keep or Delete. */
+export function deleteDialog(title: string, text: ReactNode, fn: () => void): void {
+  confirmDialog(title, text, 'Delete', fn, true, 'Keep');
 }
 
 export function infoDialog(title: string, text: ReactNode): void {

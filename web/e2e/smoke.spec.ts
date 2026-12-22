@@ -161,13 +161,14 @@ test('set voltage and current, readout follows; a refused setpoint shows the sen
   await keypadSet('set-v', '12');
   await expect(page.getByTestId('set-v-value')).toContainText('12.00');
   await page.getByTestId('out-switch').click();
-  await expect(page.getByTestId('out-switch')).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByTestId('out-switch')).toHaveText('Switch off');
+  await expect(page.getByTestId('out-state')).toHaveText('Output is on');
   // 12 V on 10 Ω: 1.2 A, constant voltage
   await expect(async () => {
     const v = parseFloat((await page.getByTestId('ro-v').innerText()).replace(/[^\d.]/g, ''));
     expect(Math.abs(v - 12)).toBeLessThan(0.05);
   }).toPass();
-  await expect(page.getByTestId('mode')).toHaveText('CV');
+  await expect(page.getByTestId('mode')).toHaveText('Constant voltage');
   await expect(page.getByTestId('out-chip')).toContainText('ON');
 
   // 12 V × 10 A = 120 W is above the mock's 100 W input budget: 422 and its sentence
@@ -177,7 +178,7 @@ test('set voltage and current, readout follows; a refused setpoint shows the sen
 
   // a current limit below 1.2 A: constant current
   await keypadSet('set-i', '0.5');
-  await expect(page.getByTestId('mode')).toHaveText('CC');
+  await expect(page.getByTestId('mode')).toHaveText('Constant current');
 
   // the supply's own OVP: set it, and a value below V set is refused with the sentence
   await keypadSet('set-ovp', '30');
@@ -189,7 +190,8 @@ test('set voltage and current, readout follows; a refused setpoint shows the sen
   await expect(page.getByTestId('set-ovp-value')).toContainText('62.00');
   await expect(page.getByTestId('avail')).toHaveText('100.0 W of 100 W (set by hand)');
   await page.getByTestId('out-switch').click();
-  await expect(page.getByTestId('out-switch')).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByTestId('out-switch')).toHaveText('Switch on');
+  await expect(page.getByTestId('out-state')).toHaveText('Output is off');
   expect(errors).toEqual([]);
 });
 
@@ -210,11 +212,104 @@ test('STOP latches, blocks the output, and is released', async ({ page }) => {
   await expect(page.getByTestId('keypad')).toHaveCount(0);
   await expect(page.getByTestId('out-chip')).toContainText('OFF');
   await expect(page.getByTestId('out-switch')).toBeDisabled();
+  await expect(page.getByTestId('out-line')).toContainText('STOP is latched.');
   await shot(page, 'phone-dark-stop-latched');
   await page.getByTestId('stop-release').click();
   await expect(page.getByTestId('banner-stop')).toHaveCount(0);
   await expect(page.getByTestId('out-switch')).toBeEnabled();
   await expect(page.getByTestId('out-chip')).toContainText('OFF');
+  expect(errors).toEqual([]);
+});
+
+test('the output button waits for the supply, and says so', async ({ page }) => {
+  const errors = watchErrors(page, [422]);
+  await resetDevice(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/control');
+  await waitLive(page);
+  const btn = page.getByTestId('out-switch');
+  const state = page.getByTestId('out-state');
+  await expect(page.getByTestId('out-line')).toHaveText('Ready: 5.00 V, up to 1.00 A');
+
+  // the request takes a moment: neither "on" nor a second tap until the supply reports it
+  let go: () => void = () => undefined;
+  const held = new Promise<void>((r) => (go = r));
+  await page.route('**/api/output', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await btn.click();
+  await expect(state).toHaveText('Switching on…');
+  await expect(btn).toBeDisabled();
+  go();
+  await expect(state).toHaveText('Output is on');
+  await expect(btn).toHaveText('Switch off');
+  await expect(btn).toBeEnabled();
+  await btn.click();
+  await expect(state).toHaveText('Output is off');
+  await page.unroute('**/api/output');
+
+  // refused: the state as read again at once, and the device's sentence
+  await page.route('**/api/output', (route) => route.fulfill({ status: 422, json: { error: 'Refused for the test.' } }));
+  await btn.click();
+  await expect(page.locator('.toast').filter({ hasText: 'Refused for the test.' })).toBeVisible();
+  await expect(state).toHaveText('Output is off');
+  await expect(btn).toBeEnabled();
+  await page.unroute('**/api/output');
+  // no answer at all: after 3 s it stops waiting
+  await page.route('**/api/output', () => undefined);
+  await btn.click();
+  await expect(state).toHaveText('Switching on…');
+  await expect(state).toHaveText('Output is off', { timeout: 5000 });
+  await page.unroute('**/api/output');
+  expect(errors).toEqual([]);
+});
+
+test('the step selector sets what − and + do', async ({ page }) => {
+  const errors = watchErrors(page);
+  await resetDevice(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/control');
+  await waitLive(page);
+  const v = page.getByTestId('set-v');
+  await expect(page.getByTestId('set-v-value')).toContainText('5.00');
+  await v.getByRole('button', { name: 'Voltage up by 0.1 V' }).click();
+  await expect(page.getByTestId('set-v-value')).toContainText('5.10');
+  await v.getByRole('button', { name: '0.01 V', exact: true }).click();
+  await expect(v.getByRole('button', { name: '0.01 V', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await v.getByRole('button', { name: 'Voltage down by 0.01 V' }).click();
+  await expect(page.getByTestId('set-v-value')).toContainText('5.09');
+  expect(errors).toEqual([]);
+});
+
+test('the colours of the quantities can be chosen, per theme, and are kept', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/settings/appearance');
+  await page.getByTestId('theme-dark').click();
+  const css = (n: string) => page.evaluate<string>(`getComputedStyle(document.documentElement).getPropertyValue('${n}').trim()`);
+  expect(await css('--c-v')).toBe('#f2cc60');
+  await page.getByTestId('color-set-vivid').click();
+  expect(await css('--c-v')).toBe('#ffd500');
+  await page.getByTestId('color-i').locator('input').fill('#336699');
+  expect(await css('--c-i')).toBe('#336699');
+  await expect(page.getByTestId('color-set-own')).toBeVisible();
+  await expect(page.getByTestId('color-hard')).toContainText('Current on the dark background');
+  await shot(page, 'desktop-dark-own-colours');
+  // the light theme has the set, not the dark theme's own colour
+  await page.getByTestId('theme-light').click();
+  expect(await css('--c-i')).toBe('#006f99');
+  await expect(page.getByTestId('color-hard')).toHaveCount(0);
+  // kept after a reload, and used on the Control screen
+  await page.getByTestId('theme-dark').click();
+  await page.goto('/control');
+  await waitLive(page);
+  await expect(page.getByTestId('ro-i')).toHaveCSS('color', 'rgb(51, 102, 153)');
+  await page.goto('/settings/appearance');
+  await page.getByRole('button', { name: 'Reset the colour of current' }).click();
+  expect(await css('--c-i')).toBe('#56d4dd');
+  await page.getByTestId('color-set-standard').click();
+  expect(await page.evaluate(() => localStorage.getItem('rd6024.colors'))).toBeNull();
   expect(errors).toEqual([]);
 });
 
@@ -229,6 +324,8 @@ test('Local mode greys the values and comes back', async ({ page }) => {
   await expect(page.getByTestId('banner-local')).toBeVisible();
   await expect(page.getByTestId('link-chip')).toContainText('Local');
   await expect(page.locator('.readout.stale').first()).toBeVisible();
+  await expect(page.getByTestId('out-state')).toHaveText('Output unknown');
+  await expect(page.getByTestId('out-switch')).toBeDisabled();
   await page.getByTestId('local-off').click();
   await expect(page.getByTestId('banner-local')).toHaveCount(0);
   await expect(page.getByTestId('link-chip')).toContainText('Supply OK');
