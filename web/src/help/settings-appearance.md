@@ -7,7 +7,7 @@ Choose **Dark**, **Light**, or **Like this device** (follows your phone’s or c
 Voltage, current, power and temperature each have a colour, used everywhere: in the readouts, the setpoints and the charts. Choose them here, also for this browser only:
 
 * **Ready-made sets:** **Standard**, **Colour-blind friendly** (the four stay apart with the common kinds of colour blindness) and **Vivid**. A set changes the dark and the light theme.
-* **One colour at a time:** tap the colour field of a quantity. This changes the theme shown now only, because what reads well on dark often does not on light; switch the theme above to choose for the other one. The sets then show **My own**.
+* **One colour at a time:** tap the colour field of a quantity. This changes the theme shown now only, because what reads well on dark often does not on light; switch the theme above to choose for the other one. The sets then show **My own**, and keep it: choose a ready-made set, and **My own** brings your colours back, also after closing the page. They are replaced when you change a single colour while a ready-made set is chosen: that starts new own colours from the set.
 * **By name:** the list next to a quantity has the 15 colours the supply offers for its own screen, from **Red** to **Maroon**. A name changes the dark and the light theme.
 * **Reset** next to a quantity puts its standard colour back in the theme shown now; the set **Standard** puts all of them back.
 

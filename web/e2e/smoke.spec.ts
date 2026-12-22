@@ -321,8 +321,31 @@ test('the colours of the quantities can be chosen, per theme, and are kept', asy
   await page.goto('/settings/appearance');
   await page.getByRole('button', { name: 'Reset the colour of current' }).click();
   expect(await css('--c-i')).toBe('#56d4dd');
+  await page.getByTestId('color-i').locator('input').fill('#336699');
+  const own = page.getByTestId('color-set-own');
+  await expect(own).toHaveAttribute('aria-pressed', 'true');
+  // a ready-made set keeps the own colours, also over a reload, and "My own" brings them back
   await page.getByTestId('color-set-standard').click();
   expect(await page.evaluate(() => localStorage.getItem('rd6024.colors'))).toBeNull();
+  expect(await css('--c-i')).toBe('#56d4dd');
+  await expect(own).toHaveAttribute('aria-pressed', 'false');
+  await page.reload();
+  await page.getByTestId('color-set-cvd').click();
+  await own.click();
+  expect([await css('--c-i'), await css('--c-p')]).toEqual(['#336699', '#1fb5a5']);
+  await expect(own).toHaveAttribute('aria-pressed', 'true');
+  // own colours made by 0.1.3, which kept no copy, survive a set as well
+  await page.evaluate(() => localStorage.removeItem('rd6024.colors.own'));
+  await page.reload();
+  await page.getByTestId('color-set-vivid').click();
+  await page.reload();
+  await own.click();
+  expect(await css('--c-i')).toBe('#336699');
+  // nobody who never made own colours is offered them
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await expect(page.getByTestId('color-sets')).toBeVisible();
+  await expect(own).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 

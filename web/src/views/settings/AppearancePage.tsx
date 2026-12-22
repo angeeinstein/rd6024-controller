@@ -1,7 +1,7 @@
 /* Settings › Appearance: light or dark, and the colours of the quantities, for this browser only. */
 import type { CSSProperties } from 'react';
 import { COLOR_KEYS, COLOR_NAME, COLOR_SETS, colorName, readable, setOf, STANDARD, SUPPLY_COLORS, type ColorKey } from '../../lib/colors';
-import { applyColorSet, setColor, setNamedColor, setTheme, useTheme, type ThemePref } from '../../store/theme';
+import { applyColorSet, applyOwnColors, setColor, setNamedColor, setTheme, useTheme, type ThemePref } from '../../store/theme';
 import { Card } from '../../ui/Card';
 
 const CHOICES: { v: ThemePref; label: string; what: string }[] = [
@@ -44,7 +44,8 @@ function NamedSelect({ k }: { k: ColorKey }) {
 function ColorsCard() {
   const theme = useTheme((s) => s.resolved);
   const colors = useTheme((s) => s.colors[s.resolved]);
-  const current = setOf(colors, theme);
+  const current = useTheme((s) => setOf(s.colors));
+  const own = useTheme((s) => s.own);
   const hard = COLOR_KEYS.filter((k) => !readable(colors[k], theme));
   return (
     <Card title="Colours of the quantities" help="settings-appearance" testId="colors">
@@ -57,11 +58,11 @@ function ColorsCard() {
               {s.label}
             </button>
           ))}
-          {current ? null : (
-            <button className="on" aria-pressed="true" data-testid="color-set-own">
+          {own ? (
+            <button className={current ? '' : 'on'} aria-pressed={!current} onClick={applyOwnColors} data-testid="color-set-own">
               My own
             </button>
-          )}
+          ) : null}
         </div>
       </div>
       <div className="colorrows">

@@ -84,9 +84,9 @@ export function readable(color: string, theme: ThemeName): boolean {
 
 const same = (a: QuantityColors, b: QuantityColors) => COLOR_KEYS.every((k) => a[k] === b[k]);
 
-/** The ready-made set these colours are, in this theme; null for own colours. */
-export function setOf(c: QuantityColors, theme: ThemeName): ColorSet | null {
-  return COLOR_SETS.find((s) => same(s[theme], c)) ?? null;
+/** The ready-made set these colours are, in both themes; null for own colours. */
+export function setOf(c: ColorChoice): ColorSet | null {
+  return COLOR_SETS.find((s) => same(s.dark, c.dark) && same(s.light, c.light)) ?? null;
 }
 
 /** What a quantity's colour is called: one of the supply's colours, or where else it comes from. */

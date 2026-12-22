@@ -10,6 +10,7 @@ section becomes the release notes. Changes that are not part of the firmware wai
 - The 15 colours of the supply's own screen, by name, for voltage, current, power and temperature
   (Settings › Appearance), to match the web interface to the supply by hand: the supply's colours
   cannot be read or set over its connection. Any other colour can still be chosen.
+- Own colours are kept when a ready-made set is chosen: *My own* brings them back.
 
 ### Changed
 - The web interface has its own logo, also as the icon of the browser tab: the front of a bench supply

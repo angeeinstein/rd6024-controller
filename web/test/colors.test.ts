@@ -47,8 +47,10 @@ describe('colours of the quantities', () => {
   });
 
   it('knows a ready-made set from own colours', () => {
-    for (const s of COLOR_SETS) for (const t of ['dark', 'light'] as const) expect(setOf(s[t], t)).toBe(s);
-    expect(setOf({ ...STANDARD.dark, i: '#123456' }, 'dark')).toBeNull();
+    for (const s of COLOR_SETS) expect(setOf({ dark: s.dark, light: s.light })).toBe(s);
+    // own in one theme only, or two sets mixed, is own as well
+    expect(setOf({ dark: { ...STANDARD.dark, i: '#123456' }, light: STANDARD.light })).toBeNull();
+    expect(setOf({ dark: STANDARD.dark, light: COLOR_SETS[2].light })).toBeNull();
   });
 
   it('stores only what differs from the standard set', () => {
