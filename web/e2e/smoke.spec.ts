@@ -282,6 +282,28 @@ test('the step selector sets what − and + do', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+/** The big values that reach over the edge of their field; with `values`, shows those first (in one
+    step with the measurement, so that no new values come in between). */
+const readoutsTooWide = (page: Page, values: string[] = []) =>
+  page.locator('.ro-grid .readout').evaluateAll((all, texts) =>
+    all.flatMap((r, n) => {
+      const value = r.querySelector('.ro-value')!;
+      if (texts[n]) value.firstChild!.textContent = texts[n];
+      const text = r.ownerDocument.createRange();
+      text.selectNodeContents(value);
+      return text.getBoundingClientRect().right > r.getBoundingClientRect().right ? [r.textContent] : [];
+    }), values);
+
+test('the output values fit their fields at full power, on every width', async ({ page }) => {
+  await page.goto('/control');
+  await expect(page.getByTestId('ro-p')).toContainText('W');
+  for (const width of [320, 360, 390, 421, 460, 520, 600, 700, 768, 820, 900, 1000, 1180, 1280, 1500, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await readoutsTooWide(page, ['60.00', '24.00', '1440.0']), `at ${width} px`).toEqual([]);
+    if (width === 360) await shot(page, 'phone-full-power');
+  }
+});
+
 test('the colours of the quantities can be chosen, per theme, and are kept', async ({ page }) => {
   const errors = watchErrors(page);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -309,9 +331,24 @@ test('the colours of the quantities can be chosen, per theme, and are kept', asy
   await expect(list).toHaveValue('Teal');
   await expect(page.getByTestId('color-i-named').locator('option:checked')).toHaveText('My own');
   await shot(page, 'desktop-dark-named-colours');
-  await page.setViewportSize({ width: 360, height: 1500 });
-  await shot(page, 'phone-dark-named-colours');
-  expect(await page.evaluate<number>('document.documentElement.scrollWidth')).toBeLessThanOrEqual(360);
+  // every control of a row stays inside its card and off its neighbours, whatever the width
+  for (const width of [320, 360, 421, 430, 480, 600, 680, 768, 820, 900, 1024]) {
+    await page.setViewportSize({ width, height: 1500 });
+    if (width === 360 || width === 430 || width === 768) await shot(page, `width-${width}-named-colours`);
+    const faults = await page.getByTestId('color-t').evaluate((row) => {
+      const r = row.getBoundingClientRect();
+      const boxes = [...row.children].map((c) => ({ c: c.className || c.tagName, b: c.getBoundingClientRect() }));
+      const out = boxes.filter(({ b }) => b.left < r.left - 0.5 || b.right > r.right + 0.5).map(({ c }) => `${c} sticks out`);
+      boxes.forEach(({ c, b }, i) =>
+        boxes.slice(i + 1).forEach(({ c: d, b: e }) => {
+          if (b.left < e.right - 0.5 && e.left < b.right - 0.5 && b.top < e.bottom - 0.5 && e.top < b.bottom - 0.5) out.push(`${c} over ${d}`);
+        }),
+      );
+      return out;
+    });
+    expect(faults, `at ${width} px`).toEqual([]);
+    expect(await readoutsTooWide(page), `preview at ${width} px`).toEqual([]);
+  }
   await page.setViewportSize({ width: 1280, height: 900 });
   // kept after a reload, and used on the Control screen
   await page.getByTestId('theme-dark').click();

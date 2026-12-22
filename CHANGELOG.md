@@ -18,6 +18,10 @@ section becomes the release notes. Changes that are not part of the firmware wai
 - The web interface has its own logo, also as the icon of the browser tab: the front of a bench supply
   with its display and two terminals. The *Control* tab has a gauge as its icon.
 
+### Fixed
+- The big output values fit their fields on every screen width: at full power, *1440.0 W* reached over
+  the edge on phones.
+
 ## [0.1.3] - 2026-12-22
 
 ### Added
