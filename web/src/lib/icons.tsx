@@ -1,7 +1,7 @@
 /* Line icons (24×24, stroke = currentColor). Inline SVG paths: no icon font, no requests. */
 
 const PATHS = {
-  control: 'M3 12h4l3-8 4 16 3-8h4',
+  control: 'M4.5 18a9 9 0 1 1 15 0M12 13l4-5M12 13h.01M8 21h8',
   battery: 'M3 8h15v8H3zM21 11v2M6 11v2M9 11v2',
   automation: 'M4 6h10M4 12h16M4 18h7M17 4l3 2-3 2M14 16l3 2-3 2',
   files: 'M4 4h6l2 2h8v14H4zM4 10h16',

@@ -2,11 +2,13 @@
    Appearance; and the colours of the quantities, chosen there too. Both are kept in this browser
    (localStorage), not in the controller. */
 import { create } from 'zustand';
-import { COLOR_KEYS, parseColors, serializeColors, STANDARD, type ColorChoice, type ColorKey, type ColorSet, type ThemeName } from '../lib/colors';
+import { COLOR_KEYS, parseColors, serializeColors, setOf, STANDARD, type ColorChoice, type ColorKey, type ColorSet, type NamedColor, type ThemeName } from '../lib/colors';
 
 export type ThemePref = 'auto' | 'dark' | 'light';
 const KEY = 'rd6024.theme';
 const COLORS_KEY = 'rd6024.colors';
+/** the last own colours, kept while a ready-made set is in use */
+const OWN_KEY = 'rd6024.colors.own';
 
 function systemDark(): boolean {
   return typeof matchMedia === 'function' ? !matchMedia('(prefers-color-scheme: light)').matches : true;
@@ -42,11 +44,16 @@ interface ThemeStore {
   resolved: ThemeName;
   /** the colours of the quantities, per theme */
   colors: ColorChoice;
+  /** the last own colours, to go back to from a ready-made set; null: none made yet */
+  own: ColorChoice | null;
 }
 
 export const useTheme = create<ThemeStore>(() => {
   const pref = readPref();
-  return { pref, resolved: resolve(pref), colors: parseColors(read(COLORS_KEY)) };
+  const colors = parseColors(read(COLORS_KEY));
+  // own colours in use are the last own ones, also when they were made before OWN_KEY existed
+  const kept = setOf(colors) ? parseColors(read(OWN_KEY)) : colors;
+  return { pref, resolved: resolve(pref), colors, own: setOf(kept) ? null : kept };
 });
 
 /** Changes whenever a drawn colour changes: a chart (canvas) reads its colours again then. */
@@ -72,7 +79,12 @@ export function setTheme(pref: ThemePref): void {
 
 function setColors(colors: ColorChoice): void {
   write(COLORS_KEY, serializeColors(colors));
-  useTheme.setState({ colors });
+  if (setOf(colors)) {
+    useTheme.setState({ colors });
+  } else {
+    write(OWN_KEY, serializeColors(colors));
+    useTheme.setState({ colors, own: colors });
+  }
   apply();
 }
 
@@ -82,9 +94,24 @@ export function setColor(k: ColorKey, color: string): void {
   setColors({ ...colors, [r]: { ...colors[r], [k]: color.toLowerCase() } });
 }
 
-/** A ready-made set, for both themes. */
+/** One of the supply's colours for a quantity: its shade for each theme. */
+export function setNamedColor(k: ColorKey, c: NamedColor): void {
+  const { colors } = useTheme.getState();
+  setColors({ dark: { ...colors.dark, [k]: c.dark }, light: { ...colors.light, [k]: c.light } });
+}
+
+/** A ready-made set, for both themes. The own colours are kept for applyOwnColors(). */
 export function applyColorSet(s: ColorSet): void {
+  // they may be in use from before OWN_KEY existed, and then not be stored there yet
+  const { own } = useTheme.getState();
+  if (own) write(OWN_KEY, serializeColors(own));
   setColors({ dark: s.dark, light: s.light });
+}
+
+/** Back to the last own colours. */
+export function applyOwnColors(): void {
+  const { own } = useTheme.getState();
+  if (own) setColors(own);
 }
 
 export function initTheme(): void {

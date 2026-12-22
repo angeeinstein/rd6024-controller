@@ -26,6 +26,34 @@ export const COLOR_SETS: ColorSet[] = [
 ];
 export const STANDARD = COLOR_SETS[0];
 
+export interface NamedColor {
+  name: string;
+  dark: string;
+  light: string;
+}
+
+/** The colours the supply offers for its own screen, by the names and in the order of its menu
+    (Display style › Custom Colors). The supply does not tell its colours over Modbus
+    (docs/hardware/rd6024.md), so they are matched by hand. The shades are ours: each can be read on
+    its theme (tested), so white is near black on the light one. */
+export const SUPPLY_COLORS: NamedColor[] = [
+  { name: 'Red', dark: '#ff5c5c', light: '#d0021b' },
+  { name: 'Green', dark: '#3ddc5a', light: '#127a2e' },
+  { name: 'Blue', dark: '#6f8cff', light: '#1f3fd6' },
+  { name: 'White', dark: '#ffffff', light: '#1f2328' },
+  { name: 'Yellow', dark: '#ffe600', light: '#7d6600' },
+  { name: 'Magenta', dark: '#ff5cff', light: '#b000b0' },
+  { name: 'Cyan', dark: '#00e5ff', light: '#00728a' },
+  { name: 'Light blue', dark: '#8ecbff', light: '#1a6fc4' },
+  { name: 'Gray', dark: '#a0a8b4', light: '#626b77' },
+  { name: 'Brown', dark: '#c98a52', light: '#7b4a1e' },
+  { name: 'Orange', dark: '#ff9a1f', light: '#b04a00' },
+  { name: 'Olive', dark: '#b5b53c', light: '#565e00' },
+  { name: 'Teal', dark: '#1fb5a5', light: '#00695c' },
+  { name: 'Pink', dark: '#ffa3c4', light: '#cc2a78' },
+  { name: 'Maroon', dark: '#dc5a74', light: '#7a0f2b' },
+];
+
 /** The backgrounds the coloured values stand on: --bg2 and --panel of each theme (tested). */
 export const VALUE_BACKGROUNDS: Record<ThemeName, string[]> = { dark: ['#0d1420', '#121a28'], light: ['#f3f5f8', '#ffffff'] };
 
@@ -56,9 +84,16 @@ export function readable(color: string, theme: ThemeName): boolean {
 
 const same = (a: QuantityColors, b: QuantityColors) => COLOR_KEYS.every((k) => a[k] === b[k]);
 
-/** The ready-made set these colours are, in this theme; null for own colours. */
-export function setOf(c: QuantityColors, theme: ThemeName): ColorSet | null {
-  return COLOR_SETS.find((s) => same(s[theme], c)) ?? null;
+/** The ready-made set these colours are, in both themes; null for own colours. */
+export function setOf(c: ColorChoice): ColorSet | null {
+  return COLOR_SETS.find((s) => same(s.dark, c.dark) && same(s.light, c.light)) ?? null;
+}
+
+/** What a quantity's colour is called: one of the supply's colours, or where else it comes from. */
+export function colorName(k: ColorKey, color: string, theme: ThemeName): { supply: string | null; label: string } {
+  const named = SUPPLY_COLORS.find((x) => x[theme] === color);
+  if (named) return { supply: named.name, label: named.name };
+  return { supply: null, label: COLOR_SETS.find((s) => s[theme][k] === color)?.label ?? 'My own' };
 }
 
 /** What is stored in the browser: only the colours that differ from the standard set, so that a

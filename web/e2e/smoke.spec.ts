@@ -282,6 +282,28 @@ test('the step selector sets what − and + do', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+/** The big values that reach over the edge of their field; with `values`, shows those first (in one
+    step with the measurement, so that no new values come in between). */
+const readoutsTooWide = (page: Page, values: string[] = []) =>
+  page.locator('.ro-grid .readout').evaluateAll((all, texts) =>
+    all.flatMap((r, n) => {
+      const value = r.querySelector('.ro-value')!;
+      if (texts[n]) value.firstChild!.textContent = texts[n];
+      const text = r.ownerDocument.createRange();
+      text.selectNodeContents(value);
+      return text.getBoundingClientRect().right > r.getBoundingClientRect().right ? [r.textContent] : [];
+    }), values);
+
+test('the output values fit their fields at full power, on every width', async ({ page }) => {
+  await page.goto('/control');
+  await expect(page.getByTestId('ro-p')).toContainText('W');
+  for (const width of [320, 360, 390, 421, 460, 520, 600, 700, 768, 820, 900, 1000, 1180, 1280, 1500, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await readoutsTooWide(page, ['60.00', '24.00', '1440.0']), `at ${width} px`).toEqual([]);
+    if (width === 360) await shot(page, 'phone-full-power');
+  }
+});
+
 test('the colours of the quantities can be chosen, per theme, and are kept', async ({ page }) => {
   const errors = watchErrors(page);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -300,6 +322,34 @@ test('the colours of the quantities can be chosen, per theme, and are kept', asy
   await page.getByTestId('theme-light').click();
   expect(await css('--c-i')).toBe('#006f99');
   await expect(page.getByTestId('color-hard')).toHaveCount(0);
+  // a colour of the supply by its name: its shade in each theme
+  const list = page.getByTestId('color-p-named');
+  await list.selectOption('Teal');
+  expect(await css('--c-p')).toBe('#00695c');
+  await page.getByTestId('theme-dark').click();
+  expect(await css('--c-p')).toBe('#1fb5a5');
+  await expect(list).toHaveValue('Teal');
+  await expect(page.getByTestId('color-i-named').locator('option:checked')).toHaveText('My own');
+  await shot(page, 'desktop-dark-named-colours');
+  // every control of a row stays inside its card and off its neighbours, whatever the width
+  for (const width of [320, 360, 421, 430, 480, 600, 680, 768, 820, 900, 1024]) {
+    await page.setViewportSize({ width, height: 1500 });
+    if (width === 360 || width === 430 || width === 768) await shot(page, `width-${width}-named-colours`);
+    const faults = await page.getByTestId('color-t').evaluate((row) => {
+      const r = row.getBoundingClientRect();
+      const boxes = [...row.children].map((c) => ({ c: c.className || c.tagName, b: c.getBoundingClientRect() }));
+      const out = boxes.filter(({ b }) => b.left < r.left - 0.5 || b.right > r.right + 0.5).map(({ c }) => `${c} sticks out`);
+      boxes.forEach(({ c, b }, i) =>
+        boxes.slice(i + 1).forEach(({ c: d, b: e }) => {
+          if (b.left < e.right - 0.5 && e.left < b.right - 0.5 && b.top < e.bottom - 0.5 && e.top < b.bottom - 0.5) out.push(`${c} over ${d}`);
+        }),
+      );
+      return out;
+    });
+    expect(faults, `at ${width} px`).toEqual([]);
+    expect(await readoutsTooWide(page), `preview at ${width} px`).toEqual([]);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
   // kept after a reload, and used on the Control screen
   await page.getByTestId('theme-dark').click();
   await page.goto('/control');
@@ -308,8 +358,31 @@ test('the colours of the quantities can be chosen, per theme, and are kept', asy
   await page.goto('/settings/appearance');
   await page.getByRole('button', { name: 'Reset the colour of current' }).click();
   expect(await css('--c-i')).toBe('#56d4dd');
+  await page.getByTestId('color-i').locator('input').fill('#336699');
+  const own = page.getByTestId('color-set-own');
+  await expect(own).toHaveAttribute('aria-pressed', 'true');
+  // a ready-made set keeps the own colours, also over a reload, and "My own" brings them back
   await page.getByTestId('color-set-standard').click();
   expect(await page.evaluate(() => localStorage.getItem('rd6024.colors'))).toBeNull();
+  expect(await css('--c-i')).toBe('#56d4dd');
+  await expect(own).toHaveAttribute('aria-pressed', 'false');
+  await page.reload();
+  await page.getByTestId('color-set-cvd').click();
+  await own.click();
+  expect([await css('--c-i'), await css('--c-p')]).toEqual(['#336699', '#1fb5a5']);
+  await expect(own).toHaveAttribute('aria-pressed', 'true');
+  // own colours made by 0.1.3, which kept no copy, survive a set as well
+  await page.evaluate(() => localStorage.removeItem('rd6024.colors.own'));
+  await page.reload();
+  await page.getByTestId('color-set-vivid').click();
+  await page.reload();
+  await own.click();
+  expect(await css('--c-i')).toBe('#336699');
+  // nobody who never made own colours is offered them
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await expect(page.getByTestId('color-sets')).toBeVisible();
+  await expect(own).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
