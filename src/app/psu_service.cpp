@@ -1794,9 +1794,8 @@ void abort_charge_for_limits_locked(bool lowered, const char *what = kLimitsChan
 
 // The input source's budget as it is now, into the guard. A lower one takes the setpoints down with
 // it at once; an engine whose setpoints no longer fit ends first, as with lowered limits. One whose
-// setpoints still fit goes on: the guard refuses it later if it asks for more. Called with every
-// report of the USB-C reader, every change of the setting, and from the psu task's loop (a chip that
-// went silent). Caller holds g_mtx.
+// setpoints still fit goes on: the guard refuses it later if it asks for more. Called from the psu
+// task's loop (a report of the USB-C reader wakes it) and with every change of the setting. Caller holds g_mtx.
 void apply_input_locked(int64_t now) {
     Service &s = *g_svc;
     const rdc::InputSource::State st = s.input.state(now);
@@ -1815,7 +1814,7 @@ void apply_input_locked(int64_t now) {
         s.state_seq++;
     }
     // One event for a change, at most every 10 s: a source may negotiate several times.
-    if (st == s.input_logged || (st.active && !st.budget_w) ||
+    if (st == s.input_logged || (st.active && !st.source_w) ||
         (s.input_logged_ms >= 0 && now - s.input_logged_ms < 10000)) {
         return;
     }
@@ -1827,7 +1826,7 @@ void apply_input_locked(int64_t now) {
         char src[64], a[16], b[16];
         s.input.text(now, src, sizeof(src));
         rdc::format_number(*st.source_w, a, sizeof(a));
-        rdc::format_number(floorf(*st.budget_w * 10.0f) / 10.0f, b, sizeof(b));
+        rdc::format_number(floorf(*st.budget_w * 10.0f + 0.001f) / 10.0f, b, sizeof(b));
         snprintf(text, sizeof(text), "Input power: %s W (%s), %s W usable at the output.", a, src, b);
     }
     add_event_locked(less ? rdc::EventLevel::warning : rdc::EventLevel::info, "input_power", text);
@@ -2899,7 +2898,7 @@ void add_budget(cJSON *o, const Snap &s) {
     // Rounded down: the number shown is never more than what is allowed.
     std::optional<float> usable = s.input.budget_w;
     if (usable) {
-        *usable = floorf(*usable * 100.0f + 0.01f) / 100.0f;
+        *usable = floorf(*usable * 10.0f + 0.001f) / 10.0f;
     }
     add_num(b, "available_w", usable, 2);
     if (s.input_text[0] != '\0') {
@@ -4609,7 +4608,10 @@ int psu_service_config_apply(const char *json, char *err, size_t err_len) {
     if (cJSON_IsObject(sim)) {
         char *text = cJSON_PrintUnformatted(sim);
         if (text != nullptr) {
-            status = psu_service_sim(PSU_SRC_WEB, text, err, err_len);
+            const int st = psu_service_sim(PSU_SRC_WEB, text, err, err_len);
+            if (st != 200) {
+                status = st; // an earlier failure is kept
+            }
             cJSON_free(text);
         }
     }
@@ -5003,8 +5005,11 @@ void psu_service_input_report(const rdc::PdDevice &dev, const std::optional<rdc:
     }
     Lock lock;
     const int64_t now = now_ms();
+    // Only stored here: a lower budget may end a charge, which needs the psu task's stack.
     g_svc->input.on_chip(now, dev, contract);
-    apply_input_locked(now);
+    if (!(g_svc->input.state(now) == g_svc->input_state)) {
+        wake_task();
+    }
 }
 
 // ================================================================================================

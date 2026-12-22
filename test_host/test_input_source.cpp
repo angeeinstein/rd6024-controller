@@ -104,6 +104,9 @@ TEST(stusb4500) {
   CHECK(c.pd);
   CHECK_NEAR(c.v, 15, 1e-4);
   CHECK_NEAR(c.i, 2.8, 1e-4);
+  b.set(0x29, 0x29, {0x16});  // it negotiates again: no answer, the old value stays
+  CHECK(!pd_read_contract(b, d, c));
+  CHECK_NEAR(c.v, 15, 1e-4);
   b.set(0x29, 0x29, {0x13});       // no agreement
   b.set(0x29, 0x11, {0x03 << 2});  // CC2: 3 A
   REQUIRE(pd_read_contract(b, d, c));
@@ -200,6 +203,55 @@ TEST(a_silent_chip_ends_in_the_fallback) {
   s.on_chip(14000, kDev, PdContract());
   CHECK(s.state(14000).fallback);
   CHECK_EQ(text_of(s, 14000), "no source at the USB-C chip, 15.0 W assumed");
+}
+
+TEST(a_source_weaker_than_the_fallback_counts_at_once) {
+  // Found in review: "nothing attached" counted as 0 W, so 2.5 W looked like a rise from it.
+  PdContract weak;
+  weak.attached = true;
+  weak.v = 5;
+  weak.i = 0.5f;
+  InputSource s;
+  s.configure(0, pd_config(100));
+  s.on_chip(0, kDev, PdContract());
+  CHECK_NEAR(*s.state(0).source_w, 15, 1e-6);
+  s.on_chip(200, kDev, weak);
+  CHECK_NEAR(*s.state(200).source_w, 2.5, 1e-6);
+  s.on_chip(400, kDev, PdContract());  // unplugged: 15 W is more, so only after 2 s
+  CHECK_NEAR(*s.state(400).source_w, 2.5, 1e-6);
+  CHECK_NEAR(*s.state(401 + InputSource::kHoldMs).source_w, 2.5, 1e-6);  // silent: not more either
+  CHECK(s.state(401 + InputSource::kHoldMs).fallback);
+}
+
+TEST(only_what_was_offered_for_two_seconds_counts) {
+  // Found in review: 27 W for 1.9 s, then 100 W, had the 100 W in force after 0.1 s.
+  InputSource s;
+  s.configure(0, pd_config(100));
+  s.on_chip(0, kDev, contract(5, 3));
+  int64_t t = 200;
+  for (; t < 2100; t += 200) s.on_chip(t, kDev, contract(9, 3));
+  for (; t < 2200 + InputSource::kRaiseMs; t += 200) {
+    s.on_chip(t, kDev, contract(20, 5));
+    CHECK(*s.state(t).source_w <= 27.001f);
+  }
+  for (; t < 5000; t += 200) s.on_chip(t, kDev, contract(20, 5));
+  CHECK_NEAR(*s.state(5000).source_w, 100, 1e-4);
+}
+
+TEST(the_old_budget_holds_until_the_chip_answers) {
+  // Found in review: changing from "by hand" to the chip left no budget for 3 s.
+  InputConfig hand;
+  hand.kind = InputKind::manual;
+  hand.source_w = 20;
+  InputSource s;
+  s.configure(0, hand);
+  s.configure(10000, pd_config());
+  CHECK_NEAR(*s.state(10001).budget_w, 15, 1e-4);
+  CHECK(!s.state(10001).source_w.has_value());
+  InputSource answered = s;
+  answered.on_chip(10200, kDev, contract(20, 5));
+  CHECK_NEAR(*answered.state(10200).budget_w, 75, 1e-4);
+  CHECK_NEAR(*s.state(10001 + InputSource::kHoldMs).budget_w, 11.25, 1e-4);  // silent: the fallback
 }
 
 TEST(a_new_kind_forgets_the_chip_a_new_share_does_not) {

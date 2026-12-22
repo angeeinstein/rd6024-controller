@@ -3,14 +3,16 @@
 #include <atomic>
 #include <optional>
 
-#include "driver/i2c_master.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "pd_sink.h"
 #include "pins.h"
 #include "psu_input.h"
+#include "soft_i2c.h"
 
 namespace {
 
@@ -19,87 +21,60 @@ const char *TAG = "input";
 constexpr uint32_t kPeriodMs = 200;   // a lower contract must lower the setpoints before the source trips
 constexpr uint32_t kSearchMs = 1000;  // while no chip is found
 constexpr int kLostReads = 5;         // then the chip is searched again
-constexpr int kXferTimeoutMs = 20;
-constexpr uint32_t kI2cHz = 100000;
 constexpr uint32_t kTaskStack = 4096;
-constexpr UBaseType_t kTaskPriority = 4;
+// Low: a read busy-waits about 1 ms (5 ms for each address on a shorted bus), and everything else may interrupt it.
+constexpr UBaseType_t kTaskPriority = 1;
 
 std::atomic<TaskHandle_t> g_task{nullptr};
 
-class IdfI2c : public rdc::I2cBus {
+class Pins : public rdc::I2cPins {
 public:
-    bool open() {
-        if (bus_ != nullptr) {
-            return true;
+    void open() {
+        if (open_) {
+            return;
         }
-        i2c_master_bus_config_t c = {};
-        c.i2c_port = -1; // any free one
-        c.sda_io_num = PIN_I2C_SDA;
-        c.scl_io_num = PIN_I2C_SCL;
-        c.clk_source = I2C_CLK_SRC_DEFAULT;
-        c.glitch_ignore_cnt = 7;
-        c.flags.enable_internal_pullup = true; // the boards have their own; this keeps an empty bus quiet
-        return i2c_new_master_bus(&c, &bus_) == ESP_OK;
+        gpio_config_t c = {};
+        c.pin_bit_mask = (1ULL << PIN_I2C_SDA) | (1ULL << PIN_I2C_SCL);
+        c.mode = GPIO_MODE_INPUT_OUTPUT_OD;
+        c.pull_up_en = GPIO_PULLUP_ENABLE; // the boards have their own; this keeps an empty bus quiet
+        gpio_set_level(PIN_I2C_SDA, 1);
+        gpio_set_level(PIN_I2C_SCL, 1);
+        open_ = gpio_config(&c) == ESP_OK;
     }
-
     void close() {
-        drop_device();
-        if (bus_ != nullptr) {
-            i2c_del_master_bus(bus_);
-            bus_ = nullptr;
+        if (open_) {
+            gpio_reset_pin(PIN_I2C_SDA);
+            gpio_reset_pin(PIN_I2C_SCL);
+            open_ = false;
         }
     }
+    bool is_open() const { return open_; }
 
-    bool read(uint8_t addr, uint8_t reg, uint8_t *out, size_t len) override {
-        if (bus_ == nullptr) {
-            return false;
-        }
-        if (dev_ == nullptr || addr != addr_) {
-            drop_device();
-            if (i2c_master_probe(bus_, addr, kXferTimeoutMs) != ESP_OK) {
-                return false;
-            }
-            i2c_device_config_t d = {};
-            d.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-            d.device_address = addr;
-            d.scl_speed_hz = kI2cHz;
-            if (i2c_master_bus_add_device(bus_, &d, &dev_) != ESP_OK) {
-                dev_ = nullptr;
-                return false;
-            }
-            addr_ = addr;
-        }
-        return i2c_master_transmit_receive(dev_, &reg, 1, out, len, kXferTimeoutMs) == ESP_OK;
-    }
+    void scl(bool high) override { gpio_set_level(PIN_I2C_SCL, high ? 1 : 0); }
+    void sda(bool high) override { gpio_set_level(PIN_I2C_SDA, high ? 1 : 0); }
+    bool scl_in() override { return gpio_get_level(PIN_I2C_SCL) != 0; }
+    bool sda_in() override { return gpio_get_level(PIN_I2C_SDA) != 0; }
+    void wait() override { esp_rom_delay_us(5); }
 
 private:
-    void drop_device() {
-        if (dev_ != nullptr) {
-            i2c_master_bus_rm_device(dev_);
-            dev_ = nullptr;
-        }
-    }
-
-    i2c_master_bus_handle_t bus_ = nullptr;
-    i2c_master_dev_handle_t dev_ = nullptr;
-    uint8_t addr_ = 0;
+    bool open_ = false;
 };
 
 void task(void *) {
-    // The driver logs every unanswered address as an error; a missing chip is normal here.
-    esp_log_level_set("i2c.master", ESP_LOG_NONE);
-    static IdfI2c bus;
+    static Pins pins;
+    static rdc::SoftI2c bus(pins);
     rdc::PdDevice dev;
     int lost = 0;
     for (;;) {
         if (!psu_service_input_uses_pd()) {
-            bus.close();
+            pins.close();
             dev = rdc::PdDevice();
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
         std::optional<rdc::PdContract> got;
-        if (bus.open()) {
+        pins.open();
+        if (pins.is_open()) {
             if (dev.chip == rdc::PdChip::none) {
                 dev = rdc::pd_detect(bus);
                 lost = 0;

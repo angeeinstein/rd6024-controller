@@ -77,6 +77,9 @@ bool read_stusb(I2cBus& bus, uint8_t addr, PdContract& c) {
     c.i = static_cast<float>((r >> 10) & 0x3FF) * 0.01f;  // the operating current
     return true;
   }
+  // Evaluating, requesting, waiting for the new voltage: a source may offer again at any time, and the
+  // old agreement holds meanwhile. No answer, so the last value stays (InputSource::kHoldMs).
+  if (state >= 0x15 && state <= 0x17) return false;
   uint8_t cc = 0;
   if (!bus.read(addr, kStusbCcStatus, &cc, 1)) return false;
   const uint8_t cc1 = cc & 0x03, cc2 = (cc >> 2) & 0x03;

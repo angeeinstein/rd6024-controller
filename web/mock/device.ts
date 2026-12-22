@@ -210,7 +210,7 @@ export class MockDevice {
   pdContract = { v: 20, i: 3.25 };
   get budgetW(): number | null {
     const w = this.sourceW();
-    return w === null ? null : Math.floor(w * this.inputSource.usable_pct + 1e-6) / 100;
+    return w === null ? null : Math.floor((w * this.inputSource.usable_pct) / 10 + 1e-6) / 10;
   }
   private sourceW(): number | null {
     const c = this.inputSource;

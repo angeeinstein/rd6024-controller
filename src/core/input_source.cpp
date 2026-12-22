@@ -8,6 +8,14 @@
 
 namespace rdc {
 
+namespace {
+
+// The power a report stands for: nothing attached counts as the fallback, not as 0 W, so a weaker
+// source that is then plugged in is a drop.
+float counted_w(const PdContract& c) { return c.attached ? c.power_w() : InputSource::kFallbackW; }
+
+}  // namespace
+
 const char* input_kind_name(InputKind k) {
   switch (k) {
     case InputKind::manual: return "manual";
@@ -39,6 +47,7 @@ bool InputConfig::valid(char* why, size_t len) const {
 
 void InputSource::configure(int64_t now_ms, const InputConfig& c) {
   const bool again = c.kind != cfg_.kind;
+  if (again) carried_w_ = state(now_ms).budget_w;
   cfg_ = c;
   if (!again) return;  // another share only: what the chip said stays true
   dev_ = PdDevice();
@@ -54,18 +63,20 @@ void InputSource::on_chip(int64_t now_ms, const PdDevice& dev, const std::option
   const bool silent = last_answer_ms_ < 0 || now_ms - last_answer_ms_ > kHoldMs;
   dev_ = dev;
   last_answer_ms_ = now_ms;
-  const float p = c->power_w();
-  if (silent || !in_use_ || p <= in_use_->power_w()) {
+  const float p = counted_w(*c);
+  if (silent || !in_use_ || p <= counted_w(*in_use_)) {
     in_use_ = c;
     higher_.reset();
     return;
   }
-  // The clock starts again when the offer drops, not when it rises once more.
-  if (!higher_ || p < higher_->power_w()) higher_since_ms_ = now_ms;
-  higher_ = c;
-  if (now_ms - higher_since_ms_ >= kRaiseMs) {
-    in_use_ = c;
-    higher_.reset();
+  if (!higher_) higher_since_ms_ = now_ms;
+  if (!higher_ || p < counted_w(*higher_)) higher_ = c;
+  if (now_ms - higher_since_ms_ < kRaiseMs) return;
+  in_use_ = higher_;
+  higher_.reset();
+  if (p > counted_w(*in_use_)) {  // still more than that: the next two seconds begin
+    higher_ = c;
+    higher_since_ms_ = now_ms;
   }
 }
 
@@ -79,11 +90,16 @@ InputSource::State InputSource::state(int64_t now_ms) const {
     if (in_use_ && in_use_->attached && !silent) {
       s.source_w = in_use_->power_w();
     } else if (in_use_ || silent) {
-      s.source_w = kFallbackW;
+      // Silent: never more than the last thing it said.
+      s.source_w = in_use_ ? std::fmin(kFallbackW, counted_w(*in_use_)) : kFallbackW;
       s.fallback = true;
     }
   }
-  if (s.source_w) s.budget_w = *s.source_w * cfg_.usable_pct / 100.0f;
+  if (s.source_w) {
+    s.budget_w = *s.source_w * cfg_.usable_pct / 100.0f;
+  } else if (cfg_.kind == InputKind::usb_pd) {
+    s.budget_w = carried_w_;
+  }
   return s;
 }
 
@@ -96,7 +112,7 @@ void InputSource::text(int64_t now_ms, char* out, size_t len) const {
     b.s("looking for the USB-C chip");
   } else if (s.fallback) {
     const bool silent = now_ms - (last_answer_ms_ >= 0 ? last_answer_ms_ : start_ms_) > kHoldMs;
-    b.s(silent ? "the USB-C chip does not answer, " : "no source at the USB-C chip, ").n(kFallbackW).s(" W assumed");
+    b.s(silent ? "the USB-C chip does not answer, " : "no source at the USB-C chip, ").n(*s.source_w).s(" W assumed");
   } else {
     b.s(in_use_->pd ? "USB-C PD " : "USB-C without PD ").n(in_use_->v).s(" V ").n(in_use_->i).s(" A");
   }

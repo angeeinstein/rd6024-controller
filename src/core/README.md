@@ -46,6 +46,7 @@ pieces fit together, as the firmware's `psu` task will use them.
 | `tz_rule` | The controller's time zone (a POSIX rule) and when the supply's clock needs setting |
 | `input_source` | Where the supply's own power comes from (none, by hand, USB-C chip) and the budget that follows for the guard |
 | `pd_sink` | Reads what a USB-C power delivery chip agreed on (HUSB238, STUSB4500, AP33772S) |
+| `soft_i2c` | I2C master in software for the expansion bus: every wait has an end |
 | `history` | Ring buffer of samples per channel, `since` queries and min/max/mean buckets |
 | `events` | Ring of events with increasing ids |
 | `charge_profile` | Charge profiles (data for one of four methods), batteries, validation, OCV helpers, the built-in profiles |

@@ -31,7 +31,7 @@ The supply can be fed from a source with limited power, such as a USB-C charger 
 | Source | Use it when |
 |---|---|
 | **Strong enough for the supply** | The source can deliver everything the supply can. Only the limits above apply. This is the setting at first. |
-| **Limited, power set by hand** | You know the power of the source: type it in. |
+| **Limited, set by hand** | You know the power of the source: type it in. |
 | **USB-C, read from its chip** | A USB-C power delivery chip (HUSB238, STUSB4500 or AP33772S) is wired to the controller: data to pin 8, clock to pin 9. The controller reads what the charger agreed to deliver. It has not been tried on real hardware yet. |
 
 **Usable at the output** is the share of the source's power that may be used. 75 % covers the losses of the converter (about 8 %) and of the supply (about 10 %), and a reserve of 10 %. Raise it only when you have measured less loss.
@@ -40,7 +40,7 @@ With the USB-C chip:
 
 * A lower offer counts at once. Setpoints above it are lowered, and a charge or a program that no longer fits stops.
 * A higher offer counts after 2 seconds.
-* When the chip does not answer for 3 seconds, or no charger is connected to it, 15 W are assumed.
+* When the chip does not answer for 3 seconds, or no charger is connected to it, 15 W are assumed (or the last value, if that was less).
 
 The controller only reads the chip and never asks the charger for another voltage: which voltage your converter can take is set on the USB-C board.
 

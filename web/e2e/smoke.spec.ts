@@ -466,7 +466,7 @@ test('the input source: by hand, then the USB-C chip, and back to none', async (
   await card.getByTestId('input-w').fill('65');
   await card.getByTestId('input-pct').fill('75');
   await card.getByTestId('input-save').click();
-  await expect(card.getByTestId('input-avail')).toHaveText(/48\.[78] W/);
+  await expect(card.getByTestId('input-avail')).toHaveText('48.7 W');
   await card.getByTestId('input-source').selectOption('usb_pd');
   await expect(card.getByTestId('input-w')).toHaveCount(0);
   await card.getByTestId('input-save').click();

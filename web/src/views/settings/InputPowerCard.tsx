@@ -26,7 +26,14 @@ export function InputPowerCard({ data, input, reload }: { data: LimitsInfo; inpu
     setW(input.source_w === null ? '' : String(input.source_w));
     setPct(String(input.usable_pct));
   };
-  useEffect(reset, [input]);
+  // Only a changed setting resets the fields, not every reload (the other card saves, the chip answers).
+  useEffect(reset, [input.source, input.source_w, input.usable_pct]);
+  // The chip's name comes with the settings, and it is found a moment after the source was chosen.
+  const now = budget?.text ?? null;
+  const missing = input.source === 'usb_pd' && !input.chip;
+  useEffect(() => {
+    if (missing && now) reload();
+  }, [now, missing]);
   const changed =
     source !== input.source ||
     (source === 'manual' && w.trim() !== (input.source_w === null ? '' : String(input.source_w))) ||
@@ -53,7 +60,7 @@ export function InputPowerCard({ data, input, reload }: { data: LimitsInfo; inpu
           <span>Source</span>
           <select value={source} disabled={!admin} onChange={(e) => setSource(e.target.value as InputSettings['source'])} data-testid="input-source">
             <option value="none">Strong enough for the supply</option>
-            <option value="manual">Limited, power set by hand</option>
+            <option value="manual">Limited, set by hand</option>
             <option value="usb_pd">USB-C, read from its chip</option>
           </select>
         </label>

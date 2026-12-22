@@ -6,10 +6,13 @@
 //
 // With a USB-C chip the power of the source follows what was agreed on:
 //   less than before: at once, so the setpoints come down before the source switches off
-//   more than before: after it has stayed for kRaiseMs, because sources renegotiate in steps
+//   more than before: after kRaiseMs, and then the least offered in that time, because sources
+//     renegotiate in steps
 //   the chip does not answer: the last value for kHoldMs, then kFallbackW (5 V x 3 A at most
-//     can be drawn without an agreement)
-//   nothing known yet after a start: no budget for kHoldMs, then kFallbackW
+//     can be drawn without an agreement), or the last value if that was less
+//   nothing attached to the chip: kFallbackW
+//   nothing known yet: the budget from before the change (none after a start) for kHoldMs, then
+//     kFallbackW
 //
 // Portable, no clock: time is passed in.
 #pragma once
@@ -71,7 +74,8 @@ class InputSource {
   int64_t start_ms_ = 0;
   int64_t last_answer_ms_ = -1;       // -1: none yet
   std::optional<PdContract> in_use_;
-  std::optional<PdContract> higher_;  // seen, not used yet
+  std::optional<PdContract> higher_;  // more than in_use_: the least seen since higher_since_ms_
+  std::optional<float> carried_w_;    // the budget before the change to the chip, until it answers
   int64_t higher_since_ms_ = 0;
 };
 

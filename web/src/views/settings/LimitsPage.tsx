@@ -33,9 +33,11 @@ export default function LimitsPage() {
   const pinOn = usePinRequired();
   const [edit, setEdit] = useState<Edit | null>(null);
   const initial = (d: LimitsInfo): Edit => ({ v_max: userOf(d, 'v_max'), i_max: userOf(d, 'i_max'), p_max: userOf(d, 'p_max') });
+  // Only changed limits reset the fields, not every reload (the input power card saves too).
+  const stored = data ? FIELDS.map((f) => userOf(data, f.k)).join('|') : null;
   useEffect(() => {
     if (data) setEdit(initial(data));
-  }, [data]);
+  }, [stored]);
   const changed = !!data && !!edit && FIELDS.some((f) => edit[f.k].trim() !== userOf(data, f.k));
   const bad = (d: LimitsInfo, k: K) => {
     const t = edit?.[k].trim() ?? '';
