@@ -45,7 +45,7 @@ exactly this), **dashboard** (only a person). A person in the dashboard may alwa
 |---|---|---|
 | Output | `get_status`, `set_output`, `set_protection` (OVP, OCP), `get_presets`, `save_preset`, `recall_preset`, `get_auto_off`, `set_auto_off` | free |
 | | `emergency_stop` | always |
-| | `release_stop`, `reset_protection` | free, but only as these actions of their own |
+| | `release_stop`, `reset_protection` | ask first (Benchlink's level `explicit`), each an action of its own |
 | Limits | `get_limits` | free |
 | | `set_limits` | ask first |
 | Charging | `list_charge_profiles`, `list_batteries`, `check_charge`, `get_charge_status`, `get_charge_history`, `stop_charge` | free |
@@ -137,8 +137,8 @@ says in its description what it does when the connection is lost.
 
 **B20. Who may reset a protection (documents, dashboard).** The roadmap sets `reset_protection` to
 "only a person". The owner wants AI agents to be able to do it, as an action of its own.
-*Suggestion:* the device chooses the level; "only a person" stays the suggestion for devices without
-this rule. The description of the trait says that a reset never switches the output on.
+*Suggestion:* `reset_protection` and `release_stop` may be `explicit`; the device chooses. "Only a
+person" stays the suggestion for devices without this rule. The description of the trait says that a reset never switches the output on.
 
 ### Makes it good to use from the dashboard
 
@@ -199,7 +199,8 @@ the controller reconnects, which works, but shows it offline for a moment.
 
 ## Decided by the owner (2026-12-22)
 
-- **AI agents may release a STOP and reset a protection**, but only as an explicit action of its own.
+- **AI agents may release a STOP and reset a protection**, but only as an explicit action of its own
+  (level `explicit`: a separate, deliberate call).
   Most trips are a wrong setting or a short touch, and nobody should have to walk to the device for
   that.
 - **The output goes on when Benchlink is gone**, with the setting to switch it off after a time.
