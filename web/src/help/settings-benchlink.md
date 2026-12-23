@@ -41,7 +41,7 @@ Everything goes through the same limits and checks as this page: a value above y
 
 - **A tripped protection stays locked for Benchlink** until it is reset as a step of its own, or until you switch the output on again here or at the supply. Switching the output off does not count as a reset.
 - **STOP always works**, also from Benchlink. It does the same as the button here: the output goes off, everything ends, and the output stays locked until somebody releases the STOP. Benchlink reports success only when the supply confirms that the output is off; otherwise it says that this is not known.
-- **Releasing a STOP or resetting a protection is always a step of its own.** No other action does it on the way, and afterwards the output is still off. A STOP can be released from there only while the supply answers and its output is off.
+- **Releasing a STOP or resetting a protection is always a step of its own.** No other action does it on the way, and afterwards the output is still off. A STOP can be released from there only when the supply has confirmed it and the output is off.
 - In the Benchlink dashboard you can take rights away from AI agents, or make the supply read-only.
 - The events say who asked, such as "Benchlink (Claude)" or a person's login name.
 - The dashboard shows panels for the output, charging, programs and recordings. Its **own page** link opens this controller's page; it works only in the same network.

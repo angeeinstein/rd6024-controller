@@ -203,7 +203,8 @@ bool WaitRule::step(int64_t now_ms, std::optional<float> v) {
   }
   if (since_ms_ >= 0 && within) {
     const float lo = std::min(lo_, *v), hi = std::max(hi_, *v);
-    if (hi - lo > *within) since_ms_ = -1;
+    // One step of the reading is a little more than that as a float: 12.01 - 12.00 > 0.01.
+    if (hi - lo > *within * 1.001f + 1e-5f) since_ms_ = -1;
     lo_ = lo;
     hi_ = hi;
   }

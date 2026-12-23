@@ -209,9 +209,11 @@ class BenchDevice {
   void respond(Op op, Reply& r, Answer& a);
   void finish_settled(Open& o, bool in_time);
   void quick(Reply& r, Request& q, Answer& a);
-  static const char* program_of(Args& a, JsonObject to);
+  static const char* program_of(Args& a, const JsonDocument& more, std::string& body);
   void start_waiting(Args& a, Reply& r);
-  void step_waiting(Open& o);
+  void step_waiting(Open& o, bool first);
+  // The time now, also in the middle of a tick: sending a long answer takes seconds, with requests in between.
+  int64_t now() const { return now_ms_ + static_cast<uint32_t>(net_.millis() - tick_ms_); }
   void finish_waiting(Open& o, bool reached, std::string text);
   void finish_stop(Open& o, bool in_time);
   void apply_limits();
@@ -225,6 +227,8 @@ class BenchDevice {
 
   Backend& be_;
   Ratings rat_;
+  benchlink::Platform& net_;
+  uint32_t tick_ms_ = 0;
   benchlink::JsonMemory mem_;  // big documents go to the external memory
   benchlink::Device dev_;
   std::string local_url_;

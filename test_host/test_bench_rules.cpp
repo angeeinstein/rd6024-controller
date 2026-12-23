@@ -265,3 +265,19 @@ TEST(a_reset_that_failed_leaves_the_trip) {
   t.on_status(Protection::none, false, true);
   CHECK(t.latched() == Protection::none);
 }
+
+TEST(steady_within_exactly_one_step) {
+  for (float v : {1.0f, 3.3f, 5.0f, 12.0f, 24.0f, 59.99f})
+    for (float step : {0.01f, 0.001f, 0.0001f}) {
+      WaitRule r;
+      r.within = step;
+      r.for_ms = 1000;
+      bool done = false;
+      for (int k = 0; k <= 5; ++k) done = r.step(k * 250, k % 2 ? v + step : v);
+      CHECK(done);
+      WaitRule more;
+      more.within = step;
+      more.for_ms = 1000;
+      for (int k = 0; k <= 5; ++k) CHECK(!more.step(k * 250, k % 2 ? v + 2 * step : v));
+    }
+}

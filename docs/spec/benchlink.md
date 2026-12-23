@@ -47,7 +47,7 @@ library 0.2.0, the hub and the dashboard.
   the output stays locked until somebody releases it. It is given first, before anything else is
   looked at. The answer then waits up to 2 s for the supply: "the output is off, confirmed", or an error
   that says that STOP is active but the output is not known to be off.
-- A STOP can be released only while the supply answers and reads "off".
+- A STOP can be released only while the supply answers, reads "off", and nothing is still on its way to it.
 - While a charge or a program controls the output, `set_output` is refused with a sentence that
   says why.
 - **Releasing a STOP or a tripped protection** is always its own action, for people and AI agents
@@ -119,7 +119,8 @@ them at once. The guard checks every setpoint all the same.
   levels, except `benchlink_*` ones about the connection and who asked. An event that ends a condition
   clears its alarm in the dashboard (B3): `protection_reset` clears `protection_tripped`,
   `stop_released` clears `stop`, `link_restored` clears `link_lost`, the start of a charge or a
-  program clears how the last one ended, and so on. This is only a display and releases nothing.
+  program clears how the last one ended, and so on. `protection_reset` comes only when the supply
+  confirms the reset, or when somebody has switched the output on again. This is only a display and releases nothing.
 
 ## Part B: suggested changes in Benchlink
 

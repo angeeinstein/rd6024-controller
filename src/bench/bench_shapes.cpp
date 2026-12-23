@@ -17,6 +17,8 @@ bool lift(JsonDocument& d, const char* key) {
   if (!d[key].is<JsonObjectConst>()) return false;
   JsonDocument inner(d.allocator());
   inner.set(d[key]);
+  for (const char* beside : {"recording", "record_note"})  // of a start with a recording (recorder_annotate)
+    if (std::strcmp(key, beside) != 0 && !d.as<JsonObjectConst>()[beside].isUnbound()) inner[beside] = d[beside];
   d = std::move(inner);
   return true;
 }
@@ -150,7 +152,10 @@ bool has_shape(Op op) {
 
 void shape(Op op, JsonDocument& d, std::optional<float> progress) {
   switch (op) {
-    case Op::programs: return rename(d, "programs", "sequences");
+    case Op::programs:
+      rename(d, "programs", "sequences");
+      for (JsonObject p : d["sequences"].as<JsonArray>()) p.remove("notes");  // long; get_sequence has them
+      return;
     case Op::battery_history: return rename(d, "sessions", "charges");
     case Op::recordings:
       for (JsonObject r : d["recordings"].as<JsonArray>()) entry(r);

@@ -67,6 +67,7 @@ class Sim : public Backend {
     if (!settled(false)) failures_++;  // a STOP drops the settings on their way
     s_.stop_latched = true;
     switch_off();
+    settle_ = p_.millis() + settle_ms_;
     fprintf(stderr, "sim: STOP\n");
   }
   void quick(const Request& r, Answer& a) override {
@@ -236,16 +237,16 @@ class Sim : public Backend {
       case Op::charge_get:
       case Op::charge_start:
         if (r.op == Op::charge_start) charge_ = true;
-        j = charge_ ? R"({"charge":{"active":true,"battery":{"id":"b1","name":"Drone pack 1"},"phase":"cc","phase_name":"constant current","outcome":"running","text":"Charging at 2.50 A.","elapsed_ms":1234,"phase_ms":600,"remaining_ms":null,"v":15.9,"i":2.5,"ah":0.86,"wh":13.4,"soc":0.48}})"
+        j = charge_ ? R"({"charge":{"active":true,"battery":{"id":"b1","name":"Drone pack 1"},"phase":"cc","phase_name":"constant current","outcome":"running","text":"Charging at 2.50 A.","elapsed_ms":1234,"phase_ms":600,"remaining_ms":null,"v":15.9,"i":2.5,"ah":0.86,"wh":13.4,"soc":0.48},"recording":"r7"})"
                     : R"({"charge":null})";
         break;
-      case Op::programs: j = R"({"programs":[{"id":"builtin:soft-start-12v","name":"Soft start","steps":3}]})"; break;
+      case Op::programs: j = R"({"programs":[{"id":"builtin:soft-start-12v","name":"Soft start","steps":3,"notes":"Long."}]})"; break;
       case Op::program_create: j = R"({"info":{"id":"p3","name":"Sweep","steps":2}})"; break;
       case Op::run_check: j = R"({"check":{"ok":true,"message":"Ready: 2 steps.","problems":[],"program":{"steps":[{"repeat":{"times":2,"steps":[{"repeat":{"times":2,"steps":[{"repeat":{"times":2,"steps":[{"repeat":{"times":2,"steps":[{"hold":{"time_s":1}}]}}]}}]}}]}}]},"revision":null}})"; break;
       case Op::run_get:
       case Op::run_start:
         if (r.op == Op::run_start) run_ = true;
-        j = run_ ? R"({"run":{"id":7,"kind":"program","name":"Sweep","outcome":"finishing","text":"Step 1 of 2.","elapsed_ms":15000,"max_duration_s":60,"step":{"index":0,"count":2,"kind":"set","repeat":[]},"v":1,"i":0.1}})"
+        j = run_ ? R"({"run":{"id":7,"kind":"program","name":"Sweep","outcome":"finishing","text":"Step 1 of 2.","elapsed_ms":15000,"max_duration_s":60,"step":{"index":0,"count":2,"kind":"set","repeat":[]},"v":1,"i":0.1},"recording":null,"record_note":"There is room for only 3 min of recording; the run starts without one."})"
                  : R"({"run":{"id":7,"kind":"program","name":"Sweep","outcome":"done","text":"Done.","elapsed_ms":60000,"max_duration_s":60,"step":null,"v":null,"i":null}})";
         break;
       case Op::run_results: j = R"({"columns":["t_s","step","v_set","i_set","v","i","p","samples","cc","at_stop"],"rows":[[1.5,2,5,1,4.99,0.1,0.5,3,false,false]],"run":{"id":7,"name":"Sweep"}})"; break;

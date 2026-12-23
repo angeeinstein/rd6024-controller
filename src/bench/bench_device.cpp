@@ -154,7 +154,7 @@ void Text::adopt(char* malloced) {
 }
 
 BenchDevice::BenchDevice(benchlink::Platform& platform, Backend& backend, const Identity& id, const Ratings& ratings)
-    : be_(backend), rat_(ratings), mem_(platform), dev_(platform), local_url_(id.local_url) {
+    : be_(backend), rat_(ratings), net_(platform), mem_(platform), dev_(platform), local_url_(id.local_url) {
   char about[480];
   char lost[120];
   if (id.off_after_s == 0) {
@@ -186,7 +186,7 @@ BenchDevice::BenchDevice(benchlink::Platform& platform, Backend& backend, const 
             Open* o = open_slot();
             if (o == nullptr) return r.error("STOP is given and stays active. Whether the output is off could not be watched: ask with get_status.");
             o->wait = Wait::stop;
-            o->until_ms = now_ms_ + kStopMs;
+            o->until_ms = now() + kStopMs;
             o->reply = r;
             r.defer();
           },
@@ -274,12 +274,14 @@ void BenchDevice::add_output() {
         if (view_.state.link != LinkState::ok || !view_.state.on)
           return r.error("The supply does not answer, so it is not known whether the output is off. The STOP stays active.");
         if (*view_.state.on) return r.error("The output still reads on. The STOP stays active: look at the supply.");
+        if (!be_.settled(false))  // this "off" may have been read before the STOP reached the supply
+          return r.error("The supply has not confirmed the STOP yet, so it stays active. Try again in a moment.");
         Request q;
         q.op = Op::stop_release;
         Answer a;
         quick(r, q, a);
         if (a.status != 200) return respond(q.op, r, a);
-        wait_settled(r, q.op, 0);  // the STOP may still be on its way to the supply
+        wait_settled(r, q.op, 0);
       });
   dev_.action("reset_protection",
               "Clear a tripped protection (OVP, OCP or over-temperature). The output stays off: switching it on is a "
@@ -542,7 +544,7 @@ void BenchDevice::add_batteries() {
       .optionsFrom("list_batteries", "batteries")
       .string("name", 31)
       .string("profile_id", 47, "The charge profile, as list_charge_profiles gives it")
-      .optionsFrom("list_charge_profiles", "profiles")
+      .optionsFrom("list_charge_profiles", "profiles", "profile_id")
       .integer("cells", 1, 64, nullptr, "Cells in series")
       .number("capacity_ah", 0.001, 10000, "Ah")
       .number("max_charge_a", 0, 1000, "A", "Highest charge current; 0: the profile decides")
@@ -619,11 +621,20 @@ constexpr const char* kAbortIf = BENCH_CONDITIONS("Any of them ends it early, ou
 
 }  // namespace
 
-// {"program_id": ...} or {"program": {...}}. Returns what is wrong, or nullptr.
-const char* BenchDevice::program_of(Args& a, JsonObject to) {
+// The body {"program_id": ...} or {"program": {...}}, with `more` in it. The program goes from the message
+// straight into the text: a copy as a JsonDocument needs about 2 KB of stack for each loop in it, and how
+// deep it goes is checked only later. Returns what is wrong, or nullptr.
+const char* BenchDevice::program_of(Args& a, const JsonDocument& more, std::string& body) {
   if (a.has("sequence_id") == a.has("program")) return "Give either sequence_id (a stored program) or program (a whole one).";
-  if (a.has("program")) to["program"] = a.object("program");
-  else to["program_id"] = a.string("sequence_id");
+  body = a.has("program") ? "{\"program\":" : "{\"program_id\":";
+  std::string part;
+  serializeJson(a.raw()[a.has("program") ? "program" : "sequence_id"], part);
+  body += part;
+  for (JsonPairConst p : more.as<JsonObjectConst>()) {
+    serializeJson(p.value(), part);
+    body += std::string(",\"") + p.key().c_str() + "\":" + part;
+  }
+  body += "}";
   return nullptr;
 }
 
@@ -686,17 +697,15 @@ void BenchDevice::add_programs() {
       .optionsFrom("list_sequences", "sequences")
       .object("program", kProgramHere)
       .handler([this](Args& a, Reply& r) {
-        JsonDocument d(&mem_);
-        if (const char* wrong = program_of(a, d.to<JsonObject>())) {  // in the form of a check: it cannot run
+        Request q;
+        if (const char* wrong = program_of(a, JsonDocument(), q.body)) {  // in the form of a check: it cannot run
           r.text(wrong);
           JsonObject j = r.json();
           j["ok"] = false;
           j["message"] = wrong;
           return r.send();
         }
-        Request q;
         q.op = Op::run_check;
-        serializeJson(d, q.body);
         run(r, std::move(q));
       });
   dev_.action("get_sequence_status", "The running program or constant power, or the last one: step, time, measured values and how it ended.")
@@ -732,13 +741,12 @@ void BenchDevice::add_program_runs() {
       .boolean("record", "Record it")
       .handler([this](Args& a, Reply& r) {
         if (blocked(r, true)) return;
-        JsonDocument d(&mem_);
-        if (const char* wrong = program_of(a, d.to<JsonObject>())) return r.error(wrong);
-        if (a.has("revision") && a.has("sequence_id")) d["revision"] = a.string("revision");
-        if (a.boolean("record")) d["record"].to<JsonObject>();
+        JsonDocument more;
+        if (a.has("revision") && a.has("sequence_id")) more["revision"] = a.string("revision");
+        if (a.boolean("record")) more["record"].to<JsonObject>();
         Request q;
+        if (const char* wrong = program_of(a, more, q.body)) return r.error(wrong);
         q.op = Op::run_start;
-        serializeJson(d, q.body);
         run(r, std::move(q));
       });
   dev_.action("run_constant_power",
@@ -768,6 +776,7 @@ void BenchDevice::add_program_runs() {
           if (a.has(k)) p[k] = a.raw()[k];
         if (a.has("adjust")) p["adjust"] = lower(a.string("adjust"));
         if (a.boolean("record")) b.object("record");
+        if (b.doc().overflowed()) return r.error("The controller has no memory for this now. Try again in a moment.");
         Request q;
         q.op = Op::run_start;
         q.body = b.str();
@@ -829,8 +838,8 @@ void BenchDevice::start_waiting(Args& a, Reply& r) {
   if (a.has("within")) o->rule.within = static_cast<float>(a.number("within"));
   const double for_s = a.number("for_s", a.has("within") ? 5 : 0), timeout_s = a.number("timeout_s", 60);
   o->rule.for_ms = static_cast<int64_t>(for_s * 1000);
-  o->since_ms = now_ms_;
-  o->until_ms = now_ms_ + static_cast<int64_t>(timeout_s * 1000);
+  o->since_ms = now();
+  o->until_ms = now() + static_cast<int64_t>(timeout_s * 1000);
   o->stopped = view_.state.stop_latched;
   o->tripped = tripped(view_);
   if (a.has("within") && for_s <= 0) {
@@ -843,19 +852,19 @@ void BenchDevice::start_waiting(Args& a, Reply& r) {
   }
   o->reply = r;
   r.defer();
-  step_waiting(*o);
+  step_waiting(*o, true);
 }
 
-void BenchDevice::step_waiting(Open& o) {
+void BenchDevice::step_waiting(Open& o, bool first) {
   const mqtt::State& s = view_.state;
   const bool live = s.link == LinkState::ok;
   std::optional<float> v;
   switch (o.until) {
     case Until::charge_end:
-      if (!view_.charge_active) return finish_waiting(o, true, now_ms_ == o.since_ms ? "No charge is running." : "The charge has ended.");
+      if (!view_.charge_active) return finish_waiting(o, true, first ? "No charge is running." : "The charge has ended.");
       break;
     case Until::program_end:
-      if (!view_.run_active) return finish_waiting(o, true, now_ms_ == o.since_ms ? "No program and no constant power is running." : "The program has ended.");
+      if (!view_.run_active) return finish_waiting(o, true, first ? "No program and no constant power is running." : "The program has ended.");
       break;
     case Until::output_off:
       if (live && s.on && !*s.on) return finish_waiting(o, true, "The output is off.");
@@ -869,9 +878,9 @@ void BenchDevice::step_waiting(Open& o) {
   if (o.until >= Until::voltage_v) {
     if (s.stop_latched && !o.stopped) return finish_waiting(o, false, "STOP was pressed: the waiting ends.");
     if (tripped(view_) && !o.tripped) return finish_waiting(o, false, std::string("The ") + protection_words(trip_of(view_)) + " tripped: the waiting ends.");
-    if (o.rule.step(now_ms_, live ? v : std::nullopt)) return finish_waiting(o, true, "Reached.");
+    if (o.rule.step(now(), live ? v : std::nullopt)) return finish_waiting(o, true, "Reached.");
   }
-  if (now_ms_ < o.until_ms) return;
+  if (now() < o.until_ms) return;
   finish_waiting(o, false, live ? "Not reached in this time." : "Not reached in this time: the supply does not answer.");
 }
 
@@ -894,7 +903,7 @@ void BenchDevice::finish_waiting(Open& open, bool reached, std::string text) {
   r.text(text);
   JsonObject j = r.json();
   j["reached"] = reached;
-  j["waited_s"] = std::round(static_cast<double>(now_ms_ - o.since_ms) / 100.0) / 10.0;
+  j["waited_s"] = std::round(static_cast<double>(now() - o.since_ms) / 100.0) / 10.0;
   j["message"] = text;
   if (charge || o.until == Until::program_end) j[charge ? "charge" : "sequence"] = d;
   else status_json(j["status"].to<JsonObject>());
@@ -1102,7 +1111,7 @@ void BenchDevice::add_controller() {
         if (Open* o = open_slot()) {
           o->wait = Wait::update;
           o->op = Op::update_result;
-          o->until_ms = now_ms_ + kUpdateMs;
+          o->until_ms = now() + kUpdateMs;
           o->reply = r;
           r.defer();
         } else {
@@ -1158,16 +1167,16 @@ void BenchDevice::add_channels() {
 // ---- requests ------------------------------------------------------------------------------------
 
 void BenchDevice::refresh(bool now) {
-  if (!now && viewed_ms_ >= 0 && now_ms_ - viewed_ms_ < kViewMs) return;
-  viewed_ms_ = now_ms_;
+  if (!now && viewed_ms_ >= 0 && this->now() - viewed_ms_ < kViewMs) return;
+  viewed_ms_ = this->now();
   be_.view(view_);
-  auto track = [this](bool active, int64_t& since) { since = !active ? -1 : since < 0 ? now_ms_ : since; };
+  auto track = [this](bool active, int64_t& since) { since = !active ? -1 : since < 0 ? this->now() : since; };
   track(view_.state.stop_latched, stop_since_ms_);
   track(tripped(view_), trip_since_ms_);
 }
 
 std::string BenchDevice::for_how_long(int64_t since_ms) const {
-  const long s = static_cast<long>((now_ms_ - since_ms) / 1000);
+  const long s = static_cast<long>((now() - since_ms) / 1000);
   char b[48];
   if (since_ms < 0 || s < 1) return "";
   if (s < 120) snprintf(b, sizeof(b), " for %ld s", s);
@@ -1288,7 +1297,7 @@ void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string t
   }
   o->wait = Wait::settle;
   o->op = op;
-  o->until_ms = now_ms_ + kSettleMs;
+  o->until_ms = now() + kSettleMs;
   o->failures = failures;
   o->text = std::move(text);
   o->on = on;
@@ -1306,7 +1315,7 @@ void BenchDevice::done(uint32_t ticket, Answer&& a) {
     }
     if ((o.op == Op::limits_set || o.op == Op::preset_put) && a.status == 200) {
       o.wait = Wait::settle;  // a lowered setpoint or the preset goes to the supply first
-      o.until_ms = now_ms_ + kSettleMs;
+      o.until_ms = now() + kSettleMs;
       return;
     }
     Reply r = o.reply;
@@ -1437,14 +1446,16 @@ void BenchDevice::answer_limits(Reply& r, const Open& o, bool sure) {
 void BenchDevice::respond(Op op, Reply& r, Answer& a) {
   if (a.status == 200 && !a.csv && a.json.size() > 0 && has_shape(op)) {
     JsonDocument d(&mem_);
-    if (deserializeJson(d, a.json.data(), a.json.size(), DeserializationOption::NestingLimit(40))) {
-      return r.error("The controller has no memory for this answer now. Try again in a moment.");
+    if (const DeserializationError e = deserializeJson(d, a.json.data(), a.json.size(), DeserializationOption::NestingLimit(40))) {
+      return r.error(e == DeserializationError::NoMemory ? "The controller has no memory for this answer now. Try again in a moment."
+                                                         : "The controller could not read its own answer. Please report this with the action's name.");
     }
     refresh(true);  // the progress of a program that has just started or ended
     shape(op, d, view_.run_active ? view_.run_progress : std::nullopt);
-    const char* say = d["text"] | (d["message"] | "");
+    std::string say = d["text"] | (d["message"] | "");
+    if (d["record_note"].is<const char*>()) say += std::string(say.empty() ? "" : " ") + d["record_note"].as<const char*>();
     if (op == Op::program_create || op == Op::program_update) r.text(std::string("Stored as ") + (d["id"] | "?") + ".");
-    else if (say[0] != '\0') r.text(say);
+    else if (!say.empty()) r.text(say);
     r.jsonValue().set(d);
     return r.send();
   }
@@ -1540,6 +1551,7 @@ void BenchDevice::status_json(JsonObject o) const {
 
 void BenchDevice::tick(int64_t now_ms) {
   now_ms_ = now_ms;
+  tick_ms_ = net_.millis();
   refresh(false);
   apply_limits();
   dev_.loop();
@@ -1555,7 +1567,7 @@ void BenchDevice::tick(int64_t now_ms) {
       const bool off = be_.settled(false) && view_.state.link == LinkState::ok && view_.state.on && !*view_.state.on;
       if (off || now_ms >= o.until_ms) finish_stop(o, off);
     } else if (o.wait == Wait::until) {
-      step_waiting(o);
+      step_waiting(o, false);
     } else if (o.wait == Wait::update) {
       if (be_.update_check_done()) {
         Request q;
@@ -1612,6 +1624,7 @@ std::vector<std::string> clears(const char* name) {
       {"stop_released", {"stop", "output_on_during_stop"}},
       {"protection_reset", {"protection_tripped"}},
       {"link_restored", {"link_lost"}},
+      {"benchlink_lost_off", {"benchlink_lost_off"}},  // the confirmation after the alarm
       {"psu_found", {"link_lost", "model_unknown", "psu_failed"}},
       {"charge_started", {"charge_aborted", "charge_resume_refused", "charge_off_unconfirmed", "charge_warning"}},
       {"charge_done", {"charge_warning"}},

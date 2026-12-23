@@ -298,13 +298,23 @@ class OutputTest(DeviceTest):
         t0 = time.monotonic()
         await self.refused("emergency_stop", None, "STOP is active", "not confirmed")
         self.assertLess(time.monotonic() - t0, 2.4)
-        r = json.dumps(await self.hub.call("release_stop"))
-        self.assertIn("has not confirmed", r)
-        self.assertNotIn("stays off", r)
+        await self.refused("release_stop", None, "not confirmed", "stays active")
+        self.assertTrue((await self.ok("get_status"))["stop_active"])
         await self.sim.do("mute off")
         await self.hub.call("emergency_stop")
         self.assertIn("The output stays off", json.dumps(await self.hub.call("release_stop")))
         self.assertIn("No STOP was active", json.dumps(await self.hub.call("release_stop")))
+
+    async def test_a_stop_during_a_long_answer_is_confirmed(self):
+        await self.sim.do("settle 400")
+        await self.ok("set_output", {"enabled": True})
+        await self.sim.do("big 9000000")
+        await self.hub.send("get_recording_csv", {"recording_id": "r1"})
+        await asyncio.sleep(0.05)
+        time.sleep(2.6)  # a slow network: the controller is still sending, longer than a STOP may take
+        r = await self.hub.call("emergency_stop")
+        self.assertTrue(r["ok"], r)
+        self.assertIn("confirmed by the supply", json.dumps(r))
 
     async def test_a_stop_drops_the_setting_on_its_way(self):
         await self.sim.do("settle 1500")
@@ -392,14 +402,18 @@ class JobTest(DeviceTest):
         self.assertEqual({k: s[k] for k in ("active", "phase", "text", "soc", "elapsed_s", "remaining_s", "outcome")},
                          {"active": True, "phase": "cc", "text": "Charging at 2.50 A.", "soc": 0.48, "elapsed_s": 1.2, "remaining_s": None, "outcome": "running"})
         self.assertNotIn("elapsed_ms", s)
+        self.assertEqual(s["recording"], "r7")
         self.assertEqual((await self.ok("get_charge_history", {"battery_id": "b1"}))["charges"][0]["ah"], 3.2)
         self.assertEqual((await self.ok("stop_charge"))["active"], False)
 
     async def test_a_program(self):
-        self.assertEqual((await self.ok("list_sequences"))["sequences"][0]["id"], "builtin:soft-start-12v")
+        self.assertEqual((await self.ok("list_sequences"))["sequences"], [{"id": "builtin:soft-start-12v", "name": "Soft start", "steps": 3}])
         self.assertEqual((await self.ok("save_sequence", {"program": PROGRAM}))["id"], "p3")
         self.assertTrue((await self.ok("check_sequence", {"program": PROGRAM}))["ok"])
-        s = await self.ok("run_sequence", {"program": PROGRAM})
+        answer = await self.hub.call("run_sequence", {"program": PROGRAM, "record": True})
+        self.assertIn("starts without one", answer["content"][0]["text"])
+        s = self.data(answer)
+        self.assertIsNone(s["recording"])
         self.assertEqual({k: s[k] for k in ("active", "state", "name", "step", "steps", "progress", "elapsed_s", "remaining_s")},
                          {"active": True, "state": "running", "name": "Sweep", "step": 1, "steps": 2, "progress": 0.25, "elapsed_s": 15, "remaining_s": None})
         s = await self.ok("stop_sequence")
@@ -436,6 +450,8 @@ class JobTest(DeviceTest):
         self.assertEqual({n for n, a in acts.items() if a.get("concurrent")}, {"wait_until"})
         for action, arg, source in (("start_charge", "battery_id", "list_batteries"), ("run_sequence", "sequence_id", "list_sequences"), ("get_recording_csv", "recording_id", "list_recordings"), ("save_battery", "profile_id", "list_charge_profiles")):
             self.assertEqual(acts[action]["input_schema"]["properties"][arg]["ui"]["options_from"]["action"], source)
+        # as GET /api/charge/profiles names it
+        self.assertEqual(acts["save_battery"]["input_schema"]["properties"]["profile_id"]["ui"]["options_from"]["value"], "profile_id")
         self.assertLess(len(json.dumps(self.hub.hello["manifest"])), 55000)  # the hub takes 65536
 
     async def test_waiting_for_the_end_of_a_charge(self):
@@ -597,6 +613,16 @@ class RequestTest(DeviceTest):
             await self.hub.wait_for(lambda m: m.get("type") == "chunk" and m.get("id") == r["id"] and m["seq"] == n - 1)
             data = b"".join(base64.b64decode(m["data_b64"]) for m in self.hub.msgs if m.get("type") == "chunk" and m.get("id") == r["id"])
             self.assertGreaterEqual(len(data), 200000)
+
+
+    async def test_loops_deeper_than_allowed_reach_the_check(self):
+        steps = [{"hold": {"time_s": 1}}]
+        for depth in range(1, 9):
+            steps = [{"repeat": {"times": 2, "steps": steps}}]
+            program = {"format": 1, "name": "Deep", "max_duration_s": 60, "steps": steps}
+            r = await self.hub.call("check_sequence", {"program": program})
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(json.loads("".join(self.sim.log).split("got ")[-1].split(" by=")[0])["body"], {"program": program})
 
 
 class AwayTest(DeviceTest):

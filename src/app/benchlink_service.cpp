@@ -43,7 +43,9 @@ using rdc::bench::Request;
 const char *TAG = "bench";
 
 // The TLS handshake runs on this task (about 7 KB), and the JSON of the answers.
-constexpr uint32_t kTaskStack = 16384;
+// In PSRAM. The library takes JSON 32 levels deep, and ArduinoJson needs up to 0.7 KB for each level when it
+// copies a message: 22 KB, on top of about 6 KB.
+constexpr uint32_t kTaskStack = 40960;
 constexpr UBaseType_t kTaskPriority = 4; // below httpd (5) and the psu task (10)
 // As the httpd task, which runs the same requests, minus the web server's own part.
 constexpr uint32_t kJobStack = 10240;
@@ -480,7 +482,7 @@ class Service final : public rdc::bench::Backend {
         out.ovp = v_.ovp;
         out.ocp = v_.ocp;
         out.trip = v_.trip;
-        out.charge_active = v_.charge.active;
+        out.charge_active = v_.charge.active || v_.charge_waiting;
         out.soc = v_.charge.soc;
         out.run_active = v_.run.active;
         if (v_.run.active && v_.run_max_ms > 0 && v_.run.elapsed_ms) {
@@ -499,6 +501,8 @@ class Service final : public rdc::bench::Backend {
         int st = 200;
         const std::string by = rdc::bench::who(r.by);
         psu_service_bench_name(by.c_str());
+        psu_brief_t before;
+        psu_service_brief(&before);
         switch (r.op) {
             case Op::set_output: st = psu_service_set_output(PSU_SRC_BENCHLINK, r.body.c_str(), buf_, kJsonLen, err, sizeof(err)); break;
             case Op::stop_release: st = psu_service_stop_release(PSU_SRC_BENCHLINK, err, sizeof(err)); break;
@@ -547,7 +551,10 @@ class Service final : public rdc::bench::Backend {
         }
         psu_service_bench_name(nullptr);
         take(a, st, out, err);
-        tell(r, a, by);
+        const bool asked_on = r.op == Op::set_output && r.body.find("\"on\":true") != std::string::npos;
+        if (r.op != Op::set_output || !before.output_known || before.output_on != asked_on) {
+            tell(r, a, by); // "on" for an output that is on changes nothing
+        }
     }
 
     bool start(uint32_t ticket, Request &&r) override {
