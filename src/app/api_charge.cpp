@@ -10,6 +10,7 @@
 #include <new>
 
 #include "api.h"
+#include "api_requests.h"
 #include "battery_lib.h"
 #include "charge_link.h"
 #include "charge_profile.h"
@@ -22,6 +23,7 @@
 #include "http_util.h"
 #include "mem.h"
 #include "psu_charge.h"
+#include "psu_run.h"
 #include "psu_service.h"
 #include "recorder.h"
 #include "timeutil.h"
@@ -195,27 +197,38 @@ cJSON *profile_json(const rdc::Profile &p) {
     return o;
 }
 
-// GET /api/charge/profiles: streamed one profile at a time (the notes and sources are long).
-esp_err_t handler_profiles(httpd_req_t *req) {
+struct ProfileEntry {
+    uint8_t family;
+    uint16_t index;
+};
+
+// The built-in profiles by family name, then id (the built-in index is already in id order).
+// nullptr without memory.
+std::unique_ptr<ProfileEntry[]> profile_order(rdc::Profile &p) {
     const size_t n = rdc::builtin_profile_count();
-    struct Entry {
-        uint8_t family;
-        uint16_t index;
-    };
-    std::unique_ptr<Entry[]> order(new (std::nothrow) Entry[n > 0 ? n : 1]);
-    ext_ptr<rdc::Profile> p = ext_new<rdc::Profile>();
-    if (!order || !p) {
-        return http_send_error(req, 500, "Out of memory.");
+    std::unique_ptr<ProfileEntry[]> order(new (std::nothrow) ProfileEntry[n > 0 ? n : 1]);
+    if (!order) {
+        return order;
     }
     for (size_t k = 0; k < n; k++) {
-        rdc::builtin_profile(k, *p);
-        order[k] = {static_cast<uint8_t>(p->family), static_cast<uint16_t>(k)};
+        rdc::builtin_profile(k, p);
+        order[k] = {static_cast<uint8_t>(p.family), static_cast<uint16_t>(k)};
     }
-    // By family name, then id (the built-in index is already in id order).
-    std::stable_sort(order.get(), order.get() + n, [](const Entry &a, const Entry &b) {
+    std::stable_sort(order.get(), order.get() + n, [](const ProfileEntry &a, const ProfileEntry &b) {
         return strcmp(rdc::family_name(static_cast<rdc::ChemFamily>(a.family)),
                       rdc::family_name(static_cast<rdc::ChemFamily>(b.family))) < 0;
     });
+    return order;
+}
+
+// GET /api/charge/profiles: streamed one profile at a time (the notes and sources are long).
+esp_err_t handler_profiles(httpd_req_t *req) {
+    const size_t n = rdc::builtin_profile_count();
+    ext_ptr<rdc::Profile> p = ext_new<rdc::Profile>();
+    std::unique_ptr<ProfileEntry[]> order = p ? profile_order(*p) : nullptr;
+    if (!order) {
+        return http_send_error(req, 500, "Out of memory.");
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (httpd_resp_send_chunk(req, "{\"profiles\":[", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
@@ -404,6 +417,26 @@ int parse_charge_request(const cJSON *o, ChargeRequest *r, char *err, size_t len
     return 200;
 }
 
+// The whole body: the charge and what to record.
+int parse_body(const cJSON *body, ChargeRequest *r, RecordRequest *record, char *err, size_t len) {
+    const int st = parse_charge_request(body, r, err, len);
+    if (st != 200) {
+        return st;
+    }
+    const cJSON *opt = cJSON_GetObjectItemCaseSensitive(body, "options");
+    return recorder_parse_request(cJSON_GetObjectItemCaseSensitive(opt, "record"), recorder_charge_default(), record,
+                                  err, len);
+}
+
+int check_or_start(const ChargeRequest &r, const RecordRequest &record, bool start, cJSON **out, char *err, size_t len) {
+    // Read before the start: a later bump is this charge's end (its recording's tail).
+    const uint32_t seq = recorder_session_seq(1);
+    const uint32_t events_from = recorder_events_mark();
+    const int st = psu_charge_check(r, start, out, err, len);
+    recorder_annotate(*out, start, st, record, rdc::rec::Source::charge, r.battery_name, seq, events_from);
+    return st;
+}
+
 // Check and start wait up to 2 s for a fresh reading of the battery. That wait runs here, on a
 // worker of its own, not on the (single) httpd task: STOP over REST and the WebSocket stays served
 // meanwhile. The request is handed over with httpd_req_async_handler_begin (the body is read).
@@ -416,7 +449,8 @@ struct ChargeJob {
 };
 
 constexpr size_t kJobQueue = 2;
-constexpr uint32_t kWorkerStack = 6144;
+// A start needs 8.4 KB (measured in the built image: the pre-check of the profile is the deepest path).
+constexpr uint32_t kWorkerStack = 14336;
 QueueHandle_t g_jobs = nullptr;
 
 void finish_job(ChargeJob *j, int status, cJSON *out, const char *err) {
@@ -442,11 +476,7 @@ void charge_worker(void *arg) {
         }
         char err[kErrLen] = "";
         cJSON *out = nullptr;
-        // Read before the start: a later bump is this charge's end (its recording's tail).
-        const uint32_t seq = recorder_session_seq(1);
-        const uint32_t events_from = recorder_events_mark();
-        const int st = psu_charge_check(*j->r, j->start, &out, err, sizeof(err));
-        recorder_annotate(out, j->start, st, j->record, rdc::rec::Source::charge, j->r->battery_name, seq, events_from);
+        const int st = check_or_start(*j->r, j->record, j->start, &out, err, sizeof(err));
         finish_job(j, st, out, err);
     }
 }
@@ -471,6 +501,7 @@ bool worker_ready() {
 }
 
 esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
+    const uint32_t generation = psu_run_generation();
     cJSON *body = http_read_json(req, HTTP_BODY_MAX);
     if (body == nullptr) {
         return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
@@ -481,14 +512,10 @@ esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
         cJSON_Delete(body);
         return http_send_error(req, 500, "Out of memory.");
     }
+    r->generation = generation;
     char err[kErrLen] = "";
-    int st = parse_charge_request(body, r.get(), err, sizeof(err));
     RecordRequest record;
-    if (st == 200) {
-        const cJSON *opt = cJSON_GetObjectItemCaseSensitive(body, "options");
-        st = recorder_parse_request(cJSON_GetObjectItemCaseSensitive(opt, "record"), recorder_charge_default(), &record,
-                                    err, sizeof(err));
-    }
+    const int st = parse_body(body, r.get(), &record, err, sizeof(err));
     cJSON_Delete(body);
     if (st != 200) {
         return http_send_error(req, st, err);
@@ -532,6 +559,49 @@ esp_err_t handler_charge_stop(httpd_req_t *req) {
 }
 
 } // namespace
+
+int charge_request(const cJSON *body, uint32_t generation, bool start, cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    ext_ptr<ChargeRequest> r = ext_new<ChargeRequest>();
+    if (!r) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    RecordRequest record;
+    r->generation = generation;
+    const int st = parse_body(body, r.get(), &record, err, err_len);
+    return st == 200 ? check_or_start(*r, record, start, out, err, err_len) : st;
+}
+
+int charge_profiles_brief(cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    ext_ptr<rdc::Profile> p = ext_new<rdc::Profile>();
+    std::unique_ptr<ProfileEntry[]> order = p ? profile_order(*p) : nullptr;
+    if (!order) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    cJSON *o = cJSON_CreateObject();
+    cJSON *list = cJSON_AddArrayToObject(o, "profiles");
+    for (size_t k = 0; k < rdc::builtin_profile_count(); k++) {
+        if (!rdc::builtin_profile(order[k].index, *p)) {
+            continue;
+        }
+        cJSON *x = cJSON_CreateObject();
+        cJSON_AddStringToObject(x, "profile_id", p->id);
+        cJSON_AddStringToObject(x, "name", p->name);
+        cJSON_AddStringToObject(x, "family", rdc::family_name(p->family));
+        cJSON_AddStringToObject(x, "chemistry", p->chemistry);
+        cJSON_AddStringToObject(x, "method", rdc::method_name(p->method));
+        add_f(x, "nominal_v_per_cell", p->cell.nominal_v);
+        add_f(x, "empty_v_per_cell", p->cell.floor_v);
+        add_f(x, "full_v_per_cell", p->cell.full_v);
+        add_f(x, "charge_c", p->current.charge_c);
+        cJSON_AddItemToArray(list, x);
+    }
+    *out = o;
+    return 200;
+}
 
 // Every field named: C++ warns about members left out of a designated initializer.
 #define ROUTE(u, m, h)                                                                                       \

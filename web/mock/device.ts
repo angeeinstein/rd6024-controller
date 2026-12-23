@@ -32,6 +32,7 @@ import { CHARGE_RECORD, dur as recDur, longHistory, MockRecorder, REC_CHANNEL_TA
 import { CSV_DEFAULTS, csvProblem, type CsvOptions } from './rec.ts';
 import { MockInterfaces } from './interfaces.ts';
 import { zoneOffset } from '../src/lib/zone.ts';
+import { MockBenchlink } from './benchlink.ts';
 import { MockMqtt, MockNotify } from './mqtt.ts';
 import {
   buildProgram,
@@ -321,6 +322,8 @@ export class MockDevice {
   ifc = new MockInterfaces();
   /** MQTT and notifications: the settings, a pretend connection, counts and tests (mqtt.ts) */
   mqtt = new MockMqtt();
+  /** Benchlink: the settings and a pretend connection (benchlink.ts) */
+  benchlink = new MockBenchlink();
   notify = new MockNotify();
 
   // controller
@@ -459,10 +462,11 @@ export class MockDevice {
     for (const e of evs) this.event(e.level, e.name, e.text);
   }
 
-  /** MQTT's and the notifications' events (connected, settings changed, commands refused). */
+  /** MQTT's, Benchlink's and the notifications' events (connected, settings changed, commands refused). */
   private flushMqttEvents(): void {
-    const evs = [...this.mqtt.events, ...this.notify.events];
+    const evs = [...this.mqtt.events, ...this.benchlink.events, ...this.notify.events];
     this.mqtt.events = [];
+    this.benchlink.events = [];
     this.notify.events = [];
     for (const e of evs) this.event(e.level, e.name, e.text);
   }
@@ -513,6 +517,7 @@ export class MockDevice {
       recording: this.recorder.state(this.recCtx()),
       remote: { clients: this.ifc.count() },
       mqtt: { enabled: this.mqtt.enabled, connected: this.mqtt.connected() },
+      benchlink: { enabled: this.benchlink.enabled, connected: this.benchlink.connected() },
     };
   }
 
@@ -550,6 +555,7 @@ export class MockDevice {
       recording: s.recording ?? null,
       remote: s.remote ?? null,
       mqtt: s.mqtt ?? null,
+      benchlink: s.benchlink ?? null,
     };
   }
 
@@ -592,6 +598,7 @@ export class MockDevice {
     this.lastTick = t;
     this.simulate(dt);
     this.mqtt.tick(this.tMs());
+    this.benchlink.tick(this.tMs());
     this.notify.tick(this.tMs());
     this.flushMqttEvents();
     const tm = this.tMs();
@@ -1663,6 +1670,14 @@ export class MockDevice {
         this.flushMqttEvents();
         return problem ? err(422, problem) : ok({ mqtt: this.mqtt.view() });
       }
+      case 'GET /api/benchlink':
+        return ok({ benchlink: this.benchlink.view() });
+      case 'PUT /api/benchlink': {
+        if (!admin) return needAdmin();
+        const problem = this.benchlink.put(req.body, this.tMs());
+        this.flushMqttEvents();
+        return problem ? err(422, problem) : ok({ benchlink: this.benchlink.view() });
+      }
       case 'GET /api/notify':
         return ok({ notify: this.notifyView(admin) });
       case 'PUT /api/notify': {
@@ -1729,6 +1744,8 @@ export class MockDevice {
         // a message arrives; everything back to off
         if (b.mqtt_fail === null || typeof b.mqtt_fail === 'string') this.mqtt.fail = b.mqtt_fail;
         if (b.notify_fail === null || (b.notify_fail && typeof b.notify_fail === 'object')) this.notify.fail = (b.notify_fail ?? {}) as Partial<Record<'ntfy' | 'webhook', string>>;
+        if (b.benchlink_fail === null || typeof b.benchlink_fail === 'string') this.benchlink.fail = b.benchlink_fail;
+        if (b.benchlink_reset === true) this.benchlink = new MockBenchlink();
         if (b.mqtt_reset === true) {
           this.mqtt = new MockMqtt();
           this.notify = new MockNotify();

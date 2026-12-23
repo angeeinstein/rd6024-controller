@@ -138,6 +138,7 @@ size_t PollScheduler::take_dropped_tags(uint32_t* out, size_t max) {
 void PollScheduler::clear_queue() {
   // The writes dropped here never reach the supply: remember whose they were.
   for (size_t k = 0; k < size_; ++k) note_dropped(at(k).tag);
+  dropped_writes_ += static_cast<uint32_t>(size_);
   head_ = 0;
   size_ = 0;
   ++generation_;  // a write in flight is not put back after a failure

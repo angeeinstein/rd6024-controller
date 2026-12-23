@@ -1,6 +1,6 @@
 # Settings: Limits
 
-The controller refuses every setpoint above the limits in force: from the Control screen, presets, the charger, programs, remote software (SCPI, Modbus TCP, MQTT) and benchlink. Use your own limits to protect what is connected, for example 5.5 V for a 5 V circuit. Because the supply keeps its last setpoints when the controller stops, a limit here also bounds what the supply does on its own then.
+The controller refuses every setpoint above the limits in force: from the Control screen, presets, the charger, programs, remote software (SCPI, Modbus TCP, MQTT) and Benchlink. Use your own limits to protect what is connected, for example 5.5 V for a 5 V circuit. Because the supply keeps its last setpoints when the controller stops, a limit here also bounds what the supply does on its own then.
 
 For each of voltage, current and power the page shows:
 

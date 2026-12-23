@@ -45,10 +45,17 @@ cmake -S test_host -B build/host && cmake --build build/host -j && ctest --test-
 The second line builds and tests the portable core (`src/core`) on the PC, with sanitizers.
 
 ```bash
+cmake -S test_bench -B build/bench && cmake --build build/bench -j && python test_bench/test_bench.py
+```
+
+This one does the same for the Benchlink device (`src/bench`), with Benchlink's own test tool; it needs
+`pip install websockets`.
+
+```bash
 (cd web && npm ci && npm run typecheck && npm test && npm run build && npm run e2e)
 ```
 
-The third line covers the web UI: types, unit tests, build, and browser tests against the mock.
+The next line covers the web UI: types, unit tests, build, and browser tests against the mock.
 
 ```bash
 pio run -e esp32s3

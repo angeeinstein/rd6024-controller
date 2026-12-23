@@ -357,10 +357,12 @@ test('the colours of the quantities can be chosen, per theme, and are kept', asy
   for (const width of [320, 360, 421, 430, 480, 600, 680, 768, 820, 900, 1024]) {
     await page.setViewportSize({ width, height: 1500 });
     if (width === 360 || width === 430 || width === 768) await shot(page, `width-${width}-named-colours`);
-    const faults = await page.getByTestId('color-t').evaluate((row) => {
+    // The settled page counts (up to 2 s): on a very fast machine one CI run measured the last column
+    // still at the previous width. The numbers are there to find the cause if it ever stays wrong.
+    const faults = () => page.getByTestId('color-t').evaluate((row) => {
       const r = row.getBoundingClientRect();
       const boxes = [...row.children].map((c) => ({ c: c.className || c.tagName, b: c.getBoundingClientRect() }));
-      const out = boxes.filter(({ b }) => b.left < r.left - 0.5 || b.right > r.right + 0.5).map(({ c }) => `${c} sticks out`);
+      const out = boxes.filter(({ b }) => b.left < r.left - 0.5 || b.right > r.right + 0.5).map(({ c, b }) => `${c} sticks out: ${b.left} to ${b.right}, row ${r.left} to ${r.right}, window ${row.ownerDocument.documentElement.clientWidth}`);
       boxes.forEach(({ c, b }, i) =>
         boxes.slice(i + 1).forEach(({ c: d, b: e }) => {
           if (b.left < e.right - 0.5 && e.left < b.right - 0.5 && b.top < e.bottom - 0.5 && e.top < b.bottom - 0.5) out.push(`${c} over ${d}`);
@@ -368,7 +370,7 @@ test('the colours of the quantities can be chosen, per theme, and are kept', asy
       );
       return out;
     });
-    expect(faults, `at ${width} px`).toEqual([]);
+    await expect.poll(faults, { message: `at ${width} px`, timeout: 2000 }).toEqual([]);
     expect(await readoutsTooWide(page), `preview at ${width} px`).toEqual([]);
   }
   await page.setViewportSize({ width: 1280, height: 900 });

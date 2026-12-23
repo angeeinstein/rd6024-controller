@@ -90,7 +90,7 @@ export default function LimitsPage() {
           )
         }
       >
-        <p>The controller refuses every setpoint above the limits in force, from this page, from presets, from the charger and from benchlink. Set your own, lower limits to protect what is connected; leave a field empty to use what the supply can do.</p>
+        <p>The controller refuses every setpoint above the limits in force, from this page, from presets, from the charger and from Benchlink. Set your own, lower limits to protect what is connected; leave a field empty to use what the supply can do.</p>
         <LoadState loading={loading && !data} error={error} reload={reload} />
         {data && edit ? (
           <>

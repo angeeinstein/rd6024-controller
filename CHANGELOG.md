@@ -6,6 +6,25 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-23
+
+### Added
+- **Benchlink** (Settings › Benchlink): AI agents such as Claude and Benchlink's dashboard can read and
+  control the supply, also from outside the network. They can set the output, charge batteries, run
+  programs and record, always within your limits. Off until you switch it on; paste the lines the
+  dashboard shows for a new device key. Not yet tried against a real hub.
+- Releasing a STOP and resetting a tripped protection through Benchlink is always a step of its own, and
+  the output stays off afterwards.
+- When the Benchlink connection is lost, the output goes on by default. It can be switched off after a
+  time of your choice instead.
+
+### Fixed
+- Starting or checking a charge could crash the controller: the task that does it had less memory for its
+  stack (6 KB) than the check of the profile needs (8.4 KB). The supply's own task got a reserve as well.
+- A charge no longer starts when STOP, the charge's *Stop* or "output off" came in during the up to 2 s in
+  which the start waits for a fresh reading, also when that STOP has been released again.
+- Two updates or update checks asked for at the same moment can no longer run into each other.
+
 ## [0.1.6] - 2026-12-22
 
 ### Added

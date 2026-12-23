@@ -33,6 +33,7 @@
 #include "app/instruments.h"
 #include "app/led.h"
 #include "app/mem.h"
+#include "app/benchlink_service.h"
 #include "app/mqtt_service.h"
 #include "app/notifier.h"
 #include "app/ota.h"
@@ -205,6 +206,12 @@ extern "C" void app_main(void) {
         printf("main: notifications not started -- continuing without them\n");
     }
     health_mark("notify");
+
+    // 9d. Benchlink (connects only when switched on in Settings › Benchlink).
+    if (!benchlink_start()) {
+        printf("main: Benchlink not started -- continuing without it\n");
+    }
+    health_mark("benchlink");
 
     char text[96];
     snprintf(text, sizeof(text), "Controller started (v%s, reset reason: %s, boot %lu).",

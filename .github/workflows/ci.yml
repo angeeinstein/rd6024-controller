@@ -66,6 +66,20 @@ jobs:
       - run: cmake --build build/host -j
       - run: ctest --test-dir build/host --output-on-failure
 
+  bench:
+    name: Benchlink device (PC, sanitizers, Benchlink's own test tool)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install websockets
+      - run: cmake -S test_bench -B build/bench   # fetches Benchlink at the pinned commit
+      - run: cmake --build build/bench -j
+      - run: python test_bench/test_bench.py -v
+
   web:
     name: web UI (typecheck, unit tests, build, browser tests)
     if: ${{ !github.event.pull_request.draft }}
@@ -122,7 +136,7 @@ jobs:
   release:
     name: publish a new version as a pre-release
     if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-    needs: [version, tools, core, web, firmware]
+    needs: [version, tools, core, bench, web, firmware]
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # only this job, only on main: it creates the tag and the release

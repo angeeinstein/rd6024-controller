@@ -161,7 +161,7 @@ describe('notification channels', () => {
     const ev = (name: string): NotifyEvent => ({ name, title: name, level: 'info', default: false, on: false });
     const names = ['stop', 'charge_done', 'program_done', 'power_aborted', 'autooff_fired', 'recording_full', 'mqtt_command_refused', 'remote_refused', 'wifi_failed', 'boot', 'link_lost'];
     const g = groupEvents(names.map(ev));
-    expect(g.map((x) => x.title)).toEqual(['The supply', 'Charging', 'Programs and constant power', 'Auto-off', 'Recording', 'MQTT, interfaces and notifications', 'Network and controller']);
+    expect(g.map((x) => x.title)).toEqual(['The supply', 'Charging', 'Programs and constant power', 'Auto-off', 'Recording', 'MQTT, Benchlink, interfaces and notifications', 'Network and controller']);
     expect(g[0].events.map((e) => e.name)).toEqual(['stop', 'link_lost']);
     expect(g.flatMap((x) => x.events).length).toBe(names.length);
   });

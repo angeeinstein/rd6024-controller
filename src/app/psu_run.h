@@ -50,7 +50,8 @@ struct RunRequest {
     ~RunRequest() { psu_run_end_pending(pending); }
 };
 
-// The stop generation (see RunRequest::generation), bumped by STOP, the run's stop and "output off".
+// The stop generation (see RunRequest::generation), bumped by STOP, "output off" and the
+// stop of a run or a charge. Charge starts use it too (ChargeRequest::generation).
 uint32_t psu_run_generation(void);
 
 // A start of a saved program that is on its way (loaded, waiting for its fresh reading): its id

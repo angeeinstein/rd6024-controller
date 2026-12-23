@@ -38,7 +38,7 @@ static const char *TAG = "web";
 #define ROUTE_HEADROOM 8
 #define MAX_URI_HANDLERS \
     (API_SYSTEM_ROUTE_COUNT + API_PSU_ROUTE_COUNT + API_CHARGE_ROUTE_COUNT + API_RUN_ROUTE_COUNT + API_REC_ROUTE_COUNT + \
-     API_INSTRUMENTS_ROUTE_COUNT + API_MQTT_ROUTE_COUNT + \
+     API_INSTRUMENTS_ROUTE_COUNT + API_MQTT_ROUTE_COUNT + API_BENCHLINK_ROUTE_COUNT + \
      WEB_OWN_ROUTES + \
      ROUTE_HEADROOM)
 
@@ -576,6 +576,9 @@ bool web_server_start(void) {
     }
     for (size_t i = 0; i < API_MQTT_ROUTE_COUNT; i++) {
         ok += register_route(&API_MQTT_ROUTES[i]);
+    }
+    for (size_t i = 0; i < API_BENCHLINK_ROUTE_COUNT; i++) {
+        ok += register_route(&API_BENCHLINK_ROUTES[i]);
     }
     static const httpd_uri_t own[WEB_OWN_ROUTES] = {
         {.uri = "/ws", .method = HTTP_GET, .handler = handler_ws, .is_websocket = true},

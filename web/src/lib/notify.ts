@@ -57,7 +57,7 @@ export const EVENT_GROUPS: { title: string; match: (name: string) => boolean }[]
   { title: 'Programs and constant power', match: (n) => n.startsWith('program_') || n.startsWith('power_') },
   { title: 'Auto-off', match: (n) => n.startsWith('autooff_') },
   { title: 'Recording', match: (n) => n.startsWith('recording_') },
-  { title: 'MQTT, interfaces and notifications', match: (n) => /^(mqtt_|remote_|interfaces_|notify_)/.test(n) },
+  { title: 'MQTT, Benchlink, interfaces and notifications', match: (n) => /^(mqtt_|benchlink_|remote_|interfaces_|notify_)/.test(n) },
   { title: 'Network and controller', match: (n) => /^(wifi_|time_|boot|reboot|ota_|pin_|config_|default_|fs_|button_|programs_|batteries_)/.test(n) },
   { title: 'The supply', match: () => true },
 ];

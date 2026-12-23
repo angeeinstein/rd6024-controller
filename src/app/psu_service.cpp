@@ -34,6 +34,7 @@
 #include "auto_store.h"
 #include "automation_session.h"
 #include "battery_model.h"
+#include "bench_rules.h"
 #include "cJSON.h"
 #include "charge_link.h"
 #include "charge_profile.h"
@@ -97,9 +98,10 @@ constexpr int64_t kSimLatencyUs = 40000; // the stock firmware answers after ~40
 // away from the Wi-Fi/LWIP tasks on core 0, so bus timing does not depend on network load.
 // Stack in internal RAM: PSRAM would be allowed (the task never writes flash), but this is the
 // timing-critical bus owner, and internal RAM is faster and is not stalled by PSRAM cache misses.
-// 8 KB: the charge engine's resume() needs about 2.5 KB of stack on top of the bus loop.
+// 10 KB: the deepest path, a charge that resumes after a restart, needs 7.7 KB without counting an
+// interrupt's frame (measured in the built image).
 constexpr UBaseType_t kTaskPriority = 10;
-constexpr uint32_t kTaskStack = 8192;
+constexpr uint32_t kTaskStack = 10240;
 constexpr BaseType_t kTaskCore = 1;
 constexpr int64_t kRateWindowMs = 3000; // the readings per second are counted over this
 constexpr int64_t kIdleWaitMaxMs = 200; // wake at least this often (link supervision)
@@ -349,6 +351,8 @@ struct Service {
     // When the last write transaction ended (-1: none since boot): *OPC? waits for a status read
     // sent after it.
     int64_t last_write_end_ms = -1;
+    int64_t presets_write_end_ms = -1; // the last one that changed a preset, or OVP/OCP (M0)
+    rdc::bench::TripLatch trip;        // a tripped protection nobody has reset yet
     // A forwarded read (psu_service_ext_read_start): one at a time, run by the psu task.
     uint8_t xr_state = 0; // XrState
     uint16_t xr_start = 0;
@@ -435,6 +439,8 @@ std::atomic<uint32_t> g_write_failures{0};
 std::atomic<int> g_remote_clients{0};
 // state.mqtt: bit 0 enabled, bit 1 connected (psu_service_set_mqtt).
 std::atomic<uint8_t> g_mqtt_bits{0};
+// state.benchlink: the same bits (psu_service_set_benchlink).
+std::atomic<uint8_t> g_bench_bits{0};
 // The writer of the current PSU_SRC_REMOTE call: its writes carry this tag in the scheduler, so a
 // failure is reported to that client alone. Only for calls from that task (under g_mtx).
 uint32_t g_writer_tag = 0;
@@ -479,7 +485,7 @@ const char *source_phrase(int src) {
     switch (src) {
         case PSU_SRC_REMOTE: return g_remote_name;
         case PSU_SRC_BUTTON: return "the button";
-        case PSU_SRC_BENCHLINK: return "benchlink";
+        case PSU_SRC_BENCHLINK: return "Benchlink";
         case PSU_SRC_SYSTEM: return "the controller";
         case PSU_SRC_MQTT: return "MQTT";
         default: return "the web interface";
@@ -493,6 +499,7 @@ void wake_task() {
 }
 
 void clear_pending_locked(); // below
+bool writes_settled_locked(); // below
 
 // Forgets the cached presets and settings, which the status read does not cover: after Local mode
 // or a lost link they may have been changed at the front panel, and a preset recall must never be
@@ -590,6 +597,14 @@ Setpoints current_locked() {
 
 // Forget writes that will not happen (STOP, Local mode, a failed write, a mode switch): the read
 // values are the truth again, and the limits are checked on them after the next read.
+// Every accepted write has ended, and a status read sent after the last one shows what the supply holds.
+bool writes_settled_locked() {
+    const Service &s = *g_svc;
+    return s.sched.pending_writes() == 0 && !s.sched.write_in_flight() && !s.sched.stop_pending() && s.pending.empty() &&
+           (s.last_write_end_ms < 0 ||
+            s.group_read_ms[static_cast<size_t>(GroupId::status)] >= s.last_write_end_ms);
+}
+
 void clear_pending_locked() {
     g_svc->pending.clear();
     g_svc->check_limits = true;
@@ -1034,6 +1049,9 @@ void apply_mode_locked() {
     s.sim_transport.reset();
     s.sim.reset();
     s.load.reset();
+    if (s.sim_on != s.want_sim) {
+        s.trip = rdc::bench::TripLatch(); // it was the other supply's
+    }
     s.sim_on = s.want_sim;
     snprintf(s.sim_model, sizeof(s.sim_model), "%s", s.want_model);
     s.sim_ohms = s.want_ohms;
@@ -1242,6 +1260,7 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
     }
 
     // Protection trips.
+    s.trip.on_status(st.protection, st.output, writes_settled_locked());
     if (st.protection && *st.protection != rdc::Protection::none &&
         (!prev.protection || *prev.protection == rdc::Protection::none)) {
         char text[120];
@@ -1493,6 +1512,11 @@ void psu_task(void *arg) {
         }
         if (tx.kind == PollKind::write || tx.kind == PollKind::stop) {
             s.last_write_end_ms = now;
+            // M0 holds the OVP and OCP in force; a recall changes them as well.
+            if (tx.start + tx.count > rdc::reg::kPresetsFirst ||
+                (tx.start <= rdc::reg::kPreset && tx.start + tx.count > rdc::reg::kPreset)) {
+                s.presets_write_end_ms = now;
+            }
         }
         bool status_read = false;
         if (tx.kind == PollKind::read && r.ok()) {
@@ -2295,7 +2319,7 @@ void run_poll_locked(int64_t now, bool status_read) {
                                             : auto_store_erase_auto_off();
         x.ao_in_flight = true;
     }
-    // The psu task's stack (8 KB, internal RAM): its deepest paths are a run's ticks and a charge's
+    // The psu task's stack (10 KB, internal RAM): its deepest paths are a run's ticks and a charge's
     // resume. Logged once, after a run has ticked for a while.
     if (!x.stack_logged && x.session.running() && x.session.status().elapsed_ms >= kStackLogAfterMs) {
         x.stack_logged = true;
@@ -2761,6 +2785,10 @@ void status_members(cJSON *o, const Snap &s) {
     cJSON *mqtt = cJSON_AddObjectToObject(o, "mqtt");
     cJSON_AddBoolToObject(mqtt, "enabled", (mq & 1) != 0);
     cJSON_AddBoolToObject(mqtt, "connected", (mq & 2) != 0);
+    const uint8_t bl = g_bench_bits.load();
+    cJSON *bench = cJSON_AddObjectToObject(o, "benchlink");
+    cJSON_AddBoolToObject(bench, "enabled", (bl & 1) != 0);
+    cJSON_AddBoolToObject(bench, "connected", (bl & 2) != 0);
     if (s.rec.active) {
         cJSON *r = cJSON_AddObjectToObject(o, "recording");
         cJSON_AddStringToObject(r, "id", s.rec.id);
@@ -3165,6 +3193,7 @@ void psu_service_brief(psu_brief_t *out) {
         default: out->link = PSU_LINK_NONE; break;
     }
     out->output_on = s.state.output.value_or(false);
+    out->output_known = s.state.output.has_value();
     out->stop_latched = out->stop_latched || s.guard.stop_latched();
     out->local = s.guard.local();
     out->engine_active = s.guard.owner() == rdc::Source::charger || s.guard.owner() == rdc::Source::sequence;
@@ -3703,6 +3732,7 @@ int psu_service_protection_reset(psu_source_t src, char *err, size_t err_len) {
     const uint16_t off = 0;
     const int status = queue_locked(rdc::reg::kOutput, &off, 1, err, err_len);
     if (status == 200) {
+        s.trip.reset();
         add_event_locked(rdc::EventLevel::info, "protection_reset", "Protection reset: the output is off.");
     }
     return status;
@@ -3766,6 +3796,7 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
         rdc::format_number(*ocp, b, sizeof(b));
         snprintf(text, sizeof(text), "Protection set: OCP %s A.", b);
     }
+    s.sched.refresh(GroupId::presets); // OVP and OCP are read with them
     add_event_locked(rdc::EventLevel::info, "protection_changed", text);
     return 200;
 }
@@ -4778,17 +4809,31 @@ bool psu_service_writes_settled(void) {
         return true;
     }
     Lock lock;
+    return writes_settled_locked();
+}
+
+// The presets (and the OVP and OCP in force, M0) were read after the last write that changed them.
+static bool presets_settled_locked() {
     const Service &s = *g_svc;
-    if (s.sched.pending_writes() > 0 || s.sched.write_in_flight() || s.sched.stop_pending() || !s.pending.empty()) {
-        return false;
+    return s.presets_unconfirmed == 0 && s.sched.pending_writes() == 0 && !s.sched.write_in_flight() &&
+           (s.presets_write_end_ms < 0 ||
+            s.group_read_ms[static_cast<size_t>(GroupId::presets)] >= s.presets_write_end_ms);
+}
+
+bool psu_service_presets_settled(void) {
+    if (g_svc == nullptr) {
+        return true;
     }
-    // A status read sent after the last write ended shows what the supply now holds.
-    return s.last_write_end_ms < 0 ||
-           s.group_read_ms[static_cast<size_t>(GroupId::status)] >= s.last_write_end_ms;
+    Lock lock;
+    return presets_settled_locked();
 }
 
 uint32_t psu_service_write_failures(void) {
-    return g_write_failures.load();
+    if (g_svc == nullptr) {
+        return g_write_failures.load();
+    }
+    Lock lock;
+    return g_write_failures.load() + g_svc->sched.dropped_writes();
 }
 
 psu_xread_t psu_service_ext_read_start(uint16_t start, uint16_t count, uint32_t *token) {
@@ -4863,13 +4908,21 @@ void psu_service_set_remote_clients(int n) {
     g_svc->state_seq++; // the ws push sends the new state
 }
 
-void psu_service_set_mqtt(bool enabled, bool connected) {
+static void set_connection_bits(std::atomic<uint8_t> &to, bool enabled, bool connected) {
     const uint8_t bits = static_cast<uint8_t>((enabled ? 1 : 0) | (connected ? 2 : 0));
-    if (g_mqtt_bits.exchange(bits) == bits || g_svc == nullptr) {
+    if (to.exchange(bits) == bits || g_svc == nullptr) {
         return;
     }
     Lock lock;
     g_svc->state_seq++; // the ws push sends the new state
+}
+
+void psu_service_set_mqtt(bool enabled, bool connected) {
+    set_connection_bits(g_mqtt_bits, enabled, connected);
+}
+
+void psu_service_set_benchlink(bool enabled, bool connected) {
+    set_connection_bits(g_bench_bits, enabled, connected);
 }
 
 void psu_service_event(psu_event_level_t level, const char *name, const char *text) {
@@ -5054,6 +5107,12 @@ int psu_charge_check(const ChargeRequest &req, bool start, cJSON **out, char *er
     if (!charge_ready_locked(err, err_len, true)) {
         return 409;
     }
+    // As for a run: STOP, the charge's stop or "output off" during the wait above cancels the start,
+    // also when the STOP has been released again.
+    if (start && g_run_gen.load() != req.generation) {
+        snprintf(err, err_len, "Stopped before it started.");
+        return 409;
+    }
     rdc::ChargeSession &x = s.chg->session;
     const int64_t now = now_ms();
     const rdc::LinkSnapshot snap = snapshot_locked(now);
@@ -5149,6 +5208,7 @@ cJSON *psu_charge_get(void) {
 }
 
 cJSON *psu_charge_stop(psu_source_t src) {
+    g_run_gen.fetch_add(1); // also a start that is still waiting for its reading
     if (g_svc != nullptr) {
         Lock lock;
         Service &s = *g_svc;
@@ -5742,6 +5802,12 @@ void psu_service_mqtt_view(PsuMqttView &out) {
     out.supply_fw[0] = '\0';
     out.v_step = 0.01f;
     out.i_step = 0.001f;
+    out.v_bat.reset();
+    out.ovp.reset();
+    out.ocp.reset();
+    out.trip = rdc::Protection::none;
+    out.run_max_ms = 0;
+    out.ratings_known = false;
     if (g_svc == nullptr) {
         out.state.stop_latched = g_stop_req.load();
         return;
@@ -5761,6 +5827,19 @@ void psu_service_mqtt_view(PsuMqttView &out) {
             snprintf(out.model, sizeof(out.model), "%s", s.model->name);
             out.v_step = v_step_locked();
             out.i_step = i_step_locked();
+            out.ratings_known = true;
+            out.v_max = s.model->v_max;
+            out.i_max = s.model->i_max;
+            // 24 A * 1.05 is 25.199999 as a float: the nearest 25.2, or the highest value is refused.
+            out.ovp_max = std::round(s.model->v_max * kOvpCeilingFactor * 1000.0f) / 1000.0f;
+            out.ocp_max = std::round(s.model->i_max * kOcpCeilingFactor * 1000.0f) / 1000.0f;
+        }
+        out.v_bat = s.state.v_battery;
+        out.trip = s.trip.latched();
+        const std::optional<rdc::PresetValue> &m0 = s.state.presets[0];
+        if (m0 && presets_settled_locked()) {
+            out.ovp = m0->ovp;
+            out.ocp = m0->ocp;
         }
         if (s.state.firmware_raw) {
             rdc::format_firmware(*s.state.firmware_raw, out.supply_fw, sizeof(out.supply_fw));
@@ -5824,6 +5903,7 @@ void psu_service_mqtt_view(PsuMqttView &out) {
         r.present = true;
         r.active = !ended;
         r.id = rv->id;
+        out.run_max_ms = rv->max_duration_ms;
         r.kind = power ? "power" : "program";
         r.name = out.run_name;
         r.outcome = run_outcome_key(*rv);

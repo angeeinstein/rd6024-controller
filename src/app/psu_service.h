@@ -32,7 +32,7 @@ extern "C" {
 typedef enum {
     PSU_SRC_WEB = 0,   // web UI / REST / WebSocket
     PSU_SRC_BUTTON,    // the physical STOP button(s)
-    PSU_SRC_BENCHLINK, // benchlink hub (phase 3)
+    PSU_SRC_BENCHLINK, // the Benchlink hub (benchlink_service.cpp)
     PSU_SRC_SYSTEM,    // the firmware itself (watchdogs, boot)
     PSU_SRC_REMOTE,    // an instrument interface (SCPI, Modbus TCP, the RTU bridge): named by
                        // psu_service_remote_name() right before the call ("SCPI 192.168.1.20")
@@ -59,6 +59,7 @@ typedef enum {
 typedef struct {
     psu_link_t link;
     bool output_on;     // false also when unknown
+    bool output_known;  // it was read
     bool stop_latched;
     bool local;
     bool engine_active; // a charger or sequence owns the output
@@ -195,6 +196,8 @@ void psu_service_limits_now(psu_limits_t *out);
 bool psu_service_writes_settled(void);
 // Writes to the supply that failed since boot (the write_failed event).
 uint32_t psu_service_write_failures(void);
+// The presets, and the OVP and OCP in force, were read after the last write that changed them.
+bool psu_service_presets_settled(void);
 
 // A read of registers start..start+count-1 for an instrument interface ("forwarded"; Modbus TCP and
 // the RTU bridge), run by the psu task as one transaction between its own (the bus has one owner).
@@ -228,6 +231,11 @@ void psu_service_set_remote_clients(int n);
 // For "mqtt": {"enabled", "connected"} in <state> and /api/status (the status bar). Set by the MQTT
 // task when either changes; the ws push then sends the new state.
 void psu_service_set_mqtt(bool enabled, bool connected);
+
+// --- Benchlink (docs/spec/benchlink.md) ---------------------------------------------------------------
+
+// The same for "benchlink": {"enabled", "connected"}. Set by the Benchlink task.
+void psu_service_set_benchlink(bool enabled, bool connected);
 
 // --- configuration backup (GET/PUT /api/config, "psu" part) --------------------------------------
 

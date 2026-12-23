@@ -378,6 +378,11 @@ export const KNOWN_EVENTS: [string, EventLevel, boolean, string][] = [
   ['mqtt_command_refused', W, false, 'MQTT command refused'],
   ['mqtt_retained', W, false, 'Retained MQTT command'],
   ['mqtt_subscribe_failed', W, false, 'MQTT commands not subscribed'],
+  ['benchlink_connected', I, false, 'Benchlink connected'],
+  ['benchlink_disconnected', W, false, 'Benchlink connection lost'],
+  ['benchlink_failed', W, false, 'Benchlink not reachable'],
+  ['benchlink_changed', I, false, 'Benchlink settings changed'],
+  ['benchlink_lost_off', W, true, 'Output off: Benchlink away'],
   ['notify_changed', I, false, 'Notification settings changed'],
 ];
 

@@ -83,9 +83,11 @@ export interface Status {
   remote?: RemoteCount | null;
   /** MQTT on and connected (absent from firmware without MQTT) */
   mqtt?: MqttState | null;
+  /** Benchlink on and connected (absent from firmware without it) */
+  benchlink?: MqttState | null;
 }
 
-/** MQTT for the status bar: switched on, and connected to the broker. */
+/** MQTT or Benchlink for the status bar: switched on, and connected. */
 export interface MqttState {
   enabled: boolean;
   connected: boolean;
@@ -143,6 +145,8 @@ export interface SupplyState {
   remote?: RemoteCount | null;
   /** MQTT on and connected (absent from firmware without MQTT) */
   mqtt?: MqttState | null;
+  /** Benchlink on and connected (absent from firmware without it) */
+  benchlink?: MqttState | null;
 }
 
 export type ChannelName =
@@ -1113,6 +1117,31 @@ export interface MqttConfig {
   prefix?: string;
   discovery?: boolean;
   commands?: boolean;
+}
+
+// ------------------------------------------------------------------ Benchlink
+/** off: Benchlink is off; waiting: for the Wi-Fi; connecting; connected; error: the last try failed. */
+export type BenchlinkConnState = 'off' | 'waiting' | 'connecting' | 'connected' | 'error';
+
+/** GET /api/benchlink: the settings (no key) and the connection. */
+export interface Benchlink {
+  enabled: boolean;
+  /** "wss://host[:port][/path]"; "" when not set */
+  hub: string;
+  device_id: string;
+  key_set: boolean;
+  /** seconds without Benchlink after which the output is switched off, or null: it goes on */
+  off_after_s: number | null;
+  status: { state: BenchlinkConnState; text: string; since_ms: number | null; connects: number };
+}
+
+/** PUT /api/benchlink: any part. A new address or device ID drops the stored key. */
+export interface BenchlinkConfig {
+  enabled?: boolean;
+  hub?: string;
+  device_id?: string;
+  key?: string;
+  off_after_s?: number | null;
 }
 
 // ------------------------------------------------------------------ notifications

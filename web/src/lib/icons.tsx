@@ -35,6 +35,7 @@ const PATHS = {
   check: 'M5 12l5 5 9-10',
   plug: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4',
   nodes: 'M5 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM19 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM19 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM7 11l10-5M7 13l10 5',
+  chat: 'M4 5h16v11H12l-4 4v-4H4zM8 9h8M8 12h5',
   bell: 'M6 16v-5a6 6 0 0 1 12 0v5l2 2H4zM10 20.5a2 2 0 0 0 4 0',
   copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
   up: 'M12 19V5M6 11l6-6 6 6',

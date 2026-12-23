@@ -719,7 +719,11 @@ TEST(the_tags_of_dropped_writes_are_reported_once_each) {
   CHECK_EQ(tags[1], 6u);
   CHECK_EQ(t.s.take_dropped_tags(tags, 8), 0u);  // taken once
   t.s.queue_write(8, &a, 1, 9);
+  CHECK_EQ(t.s.dropped_writes(), 4u);  // this one counts those without a tag as well
   t.s.request_stop();  // a STOP drops queued writes too
+  CHECK_EQ(t.s.dropped_writes(), 5u);
+  t.s.request_stop();
+  CHECK_EQ(t.s.dropped_writes(), 5u);
   CHECK_EQ(t.s.take_dropped_tags(tags, 8), 1u);
   CHECK_EQ(tags[0], 9u);
 }

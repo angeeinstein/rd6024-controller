@@ -11,11 +11,12 @@ const PAGES: Record<SettingsPage, { label: string; icon: IconName; what: string;
   wifi: { label: 'Wi-Fi', icon: 'wifi', what: 'Networks, scan, access point', C: lazy(() => import('./WifiPage')) },
   interfaces: { label: 'Interfaces', icon: 'plug', what: 'SCPI, Modbus TCP, RTU bridge for lab software', C: lazy(() => import('./InterfacesPage')) },
   mqtt: { label: 'MQTT', icon: 'nodes', what: 'A broker and Home Assistant', C: lazy(() => import('./MqttPage')) },
+  benchlink: { label: 'Benchlink', icon: 'chat', what: 'AI agents such as Claude, and a dashboard', C: lazy(() => import('./BenchlinkPage')) },
   notifications: { label: 'Notifications', icon: 'bell', what: 'ntfy, webhooks: a message when it matters', C: lazy(() => import('./NotifyPage')) },
   device: { label: 'Device and firmware', icon: 'chip', what: 'Version, update, health, backup', C: lazy(() => import('./DevicePage')) },
   appearance: { label: 'Appearance', icon: 'palette', what: 'Light or dark', C: lazy(() => import('./AppearancePage')) },
 };
-const ORDER: SettingsPage[] = ['supply', 'limits', 'wifi', 'interfaces', 'mqtt', 'notifications', 'device', 'appearance'];
+const ORDER: SettingsPage[] = ['supply', 'limits', 'wifi', 'interfaces', 'mqtt', 'benchlink', 'notifications', 'device', 'appearance'];
 
 export default function SettingsView() {
   const page = useRoute((s) => s.page);

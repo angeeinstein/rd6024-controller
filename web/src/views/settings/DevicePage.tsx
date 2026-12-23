@@ -474,7 +474,7 @@ function BackupCard() {
       confirmDialog(
         'Restore this configuration?',
         <p>
-          The settings in <b>{f.name}</b> replace the current ones: limits, presets’ names, the simulated supply, the interfaces, MQTT and notifications. Saved Wi-Fi networks and passwords are not restored, and the output is not changed.
+          The settings in <b>{f.name}</b> replace the current ones: limits, presets’ names, the simulated supply, the interfaces, MQTT, Benchlink and notifications. Saved Wi-Fi networks, passwords and keys are not restored, and the output is not changed.
         </p>,
         'Restore',
         () => adminAction(() => api.configRestore(cfg).then(() => toast('Configuration restored.', 'ok')), 'Restoring the configuration needs the admin PIN.'),

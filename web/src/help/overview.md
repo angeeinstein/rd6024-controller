@@ -1,6 +1,6 @@
 # Getting started
 
-This web page controls a Riden RD60xx bench supply (the RD6024 first) through the controller, a small computer that is wired to the supply's communication port. The controller reads the supply about 5 times a second, refuses any setting above your limits, charges batteries, runs programs, records, and talks to lab software, Home Assistant and your phone. The page only shows and asks; the controller decides, so a closed page or a lost Wi-Fi never leaves a charge or a program unwatched.
+This web page controls a Riden RD60xx bench supply (the RD6024 first) through the controller, a small computer that is wired to the supply's communication port. The controller reads the supply about 5 times a second, refuses any setting above your limits, charges batteries, runs programs, records, and talks to lab software, Home Assistant, AI agents and your phone. The page only shows and asks; the controller decides, so a closed page or a lost Wi-Fi never leaves a charge or a program unwatched.
 
 **STOP** (red, top right, on every screen) switches the output off and ends whatever runs. It always works, from every screen and every source; *The STOP button* below says more.
 
@@ -12,7 +12,7 @@ This web page controls a Riden RD60xx bench supply (the RD6024 first) through th
 | [Battery](help:battery) | Your batteries, charging with a profile per chemistry, the charge history. |
 | [Automation](help:automation) | Soft start, timed output, sweeps, constant power, programs of steps, and auto-off. |
 | [Files](help:files) | Recordings on the controller's flash, and their export as CSV. |
-| Settings | One page each for [Supply](help:settings-supply), [Limits](help:settings-limits), [Wi-Fi](help:settings-wifi), [Interfaces](help:settings-interfaces) (SCPI, Modbus TCP), [MQTT](help:settings-mqtt), [Notifications](help:settings-notifications), [Device and firmware](help:settings-device) and [Appearance](help:settings-appearance). |
+| Settings | One page each for [Supply](help:settings-supply), [Limits](help:settings-limits), [Wi-Fi](help:settings-wifi), [Interfaces](help:settings-interfaces) (SCPI, Modbus TCP), [MQTT](help:settings-mqtt), [Benchlink](help:settings-benchlink) (AI agents), [Notifications](help:settings-notifications), [Device and firmware](help:settings-device) and [Appearance](help:settings-appearance). |
 
 Every screen and most dialogs have a **?** button next to their title: it opens the help for that screen. Links in a help page open the page they name; **‹ Back** goes back, **All help topics** comes here.
 

@@ -1,10 +1,23 @@
 # Benchlink: design and suggested changes
 
-**Status: draft for review with the owner. Nothing here is built yet.**
+**Status: agreed with the owner (2026-12-23). The controller's side is built with the ESP32 library
+as it is today (0.2.0) and tested on a PC; it has not run against a real hub or the real supply.
+Part B is not built yet.**
+
+| Built now | Waits for the library (part B) |
+|---|---|
+| The connection, its settings page, and the setting for a lost connection | Pasting a pairing link (B7); until then the lines with the key |
+| 44 actions and STOP, 15 live values every second, events | `wait_until` (B5), `save_sequence` and a whole program in a call (B2) |
+| Releasing a STOP and resetting a protection as actions of their own (`explicit`) | STOP answering only when the output is confirmed off (B1), "by whom" in the events (B15), clearing alarms in the dashboard (B3) |
+
+The code: `src/bench/bench_device.cpp` (actions, live values, events; portable),
+`src/app/benchlink_service.cpp` (tasks, settings), `src/core/bench_rules.cpp` (the checks and the rule
+for a lost connection), `test_bench/` (the tests).
 
 Part A is what this controller will offer to Benchlink. Part B lists what should change in
-Benchlink itself. The owner decides which of those changes are made; the agreed ones are handed over
-as a pull request, and the Claude Code session that works on Benchlink builds them. Nothing in the
+Benchlink itself. All of them are handed over, in order of priority, as
+[angeeinstein/benchlink#85](https://github.com/angeeinstein/benchlink/issues/85), and the Claude
+Code session that works on Benchlink builds them. The issue is what counts from now on. Nothing in the
 Benchlink repository is changed from here (D4).
 
 It was written from Benchlink's code at commit `cf12c4b` (2026-12-22): the protocol, the ESP32
@@ -14,14 +27,17 @@ library 0.2.0, the hub and the dashboard.
 
 ### Connection
 
-- **Settings › Benchlink**: paste a pairing link from the Benchlink dashboard (or type the address,
-  device ID and key), see the connection state, switch it off, forget it. The key is stored in the
+- **Settings › Benchlink**: paste a pairing link from the Benchlink dashboard (until B7: the lines with
+  the address, device ID and key, or type them), see the connection state, switch it off, forget it. The key is stored in the
   controller, is never shown again and is not in the configuration backup.
 - It runs in its own task. A slow or missing connection never holds up the supply, the charger or
   the web page.
 - When the connection is lost, the output and everything running **go on by default**, because the
   charger and the programs supervise themselves in the controller. A setting can switch the output
-  off after a chosen time instead.
+  off after a chosen time instead. That "off" is given again every 10 s until the supply is read back
+  as off, and the event says so only then. A lost connection is noticed at once without Wi-Fi or when
+  the hub closes it, otherwise after up to a minute; the time counts from then. In Local mode it does
+  not count, because somebody works at the front panel; it starts again afterwards.
 
 ### Rules that stay in the controller
 
@@ -30,6 +46,15 @@ library 0.2.0, the hub and the dashboard.
   the output stays locked until somebody releases it.
 - While a charge or a program controls the output, `set_output` is refused with a sentence that
   says why.
+- **Releasing a STOP or a tripped protection** is always its own action, for people and AI agents
+  alike. No other action does it on the way: `set_output` is refused while one is active, and says
+  what is active and since when. After a release the output is still off; switching it on is a second
+  action. Both are in the event list, with who did it. The supply itself forgets a trip at the next
+  "output off"; the controller remembers it for Benchlink, so an "off" or a STOP is not a hidden reset.
+  It ends with `reset_protection`, a reset from the web page or an instrument program, or when somebody switches the
+  output on again there or at the supply.
+- An action says "the output is off", "stored" or "reset" only once the supply was read back so, for up
+  to 5 s. Otherwise the answer says that the supply has not confirmed it.
 - A value that is not known is sent as "unknown", never as 0.
 
 ### Actions
@@ -41,7 +66,7 @@ exactly this), **dashboard** (only a person). A person in the dashboard may alwa
 |---|---|---|
 | Output | `get_status`, `set_output`, `set_protection` (OVP, OCP), `get_presets`, `save_preset`, `recall_preset`, `get_auto_off`, `set_auto_off` | free |
 | | `emergency_stop` | always |
-| | `release_stop`, `reset_protection` | dashboard |
+| | `release_stop`, `reset_protection` | ask first (Benchlink's level `explicit`), each an action of its own |
 | Limits | `get_limits` | free |
 | | `set_limits` | ask first |
 | Charging | `list_charge_profiles`, `list_batteries`, `check_charge`, `get_charge_status`, `get_charge_history`, `stop_charge` | free |
@@ -125,6 +150,17 @@ and as text.
 *Suggestion:* let the platform supply the allocator for the JSON documents and the big buffers, so
 they go into external memory where there is some. Default: as today.
 
+**B19. The rule for a lost connection (documents).** `docs/PROTOCOL.md` (section 8, point 6) and
+`docs/DEVICE_SDK.md` say that every device goes to its safe state when the connection is lost. This
+controller goes on, because the charger and the programs supervise themselves (decided by the owner).
+*Suggestion:* the rule stays the default, with an exception for a device that supervises itself and
+says in its description what it does when the connection is lost.
+
+**B20. Who may reset a protection (documents, dashboard).** The roadmap sets `reset_protection` to
+"only a person". The owner wants AI agents to be able to do it, as an action of its own.
+*Suggestion:* `reset_protection` and `release_stop` may be `explicit`; the device chooses. "Only a
+person" stays the suggestion for devices without this rule. The description of the trait says that a reset never switches the output on.
+
 ### Makes it good to use from the dashboard
 
 **B9. `sequencer/1` as a real trait, with a panel.** The roadmap only sketches it. *Suggestion:* the
@@ -182,18 +218,24 @@ the controller reconnects, which works, but shows it offline for a moment.
   as a second way around Benchlink's access levels and its log, and with much more traffic than the
   ESP32 should carry.
 
-## Questions for the owner
+## Decided by the owner (2026-12-22)
 
-1. **Which of B1 to B18?** Recommended: all of B1 to B15. B16 to B18 can come later.
-2. **May an AI agent release a STOP or reset a protection?** Recommended: no, only a person in the
-   dashboard or at the device. Whoever pressed STOP had a reason.
-3. **What happens to the output when Benchlink is gone?** Recommended: it goes on, with the setting
-   to switch it off after a time.
-4. **Is anything missing in the table, or in the wrong column?**
+- **AI agents may release a STOP and reset a protection**, but only as an explicit action of its own
+  (level `explicit`: a separate, deliberate call).
+  Most trips are a wrong setting or a short touch, and nobody should have to walk to the device for
+  that.
+- **The output goes on when Benchlink is gone**, with the setting to switch it off after a time.
+- **All of B1 to B20 are wanted**, the most important first (2026-12-23).
+
+## Open
+
+- Is anything missing in the table, or in the wrong column?
 
 ## How it will be tested
 
 - The part that translates between Benchlink and the controller is portable and runs on the PC
-  against the simulated supply, checked by Benchlink's own test tool (`benchlink_agent.conform`).
+  against the simulated supply, checked by Benchlink's own test tool (`benchlink_agent.conform`) and
+  by `test_bench/test_bench.py`: `cmake -S test_bench -B build/bench && cmake --build build/bench -j`,
+  then `pip install websockets` and `python test_bench/test_bench.py`. CI runs both.
 - Then on the board with the simulated supply, against the real hub.
 - Then with the real supply, after the owner's OK.

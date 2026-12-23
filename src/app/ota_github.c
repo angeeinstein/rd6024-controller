@@ -1,6 +1,7 @@
 #include "ota_github.h"
 
 #include <ctype.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +38,7 @@ static const char *TAG = "ota_github";
 
 typedef enum { JOB_CHECK, JOB_INSTALL } job_t;
 
-static volatile bool s_busy = false;
+static atomic_bool s_busy = false; // set by claim()
 static volatile ota_github_phase_t s_phase = OTA_GH_IDLE;
 static char s_err[160] = "";
 static job_t s_job;
@@ -435,13 +436,18 @@ static void ota_task(void *arg) {
     vTaskDelete(NULL);
 }
 
-static bool start(job_t job, char *err, size_t err_len) {
+// One job at a time. The web server and Benchlink ask from different tasks: the exchange lets only one
+// of them through, and only that one may write s_job and s_want.
+static bool claim(char *err, size_t err_len) {
     // ota_busy() also covers "installed, waiting for the reboot": no second update then.
-    if (s_busy || ota_busy()) {
+    if (ota_busy() || atomic_exchange(&s_busy, true)) {
         snprintf(err, err_len, "An update or check is already running, or the controller is about to restart.");
         return false;
     }
-    s_busy = true;
+    return true;
+}
+
+static bool start(job_t job, char *err, size_t err_len) { // after claim()
     s_job = job;
     if (job == JOB_INSTALL) {
         s_err[0] = '\0';
@@ -458,7 +464,7 @@ static bool start(job_t job, char *err, size_t err_len) {
 }
 
 bool ota_github_start_check(char *err, size_t err_len) {
-    return start(JOB_CHECK, err, err_len);
+    return claim(err, err_len) && start(JOB_CHECK, err, err_len);
 }
 
 void ota_github_get_check(ota_github_check_t *out, ota_github_check_state_t *state) {
@@ -492,8 +498,8 @@ bool ota_github_set_prereleases(bool on, char *err, size_t err_len) {
 }
 
 bool ota_github_start_install(const char *version, char *err, size_t err_len) {
-    if (s_busy || ota_busy()) { // s_want belongs to the running job; start() words the refusal
-        return start(JOB_INSTALL, err, err_len);
+    if (!claim(err, err_len)) { // s_want belongs to the running job
+        return false;
     }
     snprintf(s_want, sizeof(s_want), "%s", version);
     return start(JOB_INSTALL, err, err_len);
