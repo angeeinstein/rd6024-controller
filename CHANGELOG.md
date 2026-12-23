@@ -6,6 +6,18 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-23
+
+### Added
+- **Benchlink** (Settings › Benchlink): AI agents such as Claude and Benchlink's dashboard can read and
+  control the supply, also from outside the network. They can set the output, charge batteries, run
+  programs and record, always within your limits. Off until you switch it on; paste the lines the
+  dashboard shows for a new device key. Not yet tried against a real hub.
+- Releasing a STOP and resetting a tripped protection through Benchlink is always a step of its own, and
+  the output stays off afterwards.
+- When the Benchlink connection is lost, the output goes on by default. It can be switched off after a
+  time of your choice instead.
+
 ## [0.1.6] - 2026-12-22
 
 ### Added

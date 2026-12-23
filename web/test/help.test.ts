@@ -70,7 +70,7 @@ describe('help in the UI', () => {
 
   it('has a help button on every screen and settings page', () => {
     const views = Object.keys(SOURCES).filter((f) => /\/views\/(Control|settings\/\w+Page|battery\/Battery|automation\/Automation|files\/Files)\.tsx$/.test(f));
-    expect(views.length).toBe(12);
+    expect(views.length).toBe(13);
     const hasHelp = (text: string) => /\b(?:help|topic)="[^"]+"/.test(text);
     for (const f of views) {
       // the Automation screen is made of cards that each carry the help button

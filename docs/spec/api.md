@@ -72,11 +72,12 @@ successful answer (VibraShock). It is small and complete enough to draw the stat
 |---|---|
 | `psu.link` | `ok` (answers), `stale` (no good answer for over 1 s), `lost` (none for over 5 s), `local` (Local mode: no traffic on purpose), `none` (no supply found since boot) |
 | `out.mode` | `CV`, `CC`, `OFF`, or `null` when unknown |
-| `owner` | `manual`, `charger`, `sequence`, `remote` (benchlink) |
+| `owner` | `manual`, `charger`, `sequence`, `remote` (reserved; Benchlink works as `manual`, like the web UI) |
 | `charge` | see "Battery charging": the running session, or `null` |
 | `run`, `auto_off` | see "Automation": the running program or constant power, or `null`; the auto-off watcher |
 | `remote` | see "Instrument interfaces": `{"clients": 1}` |
 | `mqtt` | see "MQTT": `{"enabled": bool, "connected": bool}` |
+| `benchlink` | see "Benchlink": `{"enabled": bool, "connected": bool}` |
 | `sd` | `null` when no card, else `{"free_mb": 1234, "total_mb": 30000}` |
 
 ## Live data: WebSocket `/ws`
@@ -760,6 +761,60 @@ Home Assistant: the readings and the commands that act on them are available onl
 supply link is `ok` (a second availability entry on `<root>/state`), so stale values show as
 unavailable (`docs/spec/mqtt-notify.md`).
 
+## Benchlink (PLAN 8.1, `docs/spec/benchlink.md`)
+
+The connection to a Benchlink hub, through which AI agents and Benchlink's dashboard use the supply.
+Off until switched on; every change needs admin. What the device offers there (actions, live values,
+events) is in `docs/spec/benchlink.md`.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/benchlink` | | `{"benchlink": <benchlink>}` |
+| `PUT /api/benchlink` | partial `<benchlink config>` | 200 `{"benchlink"}`; 401 without admin; 422 with a sentence; 409 while the Benchlink task is not running; 500 when NVS could not store it (nothing changed) |
+
+`<benchlink config>` (every key optional):
+```json
+{"enabled": true, "hub": "wss://benchlink.example.com", "device_id": "psu-rd6024", "key": "...",
+ "off_after_s": null}
+```
+- `hub`: `wss://host[:port][/path]`, at most 200 characters. `https://` and a bare host name are
+  stored as `wss://`, `http://` as `ws://` (not encrypted: for a test on the own network), without a
+  trailing `/` (`bench::normalize_hub`).
+- `device_id`: 1 to 64 lowercase letters, digits, `_` and `-`, starting with a letter or a digit.
+- `key`: the device key, 8 to 128 visible ASCII characters. **Never sent back.** Left out keeps it,
+  `""` removes it. It belongs to one hub and device ID: when either changes and no key comes with it,
+  the stored one is removed, so it is never sent to another hub.
+- `off_after_s`: whole seconds from 10 to 86400 without Benchlink after which the output is switched
+  off, or `null` (the default): it goes on. The time counts from the loss of the connection, or
+  from the controller's start or the last change of this setting when Benchlink was not reached since.
+  The output goes off once per absence, whoever switched it on, and that ends a charge or a run.
+- To forget the connection: `{"enabled": false, "hub": "", "device_id": "", "key": ""}`.
+- A change is applied at once; a changed connection is closed and opened again.
+
+`<benchlink>`:
+```json
+{"enabled": true, "hub": "wss://benchlink.example.com", "device_id": "psu-rd6024", "key_set": true,
+ "off_after_s": null,
+ "status": {"state": "connected", "text": "Connected to benchlink.example.com as psu-rd6024.",
+            "since_ms": 81234, "connects": 1}}
+```
+- `status.state`: `off`; `waiting` (for the Wi-Fi); `connecting`; `connected`; `error` (the last try
+  failed or the connection was lost: `text` says why; the controller tries again by itself).
+- `since_ms`: since when it is in this state (ms since boot), `null` before the first change.
+  `connects`: successful connections since boot.
+
+`<state>` and `/api/status` carry `"benchlink": {"enabled": bool, "connected": bool}` for the status
+bar.
+
+Commands run through the same calls as this API, as manual control, with the source "Benchlink" in
+the events. **STOP** from Benchlink is `POST /api/stop`.
+
+**Events:** `benchlink_connected` (info), `benchlink_disconnected` (warning: a connection was lost,
+with the reason), `benchlink_failed` (warning: the first failed attempt after a start or a change;
+then quiet until a connection succeeds), `benchlink_changed` (info, never the key),
+`benchlink_lost_off` (warning: the output was switched off after `off_after_s`; alarm: it could not be
+switched off, it is tried again every 10 s).
+
 ## Notifications (PLAN 5, `docs/spec/mqtt-notify.md` "Notifications")
 
 | Method and path | Body | Answer |
@@ -843,8 +898,8 @@ many were dropped.
 | `POST /api/time` | `{"unix_ms"}`: the browser's clock, used only while NTP has not synced |
 | `GET /api/health` | `{"reset_reason", "boot_count", "last_crash": {"task", "pc", "backtrace"} \| null, "heap": {...}, "tasks": [...], "boot_stages_ms": {...}}` |
 | `POST /api/system/reboot` | admin |
-| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "notify": <notify config without token and secret; events: every known event with its effective choice, so a restore brings back exactly this selection; without admin also without the ntfy topic, the webhook address and their "on">}` |
-| `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim, then `interfaces`, `mqtt` and `notify` as their own PUTs would (each optional; the first refusal stops the restore with its status and sentence). Secrets that are not in the backup stay as they are on this controller. |
+| `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "benchlink": <benchlink config without the key>, "notify": <notify config without token and secret; events: every known event with its effective choice, so a restore brings back exactly this selection; without admin also without the ntfy topic, the webhook address and their "on">}` |
+| `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim, then `interfaces`, `mqtt`, `notify` and `benchlink` as their own PUTs would (each optional; the first refusal stops the restore with its status and sentence; Benchlink stays off when this controller has no key for that address and device ID). Secrets that are not in the backup stay as they are on this controller. |
 | `GET /api/events?limit=100` | `[<event>...]`, newest first |
 | `POST /api/sim` | `{"enabled": bool, "model"?: "RD6024", "load_ohms"?: 10}`, admin; switches to the simulated supply at runtime. 409 while the real output is on or unknown, or writes are still queued. In simulator mode STOP is still sent to a real supply on the UART as well. |
 

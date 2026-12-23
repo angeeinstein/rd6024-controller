@@ -6,6 +6,8 @@ import type {
   AutoOffConfig,
   Battery,
   BatteryInput,
+  Benchlink,
+  BenchlinkConfig,
   Charge,
   ChargeCheck,
   ChargeRequest,
@@ -276,6 +278,10 @@ export const api = {
   mqtt: () => get<{ mqtt: Mqtt }>('/api/mqtt'),
   /** any part of the settings; admin (401), 422 with a sentence */
   mqttWrite: (c: MqttConfig) => put<{ mqtt: Mqtt }>('/api/mqtt', c),
+  /** Benchlink: the settings (no key) and the connection */
+  benchlink: () => get<{ benchlink: Benchlink }>('/api/benchlink'),
+  /** any part of the settings; admin (401), 422 with a sentence */
+  benchlinkWrite: (c: BenchlinkConfig) => put<{ benchlink: Benchlink }>('/api/benchlink', c),
   /** notifications: the channels, their counts and tests, every event */
   notify: () => get<{ notify: Notify }>('/api/notify'),
   /** any part of the settings; admin (401), 422 with a sentence */

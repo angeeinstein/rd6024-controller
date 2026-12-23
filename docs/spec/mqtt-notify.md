@@ -233,7 +233,7 @@ Under `<prefix>/<component>/rd6024_<device id>/<object>/config` (retained, QoS 1
   it. The firmware takes `psu_service_stop_seq()` on arrival and compares it at run time.
   `set/output OFF` and STOP still run.
 - An accepted command goes through the guard **exactly as the web UI's request**: source
-  `manual` (an MQTT client is one more screen of manual control; `remote` is benchlink's, which
+  `manual` (an MQTT client is one more screen of manual control; `remote` is reserved, which
   takes ownership of the output first). The firmware calls the same path as `POST /api/output`,
   so `set/output OFF` also ends a charge or a run that owns the output, and a value above a limit
   is refused with the usual `setpoint_refused` event, which is published on `<root>/event`.

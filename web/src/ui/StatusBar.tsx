@@ -6,7 +6,7 @@ import { api, errorMessage } from '../api/client';
 import type { DevEvent, Owner, PsuLink } from '../api/types';
 import { fmtUtcClock, rssiBars } from '../lib/format';
 import { Icon } from '../lib/icons';
-import { isStale, selectCharge, selectMqtt, selectRecording, selectRemote, selectRun, useApp } from '../store/app';
+import { isStale, selectBenchlink, selectCharge, selectMqtt, selectRecording, selectRemote, selectRun, useApp } from '../store/app';
 import { sendStop } from '../store/live';
 import { navigate, useRoute } from '../store/route';
 import { setTheme, useTheme } from '../store/theme';
@@ -36,7 +36,7 @@ export const OWNER_TEXT: Record<Owner, string> = {
   manual: 'Manual',
   charger: 'Charger in control',
   sequence: 'Program in control',
-  remote: 'benchlink in control',
+  remote: 'Benchlink in control',
 };
 
 /** The device's UTC clock, ticking between heartbeats. */
@@ -119,6 +119,7 @@ export function StatusBar() {
       <RecChip />
       <RemoteChip />
       <MqttChip />
+      <BenchlinkChip />
       <QuickMenu />
       <StopButton />
     </div>
@@ -258,6 +259,26 @@ function MqttChip() {
     <button className="pill warn" onClick={go} title="MQTT is on but not connected to the broker: Home Assistant and MQTT clients get no values now. Tap for Settings › MQTT." data-testid="mqtt-chip">
       <span className="long">MQTT offline</span>
       <span className="short">MQTT</span>
+    </button>
+  );
+}
+
+/** Benchlink, while it is on: as MQTT's chip. A tap opens Settings › Benchlink. */
+function BenchlinkChip() {
+  const b = useApp(selectBenchlink);
+  if (!b?.enabled) return null;
+  const go = () => navigate({ tab: 'settings', page: 'benchlink' });
+  if (b.connected)
+    return (
+      <button className="si mqtt-ok" onClick={go} title="Benchlink: connected. AI agents and the Benchlink dashboard can use the supply. Tap for Settings › Benchlink." data-testid="benchlink-chip">
+        <span className="dot live" />
+        <span className="si-text">Benchlink</span>
+      </button>
+    );
+  return (
+    <button className="pill warn" onClick={go} title="Benchlink is on but not connected. Tap for Settings › Benchlink." data-testid="benchlink-chip">
+      <span className="long">Benchlink offline</span>
+      <span className="short">BL</span>
     </button>
   );
 }

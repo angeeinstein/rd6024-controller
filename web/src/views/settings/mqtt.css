@@ -1,4 +1,5 @@
-/* Settings › MQTT and Settings › Notifications (MqttPage.tsx, NotifyPage.tsx): loaded with the pages. */
+/* Settings › MQTT, Settings › Notifications and Settings › Benchlink (MqttPage.tsx, NotifyPage.tsx,
+   BenchlinkPage.tsx): loaded with the pages. */
 .mq-on {
   display: flex;
   gap: 10px;
@@ -80,4 +81,13 @@ textarea.mono {
 }
 .nt-events .changed {
   font-weight: 600;
+}
+/* Settings › Benchlink */
+.bl-steps,
+.bl-rights {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }

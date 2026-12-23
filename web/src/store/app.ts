@@ -61,6 +61,7 @@ export function applyStatus(s: Status, at: number): { reload: boolean } {
         ...(s.recording !== undefined ? { recording: s.recording } : {}),
         ...(s.remote !== undefined ? { remote: s.remote } : {}),
         ...(s.mqtt !== undefined ? { mqtt: s.mqtt } : {}),
+        ...(s.benchlink !== undefined ? { benchlink: s.benchlink } : {}),
       }
     : null;
   const uiHash = st.uiHash ?? s.fw.ui_hash;
@@ -151,6 +152,11 @@ export function selectRemote(s: Pick<AppStore, 'supply' | 'status'>): RemoteCoun
     no MQTT (or nothing was received yet). */
 export function selectMqtt(s: Pick<AppStore, 'supply' | 'status'>): MqttState | null {
   return s.supply ? (s.supply.mqtt ?? null) : (s.status?.mqtt ?? null);
+}
+
+/** Benchlink on and connected, as for MQTT. */
+export function selectBenchlink(s: Pick<AppStore, 'supply' | 'status'>): MqttState | null {
+  return s.supply ? (s.supply.benchlink ?? null) : (s.status?.benchlink ?? null);
 }
 
 /** The values on screen are not current: offline, the supply link is not ok, or Local mode. */

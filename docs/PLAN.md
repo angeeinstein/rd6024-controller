@@ -510,7 +510,7 @@ The shell combines both projects:
 | **Settings** › Profiles | Edit, copy and create charge profiles, with the limits visible |
 | **Settings** › Limits | Hard limits (admin PIN) |
 | **Settings** › Wi-Fi | VibraShock Wi-Fi card: saved networks, scan, enterprise |
-| **Settings** › benchlink | Hub URL, device ID, key, connection state |
+| **Settings** › Benchlink | Hub address, device ID, key, connection state, what happens when the connection is lost |
 | **Settings** › Device & firmware | Version, "Running from <partition>", OTA upload and "Check for updates", health (reset reason, coredump, heap), configuration backup and restore |
 
 Help pages per screen as in windtunnel-controller (D66), as a "?" button that opens a sheet.
@@ -535,8 +535,9 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
 
 ### 8.1 benchlink (first)
 
-- The benchlink library (`firmware/benchlink`) as an ESP-IDF component, through a git submodule
-  and `EXTRA_COMPONENT_DIRS`.
+- The full design is in `docs/spec/benchlink.md`; what follows is the outline.
+- The benchlink library (`firmware/benchlink`) as an ESP-IDF component, through the component manager
+  (`src/idf_component.yml`), pinned to a benchlink commit (D24).
 - The manifest follows the `sim_psu` driver and `docs/traits/README.md`: `kind: power_supply`,
   traits `power_output/1`, `limits/1`, `telemetry/1`, `sequencer/1`.
 - Additional actions:
@@ -545,20 +546,20 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
   - `recall_preset`, `get_supply_info`
 - Access levels:
   - `set_limits`: explicit
-  - `reset_protection`: dashboard only
+  - `reset_protection`, `release_stop`: explicit, each an action of its own (owner, 2026-12-22)
   - calibration: none
 - Telemetry `out1.v/i/p/on/v_set/i_set`, plus `in.v`, `temp.int`, `temp.ext`, `bat.ah`, `bat.wh`.
 - Events: `setpoint_refused`, `limits_changed`, `protection_tripped`, `charge_phase`,
   `charge_done`, `charge_aborted`, `front_panel_change`.
 - `onEmergencyStop`: output off and every engine aborted. `onConnectionLost`: configurable; the
   default is to keep running, because the local UI and the charger have their own watchdogs.
-- Hub URL, device ID and key in NVS, set under Settings › benchlink (no recompile).
+- Hub URL, device ID and key in NVS, set under Settings › Benchlink (no recompile).
 - **Changes to the library go into the benchlink repository (D4).** Examples are the Limits module,
   the `PowerOutput` trait helper and `sequencer/1`, which benchlink already plans. Other projects
   get them too, and this repository keeps no fork.
   - It is one library: the same source is both an ESP-IDF component and an Arduino library. This
-    project uses it as an ESP-IDF component, through a git submodule pinned to a benchlink commit.
-  - Each change is a pull request in benchlink. Then the submodule moves forward.
+    project uses it as an ESP-IDF component, pinned to a benchlink commit (D24).
+  - Each change is a pull request in benchlink. Then the pinned commit moves forward.
   - Writing to benchlink from here needs the owner's OK and repository access when the first
     change comes up.
 
@@ -584,7 +585,6 @@ rd6024-controller/
 ├── CMakeLists.txt
 ├── partitions_ota.csv        nvs · otadata · phy_init · ota_0 · ota_1 · littlefs · coredump
 ├── sdkconfig.defaults(.<chip>)  every block with a comment why
-├── components/benchlink      git submodule → benchlink/firmware/benchlink
 ├── src/
 │   ├── version.h             FIRMWARE_NAME / FIRMWARE_VERSION (manual semver, single source)
 │   ├── ota_token.h           per-project OTA token ("RDC1-…")
@@ -713,7 +713,7 @@ changing the core.
 | 0 | Done for the owner's RD6024 (firmware 1.40): speed, block sizes, writes, keypad lock, and which settings have no register (`docs/hardware/rd6024.md`). Open: the 5 V pin of the module connector under load. |
 | 1 | Done: core (tested on the PC), web UI (tested against a mock), firmware. Runs on the owner's ESP32-S3 N16R8 with the real supply since 2026-12-21. |
 | 2 | Done: Control and Supply screens, live chart, presets, settings, limits. TTL over the module connector, about 9 requests a second (D21). |
-| 3 | Next: the design and the changes suggested for benchlink are reviewed with the owner first |
+| 3 | The controller's side is built (`docs/spec/benchlink.md`): 44 actions, STOP, live values, events, the settings page, and the rule for a lost connection; tested on the PC with Benchlink's own test tool against a simulated supply. Not yet used with a real hub. The changes in benchlink itself are handed over (angeeinstein/benchlink#85); what depends on them follows. |
 | 4 | Automation built in the core and tested in simulation (programs with ramps, holds, conditions, repeats and measurements; sweeps; constant power; auto-off), sharing the charger's session safety; spec in `docs/spec/automation.md`. In the firmware (runs, program library, auto-off re-armed after a reboot, D15) and the web UI (Automation screen), tested against the simulated supply and the mock. On the real supply: a voltage sweep with 51 points. Recording in the firmware: named recordings in `/data/rec/` (by hand, with a charge or a run; continued after a restart as a new part), the long history in `/data/hist/` (one file per flash block), markers from the event stream, the CSV export and the chart data (`docs/spec/recording.md`); the recorder's lifecycle tested on the PC with an in-memory file layer (`test_host/test_rec_session.cpp`), the rest built only. |
 | 5 | Charge engine built in the core and tested in simulation against a battery model: profiles as JSON (`profiles/`, format in `docs/spec/charging.md`), pre-check, every phase and abort, backstop, IR, SoC, "finish by", resume after a reboot. In the firmware (supply task, battery library and session history on LittleFS, resume from NVS, simulated battery load) and the web UI (Battery screen), tested against the simulated supply and the mock. Never run on a real battery. The supply's Max Power and battery cut-off have no register: they are set on the supply. |
 | 6 | Instrument interfaces built (`docs/spec/instruments.md`): SCPI (raw socket and VXI-11), Modbus TCP and the RTU bridge; the protocols in the core, tested on the PC against a fake supply; the server task, settings and API in the firmware. MQTT with Home Assistant discovery and notifications (ntfy, webhook) likewise (`docs/spec/mqtt-notify.md`). Not yet used with real instrument software, a broker or ntfy; open: the Riden PC software through the bridge. Sweeps/I-V are in phase 4. |
@@ -746,6 +746,8 @@ changing the core.
 | D21 | 2026-12-22 | The controller reads registers 4–41 in one request instead of the status block (8–18) plus one other group. A supply that does not answer it falls back to the short reads by itself. | Measured on the owner's RD6024: every answer takes about 105 ms, whatever its length (1 to 120 registers), so the length costs nothing and the number of requests is what limits. 8 to 9 readings a second instead of about 5, and temperatures, battery voltage, Ah and Wh with every one of them. |
 | D22 | 2026-12-22 | The controller sets the supply's clock by itself, in a time zone it stores: the name, and a rule for daylight saving time that the browser works out. The first browser gives its zone when none is stored. Never while a charge or a run controls the output. | The supply's clock shows local time and knows no zones; without a stored zone it would show UTC. The firmware needs no zone database, and the supply is right after every start without a browser. The clock is never urgent, so it waits until nothing else is queued; when its write fails, the writes queued after it still go out. |
 | D23 | 2026-12-22 | The USB-C power delivery input is built in but off: until it is chosen under Settings › Limits, the I²C pins are not touched and no task runs. The controller only reads what the chip agreed on and never asks for a voltage. One percentage (75 %) replaces the three efficiency settings of 4.3. Without an answer from the chip, 15 W are assumed. The I²C bus is driven in software (`core/soft_i2c`). | Owner: have it ready before the hardware exists. Asking for a voltage could destroy a step-up converter whose range is not known; that comes with the choice of the hardware. Three numbers that are only ever multiplied are one setting. The I²C driver of ESP-IDF 5.2.1 keeps its lock after a failed transfer and waits without a limit on a shorted line. |
+| D24 | 2026-12-23 | The benchlink library comes through ESP-IDF's component manager, pinned to a commit in `src/idf_component.yml`, not as a git submodule. | The component manager is already used for two other libraries, a download of the repository as a zip still builds, and nobody has to remember `git submodule update`. The pin is one line, and the PC tests (`test_bench`) read the same one. |
+| D25 | 2026-12-23 | Benchlink controls the supply as manual control, like the web UI, MQTT and SCPI, not as an owner of its own (`remote`). | Whoever is at the bench and an AI agent can then both change a setpoint or switch off at any time; a charge or a program still refuses both. Events say who it was. |
 
 These move to `docs/decisions.md` with the first code.
 

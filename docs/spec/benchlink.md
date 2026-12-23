@@ -1,6 +1,18 @@
 # Benchlink: design and suggested changes
 
-**Status: agreed with the owner (2026-12-23), nothing here is built yet.**
+**Status: agreed with the owner (2026-12-23). The controller's side is built with the ESP32 library
+as it is today (0.2.0) and tested on a PC; it has not run against a real hub or the real supply.
+Part B is not built yet.**
+
+| Built now | Waits for the library (part B) |
+|---|---|
+| The connection, its settings page, and the setting for a lost connection | Pasting a pairing link (B7); until then the lines with the key |
+| 44 actions and STOP, 15 live values every second, events | `wait_until` (B5), `save_sequence` and a whole program in a call (B2) |
+| Releasing a STOP and resetting a protection as actions of their own (`explicit`) | STOP answering only when the output is confirmed off (B1), "by whom" in the events (B15), clearing alarms in the dashboard (B3) |
+
+The code: `src/bench/bench_device.cpp` (actions, live values, events; portable),
+`src/app/benchlink_service.cpp` (tasks, settings), `src/core/bench_rules.cpp` (the checks and the rule
+for a lost connection), `test_bench/` (the tests).
 
 Part A is what this controller will offer to Benchlink. Part B lists what should change in
 Benchlink itself. All of them are handed over, in order of priority, as
@@ -15,8 +27,8 @@ library 0.2.0, the hub and the dashboard.
 
 ### Connection
 
-- **Settings › Benchlink**: paste a pairing link from the Benchlink dashboard (or type the address,
-  device ID and key), see the connection state, switch it off, forget it. The key is stored in the
+- **Settings › Benchlink**: paste a pairing link from the Benchlink dashboard (until B7: the lines with
+  the address, device ID and key, or type them), see the connection state, switch it off, forget it. The key is stored in the
   controller, is never shown again and is not in the configuration backup.
 - It runs in its own task. A slow or missing connection never holds up the supply, the charger or
   the web page.
@@ -214,6 +226,8 @@ the controller reconnects, which works, but shows it offline for a moment.
 ## How it will be tested
 
 - The part that translates between Benchlink and the controller is portable and runs on the PC
-  against the simulated supply, checked by Benchlink's own test tool (`benchlink_agent.conform`).
+  against the simulated supply, checked by Benchlink's own test tool (`benchlink_agent.conform`) and
+  by `test_bench/test_bench.py`: `cmake -S test_bench -B build/bench && cmake --build build/bench -j`,
+  then `pip install websockets` and `python test_bench/test_bench.py`. CI runs both.
 - Then on the board with the simulated supply, against the real hub.
 - Then with the real supply, after the owner's OK.

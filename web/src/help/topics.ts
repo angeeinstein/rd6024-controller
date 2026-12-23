@@ -12,6 +12,7 @@ export const HELP_TOPICS = {
   'settings-wifi': 'Settings: Wi-Fi',
   'settings-interfaces': 'Settings: Interfaces',
   'settings-mqtt': 'Settings: MQTT',
+  'settings-benchlink': 'Settings: Benchlink',
   'settings-notifications': 'Settings: Notifications',
   'settings-device': 'Settings: Device and firmware',
   'settings-appearance': 'Settings: Appearance',
