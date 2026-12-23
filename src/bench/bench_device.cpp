@@ -743,7 +743,7 @@ void BenchDevice::add_program_runs() {
       .optionsFrom("list_sequences", "sequences")
       .object("program", kProgramHere)
       .string("revision", 8, "The revision from check_sequence: refused when the program was changed since")
-      .boolean("record", "Record it")
+      .boolean("record", "Record it, one value a second")
       .handler([this](Args& a, Reply& r) {
         if (blocked(r, true)) return;
         JsonDocument more;
@@ -772,7 +772,7 @@ void BenchDevice::add_program_runs() {
       .number("tolerance", 0, 1, nullptr, "0.01 is 1 %")
       .array("abort_if", kAbortIf)
       .string("name", 47)
-      .boolean("record", "Record it")
+      .boolean("record", "Record it, one value a second")
       .handler([this](Args& a, Reply& r) {
         if (blocked(r, true)) return;
         Body b(a);
@@ -1064,7 +1064,7 @@ void BenchDevice::add_recording_data() {
 // ---- supply and controller -----------------------------------------------------------------------
 
 void BenchDevice::add_controller() {
-  dev_.action("get_info", "The supply (model, serial number, firmware, settings, clock, connection quality) and the controller (version, address).")
+  dev_.action("get_info", "The supply (model, serial number, firmware, settings, clock, connection quality) and the controller (version, address). simulated: true means that no real supply is controlled.")
       .ui("Supply")
       .order(0)
       .handler([this](Args&, Reply& r) {

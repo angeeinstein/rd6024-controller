@@ -1936,6 +1936,7 @@ RecordRequest recorder_charge_default(void) {
 RecordRequest recorder_run_default(void) {
     RecordRequest r = recorder_charge_default();
     r.on = false;
+    r.channels[3] = kOutOn; // a program switches the output; as the web page's default
     r.step_ms = 1000;
     return r;
 }

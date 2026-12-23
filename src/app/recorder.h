@@ -89,7 +89,7 @@ struct RecordRequest {
 int recorder_parse_request(const cJSON *v, const RecordRequest &def, RecordRequest *out, char *err, size_t len);
 // The object's missing fields come from def as well.
 // The charge's default (on: out1.v, out1.i, out1.p, temp.ext at 10 s) and the run's (off; when asked
-// for, the same channels at 1 s, as a program may take only seconds).
+// for, out1.v, out1.i, out1.p, out1.on at 1 s, as a program may take only seconds).
 RecordRequest recorder_charge_default(void);
 RecordRequest recorder_run_default(void);
 

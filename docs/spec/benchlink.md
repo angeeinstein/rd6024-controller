@@ -269,7 +269,8 @@ the controller reconnects, which works, but shows it offline for a moment.
   refused, a whole program with its results and recording, a change during it refused, `wait_until`, STOP
   (confirmed by the supply), switching on refused during it, `release_stop` with the output off
   afterwards, the CSV file, and who asked in the events. The connection's task left 30 KB of its 40 KB
-  unused. Found and fixed in 0.1.10: nothing said whether the supply is simulated, and a program's
+  unused. Found and fixed in 0.1.10: `get_status` did not say whether the supply is simulated
+  (only `get_info` did, as its interface `sim`), and a program's
   recording had a step of 10 s.
 - Still open: Benchlink's test tool against the board, the rule for a lost connection, a tripped
   protection, a load, and a charge.

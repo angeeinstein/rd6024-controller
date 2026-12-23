@@ -13,8 +13,8 @@ section becomes the release notes. Changes that are not part of the firmware wai
   and `get_info`).
 
 ### Fixed
-- The recording of a program that is started through Benchlink has a value every second, like one from the
-  web page. It was every 10 seconds, so a short program had only 2 rows.
+- The recording of a program that is started through Benchlink has a value every second, and whether the
+  output was on, like one from the web page. It was every 10 seconds, so a short program had only 2 rows.
 - The task that writes recordings has more memory: after one short recording on the board, little was left.
 
 ## [0.1.9] - 2026-12-23

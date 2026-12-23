@@ -212,8 +212,9 @@ Markers are points in time with a sentence: the user's notes and the controller'
     battery and the start ("NMC 4S 5Ah, 2026-12-20 14:03"). A charge takes hours, and its full
     curve is often wanted later.
   - **Runs** default to off: a sweep already has its result table, and a soft start is short. When a
-    recording is asked for, it takes the same channels at 1 s unless it says otherwise: a program may
-    take only seconds (until 0.1.9 it was 10 s, 2 rows for a program of 11 s).
+    recording is asked for, it takes `out1.v`, `out1.i`, `out1.p`, `out1.on` at 1 s unless it says
+    otherwise, as the web page does: a program may take only seconds (until 0.1.9 it was the
+    charge's 10 s, 2 rows for a program of 11 s).
 - The recording starts with the session, marked with the session's name. It ends 60 s after the
   session ends (`end: session_ended`), unless it was stopped before.
 - **If a recording already runs**, no second one starts. The session's events go into the
