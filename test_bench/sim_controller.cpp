@@ -18,6 +18,7 @@
 
 #include "PosixPlatform.h"
 #include "bench_device.h"
+#include "bench_pair.h"
 #include "bench_rules.h"
 
 using namespace rdc;
@@ -240,7 +241,31 @@ class Sim : public Backend {
 
 }  // namespace
 
+// "sim_controller pair <link or code> <address, or -> [nosave]": the firmware's pairing, once. What would
+// be stored goes to the file BENCH_SAVED, the rest is what the controller would show or log.
+int pair_once(int argc, char** argv) {
+  if (argc < 4) return fprintf(stderr, "usage: %s pair <link or code> <address, or -> [nosave]\n", argv[0]), 2;
+  benchlink::PosixPlatform net;
+  net.verbose = true;
+  PairRequest q;
+  q.link_or_code = argv[2];
+  q.address = strcmp(argv[3], "-") == 0 ? "" : argv[3];
+  q.name = "RD6024";
+  q.label = "rd6024-a1b2c3";
+  const bool fails = argc > 4;
+  const PairOutcome r = pair_and_store(net, q, [&](const std::string& hub, const std::string& device, const std::string& key) {
+    if (fails) return false;
+    FILE* f = fopen(getenv("BENCH_SAVED"), "w");
+    if (f == nullptr) return false;
+    fprintf(f, "%s\n%s\n%s\n", hub.c_str(), device.c_str(), key.c_str());
+    return fclose(f) == 0;
+  });
+  printf("%s %s %s\n", r.ok ? "ok" : "failed", r.again ? "again" : "-", r.text.c_str());
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && strcmp(argv[1], "pair") == 0) return pair_once(argc, argv);
   if (argc < 4) return fprintf(stderr, "usage: %s <hub url> <device id> <key> [off_after_s]\n", argv[0]), 2;
   benchlink::PosixPlatform platform;
   platform.verbose = false;

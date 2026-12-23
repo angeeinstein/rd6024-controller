@@ -11,9 +11,12 @@ dependencies:
   # (PLAN 9.1). ESP-IDF 5.2 has no LittleFS of its own. 1.23.4 is the newest release; it builds
   # with IDF 5.2.1 (its manifest asks for IDF >= 5.0).
   joltwallet/littlefs: "==1.23.4"
-  # The Benchlink device library (D4: used from its own repository, never copied). Pinned to a commit
-  # of its main branch; the component manager fetches it (and ArduinoJson) by itself.
+  # The Benchlink device library (D4: used from its own repository, never copied). Pinned to a
+  # version's tag (changes: firmware/benchlink/CHANGELOG.md there); the component manager fetches it
+  # (and ArduinoJson) by itself. After changing the version, delete dependencies.lock and
+  # .pio/build/esp32s3/CMakeCache.txt, build, and commit the new lock file: otherwise the build
+  # silently keeps the old version.
   benchlink:
     git: https://github.com/angeeinstein/benchlink.git
     path: firmware/benchlink
-    version: 7cb3b768098ac58f0b2027c789976e2c7d274416
+    version: firmware-v0.10.0

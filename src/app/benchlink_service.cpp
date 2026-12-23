@@ -9,6 +9,7 @@
 #include "api_requests.h"
 #include "battery_lib.h"
 #include "bench/bench_device.h"
+#include "bench/bench_pair.h"
 #include "bench_rules.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -48,6 +49,7 @@ constexpr UBaseType_t kTaskPriority = 4; // below httpd (5) and the psu task (10
 constexpr uint32_t kJobStack = 10240;
 // Of the requests that need no flash: a charge start uses 8.9 KB (measured in the built image).
 constexpr uint32_t kJobStackExt = 16384;
+constexpr uint32_t kPairStack = 12288; // one TLS handshake (about 7 KB), and saving the settings
 constexpr uint32_t kAwayStack = 6144; // psu_service_set_output parses the body and builds the state
 constexpr int64_t kEventMaxAgeMs = 5 * 60 * 1000; // older events (after a long absence) stay in the log only
 constexpr size_t kEventsPerTick = 4;
@@ -187,6 +189,16 @@ Status g_status;             // under g_mtx
 bool g_started = false;
 TaskHandle_t g_task = nullptr;
 std::atomic<bool> g_online{false};
+
+enum class PairState : uint8_t { none, running, done, failed };
+struct Pairing {
+    PairState state = PairState::none;
+    bool again = false; // failed, but the same link or code still works
+    char text[320] = "";
+};
+Pairing g_pair;                       // under g_mtx: the last one, never a link, code or key
+std::atomic<bool> g_pairing{false};   // one is running: the settings do not change meanwhile
+constexpr const char *kPairing = "The controller is being paired with Benchlink. Try again in a moment.";
 
 void lock() { xSemaphoreTake(g_mtx, portMAX_DELAY); }
 void unlock() { xSemaphoreGive(g_mtx); }
@@ -883,9 +895,70 @@ bool get_text(const cJSON *body, const char *key, const char *&out, char *err, s
     return true;
 }
 
+// Saves a new configuration and applies it at once. False: NVS could not store it, and nothing changed.
+// Called by one task at a time: the httpd task, or "bl_pair" while g_pairing keeps the others out.
+bool store_and_apply(const Config &before, const Config &c) {
+    // Two NVS entries, and the power can go between them. A key must never meet an address or device ID
+    // it does not belong to, so it is removed first and the new one is written last: a cut leaves the
+    // connection without a key, and so off.
+    const bool key_changed = strcmp(before.key, c.key) != 0;
+    const bool rebound = strcmp(c.hub, before.hub) != 0 || strcmp(c.device, before.device) != 0;
+    bool ok = !((rebound || key_changed) && before.key[0] != '\0') || save_key("");
+    ok = ok && save_config(c) && (!(rebound || key_changed) || save_key(c.key));
+    if (!ok && (rebound || key_changed)) { // back to what it was, in the same order
+        const auto old_stored = [&before] {
+            const Config now = load_config();
+            return strcmp(now.hub, before.hub) == 0 && strcmp(now.device, before.device) == 0;
+        };
+        if (old_stored() || (save_key("") && save_config(before))) {
+            save_key(before.key);
+        }
+    }
+    if (!ok) {
+        return false;
+    }
+    const bool connection = c.enabled != before.enabled || key_changed || strcmp(c.hub, before.hub) != 0 ||
+                            strcmp(c.device, before.device) != 0 || c.off_after_s != before.off_after_s;
+    lock();
+    g_cfg = c;
+    if (connection) {
+        g_cfg_gen++; // also for off_after_s: it is in the description
+    }
+    unlock();
+    if (connection) {
+        if (g_task != nullptr) {
+            xTaskNotifyGive(g_task);
+        }
+        char host[80], text[160];
+        host_of(c.hub, host, sizeof(host));
+        if (!c.enabled) {
+            snprintf(text, sizeof(text), "Benchlink: off.");
+        } else if (c.off_after_s == 0) {
+            snprintf(text, sizeof(text), "Benchlink: on, %s. The output goes on while Benchlink is away.", host);
+        } else {
+            snprintf(text, sizeof(text), "Benchlink: on, %s. The output goes off after %lu s without Benchlink.", host,
+                     static_cast<unsigned long>(c.off_after_s));
+        }
+        event(PSU_EV_INFO, "benchlink_changed", text);
+    }
+    return true;
+}
+
+void set_pair(PairState state, bool again, const char *text) {
+    lock();
+    g_pair.state = state;
+    g_pair.again = again;
+    snprintf(g_pair.text, sizeof(g_pair.text), "%s", text);
+    unlock();
+}
+
 int put(const cJSON *body, bool restore, char *err, size_t err_len) {
     if (!g_started) {
         snprintf(err, err_len, "Benchlink is not running (see the boot log).");
+        return 409;
+    }
+    if (g_pairing.load()) {
+        snprintf(err, err_len, "%s", kPairing);
         return 409;
     }
     if (!cJSON_IsObject(body)) {
@@ -966,51 +1039,120 @@ int put(const cJSON *body, bool restore, char *err, size_t err_len) {
                      : "Enter the device key first. The Benchlink dashboard shows it once, when the device is added.");
         return 422;
     }
-    // Two NVS entries, and the power can go between them. A key must never meet an address or device ID
-    // it does not belong to, so it is removed first and the new one is written last: a cut leaves the
-    // connection without a key, and so off.
-    const bool key_changed = strcmp(before.key, c.key) != 0;
-    const bool rebound = strcmp(c.hub, before.hub) != 0 || strcmp(c.device, before.device) != 0;
-    bool ok = !((rebound || key_changed) && before.key[0] != '\0') || save_key("");
-    ok = ok && save_config(c) && (!(rebound || key_changed) || save_key(c.key));
-    if (!ok && (rebound || key_changed)) { // back to what it was, in the same order
-        const auto old_stored = [&before] {
-            const Config now = load_config();
-            return strcmp(now.hub, before.hub) == 0 && strcmp(now.device, before.device) == 0;
-        };
-        if (old_stored() || (save_key("") && save_config(before))) {
-            save_key(before.key);
-        }
-    }
-    if (!ok) {
+    if (!store_and_apply(before, c)) {
         snprintf(err, err_len, "The settings could not be saved (NVS); nothing was changed.");
         return 500;
     }
-    const bool connection = c.enabled != before.enabled || key_changed || strcmp(c.hub, before.hub) != 0 ||
-                            strcmp(c.device, before.device) != 0 || c.off_after_s != before.off_after_s;
-    lock();
-    g_cfg = c;
-    if (connection) {
-        g_cfg_gen++; // also for off_after_s: it is in the description
-    }
-    unlock();
-    if (connection) {
-        if (g_task != nullptr) {
-            xTaskNotifyGive(g_task);
-        }
-        char host[80], text[160];
-        host_of(c.hub, host, sizeof(host));
-        if (!c.enabled) {
-            snprintf(text, sizeof(text), "Benchlink: off.");
-        } else if (c.off_after_s == 0) {
-            snprintf(text, sizeof(text), "Benchlink: on, %s. The output goes on while Benchlink is away.", host);
-        } else {
-            snprintf(text, sizeof(text), "Benchlink: on, %s. The output goes off after %lu s without Benchlink.", host,
-                     static_cast<unsigned long>(c.off_after_s));
-        }
-        event(PSU_EV_INFO, "benchlink_changed", text);
-    }
+    set_pair(PairState::none, false, ""); // the last pairing's result is past
     return 200;
+}
+
+// --- pairing ----------------------------------------------------------------------------------------
+
+struct PairJob {
+    rdc::bench::PairRequest request; // secret
+};
+
+bool save_paired(const std::string &hub, const std::string &device, const std::string &key) {
+    lock();
+    const Config before = g_cfg;
+    unlock();
+    Config c = before; // off_after_s stays
+    c.enabled = true;
+    snprintf(c.hub, sizeof(c.hub), "%s", hub.c_str());
+    snprintf(c.device, sizeof(c.device), "%s", device.c_str());
+    snprintf(c.key, sizeof(c.key), "%s", key.c_str());
+    return store_and_apply(before, c);
+}
+
+void pair_task(void *arg) {
+    PairJob *job = static_cast<PairJob *>(arg);
+    {
+        benchlink::IdfPlatform net; // one of its own: the connection's stream stays untouched
+        const rdc::bench::PairOutcome r = rdc::bench::pair_and_store(net, job->request, save_paired);
+        delete job;
+        set_pair(r.ok ? PairState::done : PairState::failed, r.again, r.text.c_str());
+        ESP_LOGI(TAG, "pairing: %s", r.text.c_str()); // the event is "benchlink_changed", when it worked
+    }
+    ESP_LOGI(TAG, "pairing ended, stack: %u of %u bytes never used", static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+             static_cast<unsigned>(kPairStack));
+    g_pairing.store(false);
+    vTaskDelete(nullptr);
+}
+
+int start_pairing(const cJSON *body, char *err, size_t err_len) {
+    if (!g_started) {
+        snprintf(err, err_len, "Benchlink is not running (see the boot log).");
+        return 409;
+    }
+    if (!cJSON_IsObject(body)) {
+        snprintf(err, err_len, "Send a JSON object.");
+        return 422;
+    }
+    for (const cJSON *it = body->child; it != nullptr; it = it->next) {
+        if (strcmp(it->string, "link") != 0 && strcmp(it->string, "code") != 0 && strcmp(it->string, "hub") != 0) {
+            snprintf(err, err_len, "Unknown field \"%.40s\".", it->string);
+            return 422;
+        }
+    }
+    const char *link = nullptr, *code = nullptr, *hub = nullptr;
+    if (!get_text(body, "link", link, err, err_len) || !get_text(body, "code", code, err, err_len) ||
+        !get_text(body, "hub", hub, err, err_len)) {
+        return 422;
+    }
+    if ((link != nullptr) == (code != nullptr)) {
+        snprintf(err, err_len, "Send either \"link\", or \"code\" and \"hub\".");
+        return 422;
+    }
+    char digits[rdc::bench::kPairCodeLen + 1] = "", address[rdc::bench::kHubMax + 1] = "";
+    if (code != nullptr) {
+        if (!rdc::bench::parse_pair_code(code, digits, err, err_len)) {
+            return 422;
+        }
+        if (hub == nullptr || hub[0] == '\0') {
+            snprintf(err, err_len, "A code also needs the address of Benchlink, such as benchlink.example.com.");
+            return 422;
+        }
+        if (!rdc::bench::normalize_hub(hub, address, sizeof(address), err, err_len)) {
+            return 422;
+        }
+    } else if (link[0] == '\0' || strlen(link) > rdc::bench::kPairLinkMax) {
+        snprintf(err, err_len, "This is not a pairing link. Copy it again from the Benchlink dashboard (Devices, + Add device).");
+        return 422;
+    }
+    if (g_pairing.exchange(true)) {
+        snprintf(err, err_len, "%s", kPairing);
+        return 409;
+    }
+    PairJob *job = new (std::nothrow) PairJob();
+    if (job != nullptr) {
+        PsuMqttView *v = static_cast<PsuMqttView *>(mem_alloc_ext(sizeof(PsuMqttView)));
+        char name[24] = "RD60xx";
+        if (v != nullptr) {
+            new (v) PsuMqttView();
+            psu_service_mqtt_view(*v);
+            if (v->model[0] != '\0') {
+                snprintf(name, sizeof(name), "%s", v->model);
+            }
+            free(v);
+        }
+        char host[33];
+        wifi_manager_get_hostname(host, sizeof(host));
+        job->request.link_or_code = code != nullptr ? digits : link;
+        job->request.address = address;
+        job->request.name = name;
+        job->request.label = host;
+        set_pair(PairState::running, false, "Pairing with Benchlink.");
+        // Its stack in internal RAM: it writes the flash.
+        if (xTaskCreate(pair_task, "bl_pair", kPairStack, job, kTaskPriority, nullptr) == pdPASS) {
+            return 202;
+        }
+        delete job;
+    }
+    set_pair(PairState::failed, true, "Not enough memory for pairing. Try again in a moment.");
+    g_pairing.store(false);
+    snprintf(err, err_len, "Not enough memory for pairing. Try again in a moment.");
+    return 503;
 }
 
 void add_off_after(cJSON *o, uint32_t s) {
@@ -1051,10 +1193,12 @@ bool benchlink_start(void) {
 cJSON *benchlink_json(void) {
     Config c;
     Status st;
+    Pairing p;
     if (g_started) {
         lock();
         c = g_cfg;
         st = g_status;
+        p = g_pair;
         unlock();
     }
     cJSON *o = cJSON_CreateObject();
@@ -1071,9 +1215,15 @@ cJSON *benchlink_json(void) {
     cJSON_AddStringToObject(s, "text", g_started ? st.text : "Benchlink is not running (see the boot log).");
     cJSON_AddItemToObject(s, "since_ms", st.since_ms >= 0 ? cJSON_CreateNumber(static_cast<double>(st.since_ms)) : cJSON_CreateNull());
     cJSON_AddNumberToObject(s, "connects", st.connects);
+    static const char *const kPairStates[] = {"none", "running", "done", "failed"};
+    cJSON *pair = cJSON_AddObjectToObject(o, "pair");
+    cJSON_AddStringToObject(pair, "state", kPairStates[static_cast<size_t>(p.state)]);
+    cJSON_AddStringToObject(pair, "text", p.text);
+    cJSON_AddBoolToObject(pair, "again", p.again);
     return o;
 }
 
+int benchlink_pair(const cJSON *body, char *err, size_t err_len) { return start_pairing(body, err, err_len); }
 int benchlink_put(const cJSON *body, char *err, size_t err_len) { return put(body, false, err, err_len); }
 int benchlink_restore(const cJSON *body, char *err, size_t err_len) { return put(body, true, err, err_len); }
 

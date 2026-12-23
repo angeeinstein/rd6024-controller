@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -445,6 +446,93 @@ class AwayTest(DeviceTest):
         t0 = time.monotonic()
         await self.sim.seen("output off (Benchlink away)", timeout=20)
         self.assertGreater(time.monotonic() - t0, 9.5)
+
+
+class PairTest(unittest.IsolatedAsyncioTestCase):
+    """The controller's pairing against a stand-in for the hub's /device/connect/pair."""
+
+    SECRET = "Ab3-_x" + "Q" * 16
+
+    async def asyncSetUp(self):
+        self.asked = []
+        self.answer = (200, {"ok": True, "device_id": "rd6024-2", "label": "rd6024-a1b2c3", "key": KEY, "hub_url": "ws://127.0.0.1:1"})
+        self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        self.dir = tempfile.TemporaryDirectory()
+        self.saved = Path(self.dir.name) / "saved"
+
+    async def asyncTearDown(self):
+        self.server.close()
+        self.dir.cleanup()
+
+    async def serve(self, reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        n = int(next(x for x in head.split("\r\n") if x.lower().startswith("content-length:")).split(":")[1])
+        self.asked.append((head.split("\r\n")[0], json.loads(await reader.readexactly(n))))
+        body = json.dumps(self.answer[1]).encode()
+        writer.write(f"HTTP/1.1 {self.answer[0]} X\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        await writer.drain()
+        writer.close()
+
+    async def pair(self, what, address="-", *more):
+        """(ok, the same link works again, text); neither the secret nor the key is in anything printed."""
+        p = await asyncio.create_subprocess_exec(str(BIN), "pair", what, address, *more, env={**os.environ, "BENCH_SAVED": str(self.saved)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, log = (x.decode() for x in await asyncio.wait_for(p.communicate(), 30))
+        self.assertEqual(p.returncode, 0, log)
+        for secret in (self.SECRET, "12345678", "1234 5678", KEY):
+            self.assertNotIn(secret, out + log)
+        word, again, text = out.strip().split(" ", 2)
+        return word == "ok", again == "again", text
+
+    def link(self):
+        return f"http://127.0.0.1:{self.port}/device/connect/pair#{self.SECRET}"
+
+    async def test_a_link(self):
+        ok, _, text = await self.pair(self.link())
+        self.assertTrue(ok, text)
+        self.assertEqual(text, "Paired with 127.0.0.1:1 as rd6024-2.")
+        self.assertEqual(self.saved.read_text().split(), ["ws://127.0.0.1:1", "rd6024-2", KEY])
+        self.assertEqual(self.asked, [("POST /device/connect/pair HTTP/1.1", {"token": self.SECRET, "name": "RD6024", "label": "rd6024-a1b2c3"})])
+
+    async def test_a_code(self):
+        ok, _, text = await self.pair("1234 5678", f"ws://127.0.0.1:{self.port}")
+        self.assertTrue(ok, text)
+        self.assertEqual(self.asked[0][1]["token"], "12345678")
+        self.assertIn("rd6024-2", self.saved.read_text())
+
+    async def test_input_that_cannot_work_is_not_sent(self):
+        for what, address, part in (("1234 5678", "-", "address"), ("hello", "-", "not a pairing link"), ("a", "-", "not a pairing link"), (f"http://127.0.0.1:{self.port}/", "-", "not a pairing link")):
+            ok, again, text = await self.pair(what, address)
+            self.assertEqual((ok, again), (False, True), text)
+            self.assertIn(part, text)
+        self.assertEqual(self.asked, [])
+        self.assertFalse(self.saved.exists())
+
+    async def test_refused(self):
+        self.answer = (410, {"ok": False, "error": "This link was used already."})
+        self.assertEqual(await self.pair(self.link()), (False, False, "This link was used already."))
+        self.answer = (410, {"ok": False, "error": f"Unknown link {self.SECRET}"})  # a hub that repeats it
+        ok, _, text = await self.pair(self.link())
+        self.assertIn("Make a new link", text)
+        self.assertFalse(ok or self.saved.exists())
+
+    async def test_not_reachable(self):
+        self.server.close()
+        ok, again, text = await self.pair(self.link())
+        self.assertEqual((ok, again), (False, True))
+        self.assertIn("not reachable", text)
+
+    async def test_an_answer_that_cannot_be_used(self):
+        self.answer = (200, {"ok": True, "device_id": "RD 6024", "key": KEY, "hub_url": "ws://127.0.0.1:1"})
+        ok, again, text = await self.pair(self.link())
+        self.assertEqual((ok, again, self.saved.exists()), (False, False, False))
+        self.assertIn("used up", text)
+
+    async def test_the_controller_cannot_store_it(self):
+        ok, again, text = await self.pair(self.link(), "-", "nosave")
+        self.assertEqual((ok, again), (False, False))
+        self.assertIn("could not be saved", text)
+        self.assertIn("used up", text)
 
 
 if __name__ == "__main__":

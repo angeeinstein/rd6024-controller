@@ -7,6 +7,7 @@
 import type { Benchlink, BenchlinkConnState, EventLevel } from '../src/api/types';
 
 const CONNECT_MS = 800;
+const PAIR_MS = 700;
 const HUB_MAX = 200;
 
 /** core/bench_rules.cpp normalize_hub(): the address as it is stored, or why it is refused. */
@@ -71,6 +72,11 @@ export class MockBenchlink {
   fail: string | null = null;
   /** events for the device to raise */
   events: { level: EventLevel; name: string; text: string }[] = [];
+  /** test hook: how the next pairing ends */
+  pairEnd: 'ok' | 'refused' | 'unreachable' | 'nvs' = 'ok';
+  pair: NonNullable<Benchlink['pair']> = { state: 'none', text: '', again: false };
+  private pairing: { at: number; hub: string } | null = null;
+  private pairs = 0;
   private connectAt: number | null = null;
   private failTold = false;
 
@@ -82,11 +88,53 @@ export class MockBenchlink {
       key_set: this.key !== '',
       off_after_s: this.offAfterS,
       status: { state: this.state, text: this.text, since_ms: this.sinceMs, connects: this.connects },
+      pair: { ...this.pair },
     };
   }
 
   connected(): boolean {
     return this.state === 'connected';
+  }
+
+  /** POST /api/benchlink/pair after the admin check: a status with its sentence, or null when it runs. */
+  startPair(body: unknown, tMs: number): { status: number; error: string } | null {
+    const no = (error: string, status = 422) => ({ status, error });
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return no('Send a JSON object.');
+    const b = body as Record<string, unknown>;
+    for (const k of Object.keys(b)) {
+      if (!['link', 'code', 'hub'].includes(k)) return no(`Unknown field "${k.slice(0, 40)}".`);
+      if (typeof b[k] !== 'string') return no(`"${k}" must be text.`);
+    }
+    if ((b.link === undefined) === (b.code === undefined)) return no('Send either "link", or "code" and "hub".');
+    let hub: string;
+    if (b.code !== undefined) {
+      if (!/^\d{8}$/.test((b.code as string).replace(/[ -]/g, ''))) return no('The code has 8 digits, such as 1234 5678.');
+      if (!b.hub) return no('A code also needs the address of Benchlink, such as benchlink.example.com.');
+      const r = normalizeHub(b.hub as string);
+      if ('error' in r) return no(r.error);
+      hub = r.hub;
+    } else {
+      const m = /^(https?):\/\/([^/?#]+)[^#]*#[\w-]{22}$/.exec(b.link as string);
+      hub = m ? (m[1] === 'http' ? 'ws://' : 'wss://') + m[2] : '';
+    }
+    if (this.pairing) return no('The controller is being paired with Benchlink. Try again in a moment.', 409);
+    this.pair = { state: 'running', text: 'Pairing with Benchlink.', again: false };
+    this.pairing = { at: tMs + PAIR_MS, hub };
+    return null;
+  }
+
+  private endPair(hub: string, tMs: number): void {
+    this.pairing = null;
+    const fail = (text: string, again: boolean) => void (this.pair = { state: 'failed', text, again });
+    if (!hub) return fail('This is not a pairing link or a code of 8 digits. Copy it again from the benchlink dashboard (Devices, + Add device).', true);
+    if (this.pairEnd === 'refused') return fail('This pairing link or code is wrong, used or expired. Make a new one in the dashboard.', false);
+    if (this.pairEnd === 'unreachable') return fail(`Benchlink is not reachable at ${hostOf(hub)}. Check the address and the network, then try again: the link or code still works.`, true);
+    if (this.pairEnd === 'nvs') {
+      return fail('Pairing worked, but the connection could not be saved in the controller, so nothing was changed here. The link or code is used up now: delete the new device in the Benchlink dashboard and make a new link or code.', false);
+    }
+    const id = ++this.pairs > 1 ? `rd6024-${this.pairs}` : 'rd6024';
+    this.put({ enabled: true, hub, device_id: id, key: `mock-key-${id}` }, tMs);
+    this.pair = { state: 'done', text: `Paired with ${hostOf(hub)} as ${id}.`, again: false };
   }
 
   /** PUT /api/benchlink after the admin check: a sentence for 422, or null when applied. */
@@ -135,6 +183,7 @@ export class MockBenchlink {
     }
     const changed = next.enabled !== this.enabled || next.hub !== this.hub || next.device !== this.device || next.key !== this.key || next.off !== this.offAfterS;
     Object.assign(this, { enabled: next.enabled, hub: next.hub, device: next.device, key: next.key, offAfterS: next.off });
+    this.pair = { state: 'none', text: '', again: false };
     if (!changed) return null;
     this.events.push({
       level: 'info',
@@ -161,6 +210,7 @@ export class MockBenchlink {
 
   /** Time passes: the pretend connection comes up, or fails by the test hook (also a running one). */
   tick(tMs: number): void {
+    if (this.pairing && tMs >= this.pairing.at) this.endPair(this.pairing.hub, tMs);
     if (!this.enabled) return;
     if (this.connected() && !this.fail) return;
     if (this.connected()) {

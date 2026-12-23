@@ -537,7 +537,7 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
 
 - The full design is in `docs/spec/benchlink.md`; what follows is the outline.
 - The benchlink library (`firmware/benchlink`) as an ESP-IDF component, through the component manager
-  (`src/idf_component.yml`), pinned to a benchlink commit (D24).
+  (`src/idf_component.yml`), pinned to a version of benchlink (D24).
 - The manifest follows the `sim_psu` driver and `docs/traits/README.md`: `kind: power_supply`,
   traits `power_output/1`, `limits/1`, `telemetry/1`, `sequencer/1`.
 - Additional actions:
@@ -558,8 +558,8 @@ Help pages per screen as in windtunnel-controller (D66), as a "?" button that op
   the `PowerOutput` trait helper and `sequencer/1`, which benchlink already plans. Other projects
   get them too, and this repository keeps no fork.
   - It is one library: the same source is both an ESP-IDF component and an Arduino library. This
-    project uses it as an ESP-IDF component, pinned to a benchlink commit (D24).
-  - Each change is a pull request in benchlink. Then the pinned commit moves forward.
+    project uses it as an ESP-IDF component, pinned to a version of benchlink (D24).
+  - Each change is a pull request in benchlink. Then the pinned version moves forward.
   - Writing to benchlink from here needs the owner's OK and repository access when the first
     change comes up.
 
@@ -746,7 +746,7 @@ changing the core.
 | D21 | 2026-12-22 | The controller reads registers 4–41 in one request instead of the status block (8–18) plus one other group. A supply that does not answer it falls back to the short reads by itself. | Measured on the owner's RD6024: every answer takes about 105 ms, whatever its length (1 to 120 registers), so the length costs nothing and the number of requests is what limits. 8 to 9 readings a second instead of about 5, and temperatures, battery voltage, Ah and Wh with every one of them. |
 | D22 | 2026-12-22 | The controller sets the supply's clock by itself, in a time zone it stores: the name, and a rule for daylight saving time that the browser works out. The first browser gives its zone when none is stored. Never while a charge or a run controls the output. | The supply's clock shows local time and knows no zones; without a stored zone it would show UTC. The firmware needs no zone database, and the supply is right after every start without a browser. The clock is never urgent, so it waits until nothing else is queued; when its write fails, the writes queued after it still go out. |
 | D23 | 2026-12-22 | The USB-C power delivery input is built in but off: until it is chosen under Settings › Limits, the I²C pins are not touched and no task runs. The controller only reads what the chip agreed on and never asks for a voltage. One percentage (75 %) replaces the three efficiency settings of 4.3. Without an answer from the chip, 15 W are assumed. The I²C bus is driven in software (`core/soft_i2c`). | Owner: have it ready before the hardware exists. Asking for a voltage could destroy a step-up converter whose range is not known; that comes with the choice of the hardware. Three numbers that are only ever multiplied are one setting. The I²C driver of ESP-IDF 5.2.1 keeps its lock after a failed transfer and waits without a limit on a shorted line. |
-| D24 | 2026-12-23 | The benchlink library comes through ESP-IDF's component manager, pinned to a commit in `src/idf_component.yml`, not as a git submodule. | The component manager is already used for two other libraries, a download of the repository as a zip still builds, and nobody has to remember `git submodule update`. The pin is one line, and the PC tests (`test_bench`) read the same one. |
+| D24 | 2026-12-23 | The benchlink library comes through ESP-IDF's component manager, pinned to a version's tag (0.1.7: a commit) in `src/idf_component.yml`, not as a git submodule. | The component manager is already used for two other libraries, a download of the repository as a zip still builds, and nobody has to remember `git submodule update`. The pin is one line, and the PC tests (`test_bench`) read the same one. |
 | D25 | 2026-12-23 | Benchlink controls the supply as manual control, like the web UI, MQTT and SCPI, not as an owner of its own (`remote`). | Whoever is at the bench and an AI agent can then both change a setpoint or switch off at any time; a charge or a program still refuses both. Events say who it was. |
 
 These move to `docs/decisions.md` with the first code.

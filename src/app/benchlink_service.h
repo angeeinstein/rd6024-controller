@@ -12,6 +12,7 @@
 //  - "benchlink" owns the connection and everything of the library. Quick requests run on it.
 //  - "bl_job", only while a request runs that waits for readings or uses the flash; one at a time.
 //    Its stack is in internal RAM when the request uses the flash.
+//  - "bl_pair", only while the controller is paired: it waits up to 15 s for the hub, then writes the flash.
 //  - "bl_away" switches the output off when Benchlink has been away for the chosen time. A task of its
 //    own: making a connection can block the first one for up to 15 s.
 
@@ -34,6 +35,11 @@ cJSON *benchlink_json(void);
 // PUT /api/benchlink (the caller checked admin): a partial <benchlink config>. 200; 422 with a sentence
 // in err; 500 when NVS could not save it (nothing changed). Applied at once.
 int benchlink_put(const cJSON *body, char *err, size_t err_len);
+
+// POST /api/benchlink/pair (the caller checked admin): {"link": "..."} or {"code": "1234 5678", "hub":
+// "benchlink.example.com"}. 202: the "pair" member of <benchlink> says how it goes; 422 with a sentence;
+// 409 while one is running. The present connection stays as it is until the new one is stored.
+int benchlink_pair(const cJSON *body, char *err, size_t err_len);
 
 // The settings for the /api/config backup (no key), and their restore: without a key for them the
 // connection stays off instead of refusing the whole backup.

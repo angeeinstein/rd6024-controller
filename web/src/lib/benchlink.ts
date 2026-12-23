@@ -76,3 +76,16 @@ export function parseKeyLines(text: string): { hub: string; device_id: string; k
   const key = get('DEVICE_KEY');
   return hub && device_id && key ? { hub, device_id, key } : null;
 }
+
+/** What was pasted or typed for pairing: a link (it brings its address), a code of 8 digits (it needs
+    one), the beginning of a code, or something else. */
+export function pairInput(text: string): { kind: 'empty' | 'partial' | 'other' } | { kind: 'link'; link: string } | { kind: 'code'; code: string } {
+  const t = text.trim();
+  if (!t) return { kind: 'empty' };
+  if (/^[\d -]+$/.test(t)) {
+    const code = t.replace(/[ -]/g, '');
+    return code.length === 8 ? { kind: 'code', code } : { kind: code.length < 8 ? 'partial' : 'other' };
+  }
+  const link = /^https?:\/\/\S+\/device\/connect\/pair#[\w-]{22}$/.test(t) || /^benchlink:\/\/pair\?\S+$/.test(t);
+  return link ? { kind: 'link', link: t } : { kind: 'other' };
+}

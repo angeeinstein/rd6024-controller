@@ -6,6 +6,17 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-23
+
+### Added
+- **Pairing with Benchlink** (Settings › Benchlink): paste the link that the dashboard shows under *+ Add
+  device*, or type its code of 8 digits and Benchlink's address, and tap *Pair*. No key has to be copied
+  any more; *Enter a key by hand* is still there.
+
+### Changed
+- The Benchlink library is version 0.10.0 (it was 0.2.0): large answers use less of the scarce internal
+  memory, and the dashboard's live values follow faster while somebody watches.
+
 ## [0.1.7] - 2026-12-23
 
 ### Added

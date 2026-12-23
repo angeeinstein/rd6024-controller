@@ -8,6 +8,7 @@ import type {
   BatteryInput,
   Benchlink,
   BenchlinkConfig,
+  BenchlinkPair,
   Charge,
   ChargeCheck,
   ChargeRequest,
@@ -282,6 +283,8 @@ export const api = {
   benchlink: () => get<{ benchlink: Benchlink }>('/api/benchlink'),
   /** any part of the settings; admin (401), 422 with a sentence */
   benchlinkWrite: (c: BenchlinkConfig) => put<{ benchlink: Benchlink }>('/api/benchlink', c),
+  /** starts pairing (202); benchlink.pair says how it goes */
+  benchlinkPair: (p: BenchlinkPair) => post<{ benchlink: Benchlink }>('/api/benchlink/pair', p),
   /** notifications: the channels, their counts and tests, every event */
   notify: () => get<{ notify: Notify }>('/api/notify'),
   /** any part of the settings; admin (401), 422 with a sentence */

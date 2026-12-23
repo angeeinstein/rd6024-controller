@@ -772,6 +772,14 @@ events) is in `docs/spec/benchlink.md`.
 | `GET /api/benchlink` | | `{"benchlink": <benchlink>}` |
 | `PUT /api/benchlink` | partial `<benchlink config>` | 200 `{"benchlink"}`; 401 without admin; 422 with a sentence; 409 while the Benchlink task is not running; 500 when NVS could not store it (nothing changed) |
 
+| `POST /api/benchlink/pair` | `{"link": "https://…/device/connect/pair#…"}` or `{"code": "1234 5678", "hub": "benchlink.example.com"}` | 202 `{"benchlink"}`: pairing runs, `pair` says how it goes; 401 without admin; 422 with a sentence (nothing was sent); 409 while one runs; 503 without memory |
+
+**Pairing** asks the hub for a device ID and a key with a link or code that works once (Benchlink's
+`docs/PROTOCOL.md` 2.1). It waits up to 15 s for the hub in a task of its own. When it worked, address,
+ID and key are stored together, Benchlink is switched on and connects; `off_after_s` stays. When not,
+nothing changes. Meanwhile `PUT /api/benchlink` and a restore of a backup are refused with 409. The
+link, the code and the key are in no answer, event, log or backup.
+
 `<benchlink config>` (every key optional):
 ```json
 {"enabled": true, "hub": "wss://benchlink.example.com", "device_id": "psu-rd6024", "key": "...",
@@ -798,12 +806,17 @@ events) is in `docs/spec/benchlink.md`.
 {"enabled": true, "hub": "wss://benchlink.example.com", "device_id": "psu-rd6024", "key_set": true,
  "off_after_s": null,
  "status": {"state": "connected", "text": "Connected to benchlink.example.com as psu-rd6024.",
-            "since_ms": 81234, "connects": 1}}
+            "since_ms": 81234, "connects": 1},
+ "pair": {"state": "none", "text": "", "again": false}}
 ```
 - `status.state`: `off`; `waiting` (for the Wi-Fi); `connecting`; `connected`; `error` (the last try
   failed or the connection was lost: `text` says why; the controller tries again by itself).
 - `since_ms`: since when it is in this state (ms since boot), `null` before the first change.
   `connects`: successful connections since boot.
+
+- `pair`: the last pairing since the start. `state`: `none`, `running`, `done` or `failed`; `text`: a
+  sentence for the page; `again`: it failed, but the same link or code still works. A `PUT` that is
+  accepted sets it back to `none`.
 
 `<state>` and `/api/status` carry `"benchlink": {"enabled": bool, "connected": bool}` for the status
 bar.

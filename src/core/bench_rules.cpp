@@ -123,6 +123,20 @@ bool check_key(const char* key, char* err, size_t err_size) {
                       "dashboard.");
 }
 
+bool parse_pair_code(const char* typed, char out[kPairCodeLen + 1], char* err, size_t err_size) {
+  size_t n = 0;
+  bool ok = true;
+  for (const char* p = typed; *p != '\0' && ok; ++p) {
+    if (*p == ' ' || *p == '-') continue;
+    ok = *p >= '0' && *p <= '9' && n < kPairCodeLen;
+    if (ok) out[n++] = *p;
+  }
+  out[n] = '\0';
+  if (ok && n == kPairCodeLen) return true;
+  out[0] = '\0';
+  return refuse(err, err_size, "The code has 8 digits, such as 1234 5678.");
+}
+
 bool check_off_after(uint32_t seconds, char* err, size_t err_size) {
   return seconds == 0 || (seconds >= kOffAfterMinS && seconds <= kOffAfterMaxS) ||
          refuse(err, err_size, "The time until the output is switched off must be 10 s to 24 h, or empty for never.");

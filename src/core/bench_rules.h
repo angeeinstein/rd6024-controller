@@ -29,6 +29,11 @@ bool check_device_id(const char* id, char* err, size_t err_size);
 // The device key: 8..kKeyMax visible ASCII characters without spaces.
 bool check_key(const char* key, char* err, size_t err_size);
 
+// A pairing code as it is shown or typed ("1234 5678", "1234-5678"), as its 8 digits.
+constexpr size_t kPairCodeLen = 8;
+constexpr size_t kPairLinkMax = 400;
+bool parse_pair_code(const char* typed, char out[kPairCodeLen + 1], char* err, size_t err_size);
+
 // "Switch the output off when Benchlink has been away for this long": 0 = never (the default), else
 // 10 s to 24 h.
 constexpr uint32_t kOffAfterMinS = 10;

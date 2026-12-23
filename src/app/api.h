@@ -42,7 +42,7 @@ extern const httpd_uri_t API_INSTRUMENTS_ROUTES[API_INSTRUMENTS_ROUTE_COUNT];
 extern const httpd_uri_t API_MQTT_ROUTES[API_MQTT_ROUTE_COUNT];
 
 // Benchlink: GET/PUT /api/benchlink (api_benchlink.cpp).
-#define API_BENCHLINK_ROUTE_COUNT 2
+#define API_BENCHLINK_ROUTE_COUNT 3
 extern const httpd_uri_t API_BENCHLINK_ROUTES[API_BENCHLINK_ROUTE_COUNT];
 
 // The recording API's workers (control, downloads): started at boot.

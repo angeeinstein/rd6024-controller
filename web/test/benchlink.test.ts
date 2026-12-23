@@ -4,9 +4,10 @@
 import { describe, expect, it } from 'vitest';
 import { ADMIN_PIN, MockDevice } from '../mock/device';
 import type { Benchlink, DevEvent, Status, WsServerMsg } from '../src/api/types';
-import { deviceProblem, keyProblem, normalizeHub, offAfterText, parseKeyLines } from '../src/lib/benchlink';
+import { deviceProblem, keyProblem, normalizeHub, offAfterText, pairInput, parseKeyLines } from '../src/lib/benchlink';
 
 const KEY = 'k'.repeat(43); // made up
+const SECRET = 'Ab3-_x' + 'Q'.repeat(16); // made up
 
 function device() {
   let t = 1_000_000;
@@ -85,6 +86,16 @@ describe('benchlink: the checks', () => {
     expect(parseKeyLines('')).toBeNull();
   });
 
+  it('tells a pairing link from a code', () => {
+    const link = `https://benchlink.example.com/device/connect/pair#${SECRET}`;
+    expect(pairInput(` ${link}\n`)).toEqual({ kind: 'link', link });
+    expect(pairInput(`benchlink://pair?hub=wss%3A%2F%2Fbenchlink.example.com&t=${SECRET}`).kind).toBe('link');
+    for (const t of ['12345678', '1234 5678', ' 1234-5678 ']) expect(pairInput(t)).toEqual({ kind: 'code', code: '12345678' });
+    expect(pairInput('1234 5').kind).toBe('partial');
+    expect(pairInput('  ').kind).toBe('empty');
+    for (const t of ['123456789', 'hello', 'https://benchlink.example.com', link.slice(0, -3), KEY]) expect(pairInput(t).kind, t).toBe('other');
+  });
+
   it('says a time in words', () => {
     expect([10, 60, 90, 300, 3600, 86400].map(offAfterText)).toEqual(['10 seconds', '1 minute', '90 seconds', '5 minutes', '1 hour', '24 hours']);
   });
@@ -95,9 +106,36 @@ describe('mock: Benchlink', () => {
 
   it('starts off, and needs admin for a change', () => {
     const { view, call } = device();
-    expect(view()).toEqual({ enabled: false, hub: '', device_id: '', key_set: false, off_after_s: null, status: { state: 'off', text: 'Benchlink is off.', since_ms: null, connects: 0 } });
+    expect(view()).toEqual({ enabled: false, hub: '', device_id: '', key_set: false, off_after_s: null, status: { state: 'off', text: 'Benchlink is off.', since_ms: null, connects: 0 }, pair: { state: 'none', text: '', again: false } });
     expect(call('PUT', '/api/benchlink', set).status).toBe(401);
     expect(view().enabled).toBe(false);
+  });
+
+  it('pairs with a link or a code, once at a time, and keeps the connection when it fails', () => {
+    const { call, view, put, hook, advance } = device();
+    const cookie = (call('POST', '/api/admin/unlock', { pin: ADMIN_PIN }).headers?.['Set-Cookie'] ?? '').split(';')[0];
+    const pair = (body: unknown) => call('POST', '/api/benchlink/pair', body, cookie);
+    const link = `https://benchlink.example.com/device/connect/pair#${SECRET}`;
+    expect(call('POST', '/api/benchlink/pair', { link }).status).toBe(401);
+    for (const [body, part] of [[{}, 'Send either'], [{ link, code: '1' }, 'Send either'], [{ code: '1234' }, '8 digits'], [{ code: '1234 5678' }, 'address'], [{ code: '12345678', hub: 'a b' }, 'spaces'], [{ link, key: KEY }, 'Unknown field']] as const) {
+      const r = pair(body);
+      expect(r.status).toBe(422);
+      expect(errorOf(r)).toContain(part);
+    }
+    const r = pair({ link });
+    expect(r.status).toBe(202);
+    expect(view().pair?.state).toBe('running');
+    expect(pair({ link }).status).toBe(409);
+    expect(put({ enabled: false }).status).toBe(409);
+    advance(1000);
+    expect(view()).toMatchObject({ enabled: true, hub: 'wss://benchlink.example.com', device_id: 'rd6024', key_set: true, pair: { state: 'done', text: 'Paired with benchlink.example.com as rd6024.' } });
+    expect(JSON.stringify([r.body, view(), call('GET', '/api/config').body])).not.toContain(SECRET);
+    for (const [end, again] of [['refused', false], ['unreachable', true], ['nvs', false]] as const) {
+      hook({ benchlink_pair: end });
+      expect(pair({ code: '1234 5678', hub: 'other.example.com' }).status).toBe(202);
+      advance(1000);
+      expect(view()).toMatchObject({ hub: 'wss://benchlink.example.com', device_id: 'rd6024', key_set: true, pair: { state: 'failed', again } });
+    }
   });
 
   it('connects, never sends the key back, and says it in the state and as an event', () => {

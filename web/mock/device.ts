@@ -1674,9 +1674,15 @@ export class MockDevice {
         return ok({ benchlink: this.benchlink.view() });
       case 'PUT /api/benchlink': {
         if (!admin) return needAdmin();
+        if (this.benchlink.view().pair?.state === 'running') return err(409, 'The controller is being paired with Benchlink. Try again in a moment.');
         const problem = this.benchlink.put(req.body, this.tMs());
         this.flushMqttEvents();
         return problem ? err(422, problem) : ok({ benchlink: this.benchlink.view() });
+      }
+      case 'POST /api/benchlink/pair': {
+        if (!admin) return needAdmin();
+        const no = this.benchlink.startPair(req.body, this.tMs());
+        return no ? err(no.status, no.error) : { status: 202, body: { benchlink: this.benchlink.view() } };
       }
       case 'GET /api/notify':
         return ok({ notify: this.notifyView(admin) });
@@ -1745,6 +1751,7 @@ export class MockDevice {
         if (b.mqtt_fail === null || typeof b.mqtt_fail === 'string') this.mqtt.fail = b.mqtt_fail;
         if (b.notify_fail === null || (b.notify_fail && typeof b.notify_fail === 'object')) this.notify.fail = (b.notify_fail ?? {}) as Partial<Record<'ntfy' | 'webhook', string>>;
         if (b.benchlink_fail === null || typeof b.benchlink_fail === 'string') this.benchlink.fail = b.benchlink_fail;
+        if (b.benchlink_pair === 'ok' || b.benchlink_pair === 'refused' || b.benchlink_pair === 'unreachable' || b.benchlink_pair === 'nvs') this.benchlink.pairEnd = b.benchlink_pair;
         if (b.benchlink_reset === true) this.benchlink = new MockBenchlink();
         if (b.mqtt_reset === true) {
           this.mqtt = new MockMqtt();

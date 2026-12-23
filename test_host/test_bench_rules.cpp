@@ -123,6 +123,19 @@ TEST(away_rule_switched_on_during_an_absence) {
   CHECK(r.due(3660000, false));
 }
 
+TEST(pairing_codes) {
+  char d[kPairCodeLen + 1], err[100] = "";
+  for (const char* typed : {"12345678", "1234 5678", " 1234-5678 ", "1 2 3 4 5 6 7 8"}) {
+    CHECK(parse_pair_code(typed, d, err, sizeof(err)));
+    CHECK_EQ(std::string(d), "12345678");
+  }
+  for (const char* typed : {"", "1234567", "123456789", "1234 567a", "https://x/#12345678"}) {
+    CHECK(!parse_pair_code(typed, d, err, sizeof(err)));
+    CHECK_EQ(std::string(d), "");
+  }
+  CHECK(std::strstr(err, "8 digits") != nullptr);
+}
+
 TEST(away_off_is_given_until_the_output_reads_off) {
   using Act = AwayOff::Act;
   AwayOff a;

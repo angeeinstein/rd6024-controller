@@ -1,4 +1,4 @@
-/* Settings › Benchlink against the mock device: the lines copied from the dashboard fill the form, the
+/* Settings › Benchlink against the mock device: pairing by link and code, the lines copied from the dashboard fill the form, the
    key is never shown again, the connection and the status bar's chip on a desktop and a phone (STOP
    fully visible), a refused key, the time after which the output goes off, and "Forget". Set
    SHOTS_DIR to keep screenshots. */
@@ -41,6 +41,60 @@ test.afterAll(async ({ request }) => {
   await request.post('/api/_mock', { data: { benchlink_reset: true }, headers: H });
 });
 
+test('benchlink: pair by link and by code, what goes wrong, and pairing again', async ({ page }) => {
+  const errors = watchErrors(page);
+  const link = `https://benchlink.example.com/device/connect/pair#${'Q'.repeat(22)}`; // made up
+  expect((await post(page, '/api/_mock', { benchlink_reset: true, link: 'ok' })).ok()).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/settings/benchlink');
+  await unlock(page);
+  const input = page.getByTestId('benchlink-pair-input');
+  const go = page.getByTestId('benchlink-pair');
+  await expect(go).toBeDisabled();
+  await expect(page.getByTestId('benchlink-pair-hub')).toHaveCount(0);
+  await input.fill('hello');
+  await go.click();
+  await expect(page.getByTestId('benchlink-pair-error')).toContainText('not a pairing link or a code of 8 digits');
+
+  // a code needs the address; not reachable: it can be sent again as it is
+  await input.fill('1234 5678');
+  await go.click();
+  await expect(page.getByTestId('benchlink-pair-error')).toContainText('also needs the address');
+  await page.getByTestId('benchlink-pair-hub').fill('benchlink.example.com');
+  await shot(page, 'benchlink-pair-code');
+  await post(page, '/api/_mock', { benchlink_pair: 'unreachable' });
+  await go.click();
+  await expect(page.getByTestId('benchlink-pairing')).toBeVisible();
+  await expect(page.getByTestId('benchlink-pair-error')).toContainText('not reachable at benchlink.example.com');
+  await expect(input).toHaveValue('1234 5678');
+  await post(page, '/api/_mock', { benchlink_pair: 'refused' });
+  await go.click();
+  await expect(page.getByTestId('benchlink-pair-error')).toContainText('wrong, used or expired');
+  await expect(input).toHaveValue('');
+  await expect(page.getByTestId('benchlink-state')).toHaveText('Off');
+
+  // a link
+  await post(page, '/api/_mock', { benchlink_pair: 'ok' });
+  await input.fill(link);
+  await expect(page.getByTestId('benchlink-pair-hub')).toHaveCount(0);
+  await go.click();
+  await expect(page.getByTestId('benchlink-paired')).toHaveText('Paired with benchlink.example.com as rd6024.');
+  await expect(page.getByTestId('benchlink-state')).toHaveText('Connected');
+  await expect(input).toHaveValue('');
+  await shot(page, 'benchlink-paired');
+
+  // once more: asked first
+  await input.fill(link);
+  await go.click();
+  await expect(page.getByRole('dialog')).toContainText('connected to Benchlink already, as rd6024');
+  await page.getByRole('dialog').getByRole('button', { name: 'Pair again' }).click();
+  await expect(page.getByTestId('benchlink-paired')).toHaveText('Paired with benchlink.example.com as rd6024-2.');
+  await page.setViewportSize({ width: 360, height: 740 });
+  expect(await page.evaluate<number>('document.documentElement.scrollWidth')).toBeLessThanOrEqual(360);
+  await shot(page, 'benchlink-pair-phone');
+  expect(errors).toEqual([]);
+});
+
 test('benchlink: paste the lines, connect, the chip, a refused key, output off after a time, forget', async ({ page }) => {
   const errors = watchErrors(page, [422]);
   expect((await post(page, '/api/_mock', { benchlink_reset: true, link: 'ok' })).ok()).toBe(true);
@@ -55,7 +109,8 @@ test('benchlink: paste the lines, connect, the chip, a refused key, output off a
   await page.getByRole('switch', { name: 'Benchlink on' }).click();
   await expect(page.getByTestId('benchlink-enabled-error')).toHaveText('Enter the Benchlink address first, such as wss://benchlink.example.com.');
 
-  // something else pasted is not taken; the three lines fill the fields, and the key leaves the text
+  // by hand, without pairing: something else pasted is not taken; the three lines fill the fields, and the key leaves the text
+  await page.getByText('Enter a key by hand').click();
   await page.getByTestId('benchlink-lines').fill('hello');
   await expect(page.getByTestId('benchlink-lines-note')).toContainText('These are not the three lines');
   await page.getByTestId('benchlink-lines').fill(lines('psu-rd6024'));
