@@ -1,13 +1,14 @@
 # Benchlink: design and suggested changes
 
-**Status: agreed with the owner (2026-12-23). The controller's side is built with the ESP32 library
-as it is today (0.2.0) and tested on a PC; it has not run against a real hub or the real supply.
-Part B is not built yet.**
+**Status: agreed with the owner (2026-12-23). The controller's side is built and tested on a PC; it has
+not run against a real hub or the real supply. All of part B is built in Benchlink (library 0.10.0),
+and this controller takes it over step by step.**
 
-| Built now | Waits for the library (part B) |
+| Built now | Next, with library 0.10.0 |
 |---|---|
-| The connection, its settings page, and the setting for a lost connection | Pasting a pairing link (B7); until then the lines with the key |
-| 44 actions and STOP, 15 live values every second, events | `wait_until` (B5), `save_sequence` and a whole program in a call (B2) |
+| The connection, its settings page, and the setting for a lost connection | A link to the controller's page in the dashboard |
+| Pairing with a link or a code of 8 digits ([issue 24](https://github.com/angeeinstein/rd6024-controller/issues/24)); a key by hand still works | The panels for a charger, programs and recordings |
+| 44 actions and STOP, 15 live values every second, or four times a second while somebody watches (B4), events | `wait_until` (B5), `save_sequence` and a whole program in a call (B2) |
 | Releasing a STOP and resetting a protection as actions of their own (`explicit`) | STOP answering only when the output is confirmed off (B1), "by whom" in the events (B15), clearing alarms in the dashboard (B3) |
 
 The code: `src/bench/bench_device.cpp` (actions, live values, events; portable),
@@ -27,8 +28,9 @@ library 0.2.0, the hub and the dashboard.
 
 ### Connection
 
-- **Settings › Benchlink**: paste a pairing link from the Benchlink dashboard (until B7: the lines with
-  the address, device ID and key, or type them), see the connection state, switch it off, forget it. The key is stored in the
+- **Settings › Benchlink**: paste a pairing link from the Benchlink dashboard, or type its code of 8
+  digits and the address. By hand, the lines with the address, device ID and key work too. The page
+  also shows the connection state, switches it off and forgets it. The key is stored in the
   controller, is never shown again and is not in the configuration backup.
 - It runs in its own task. A slow or missing connection never holds up the supply, the charger or
   the web page.

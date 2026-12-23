@@ -218,6 +218,7 @@ test('delete a battery (refused while it charges)', async ({ page }) => {
   await shot(page, 'battery-tablet-running');
   await page.getByTestId('charge-stop').click();
   await expect(page.getByTestId('bat-delete')).toBeEnabled();
+  await expect(page.getByTestId('session-row')).toHaveCount(1); // its history has loaded: deleting now asks for nothing of a battery that is gone
   await page.getByTestId('bat-delete').click();
   await page.getByTestId('confirm').getByRole('button', { name: 'Delete' }).click();
   await expect(page.getByTestId('bat-row')).toHaveCount(0);

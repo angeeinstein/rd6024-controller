@@ -242,6 +242,10 @@ static esp_err_t handler_config_put(httpd_req_t *req) {
     if (o == NULL) {
         return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
     }
+    if (benchlink_pairing() && cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(o, "benchlink"))) {
+        cJSON_Delete(o); // before anything is applied, not after half of it
+        return http_send_error(req, 409, "The controller is being paired with Benchlink. Try again in a moment. Nothing was restored.");
+    }
     const cJSON *w = cJSON_GetObjectItemCaseSensitive(o, "wifi");
     const cJSON *shared = cJSON_GetObjectItemCaseSensitive(w, "mdns_shared");
     if (cJSON_IsBool(shared)) {

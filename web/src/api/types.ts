@@ -1133,7 +1133,12 @@ export interface Benchlink {
   /** seconds without Benchlink after which the output is switched off, or null: it goes on */
   off_after_s: number | null;
   status: { state: BenchlinkConnState; text: string; since_ms: number | null; connects: number };
+  /** the last pairing since the start (absent before 0.1.8). again: the same link or code still works */
+  pair?: { state: 'none' | 'running' | 'done' | 'failed'; text: string; again: boolean };
 }
+
+/** POST /api/benchlink/pair: a link brings its own address, a code of 8 digits needs one. */
+export type BenchlinkPair = { link: string } | { code: string; hub: string };
 
 /** PUT /api/benchlink: any part. A new address or device ID drops the stored key. */
 export interface BenchlinkConfig {

@@ -2,10 +2,10 @@
    Benchlink's dashboard read and control the supply (docs/spec/benchlink.md). The connection's state
    and sentence come from the controller. Reading needs nothing; every change needs the admin PIN.
    The device key is never shown: the controller only says whether one is set. */
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { api, ApiError, errorMessage } from '../../api/client';
-import type { Benchlink, BenchlinkConfig } from '../../api/types';
-import { BL_CLASS, BL_LABEL, DEVICE_MAX, deviceProblem, HUB_MAX, KEY_MAX, keyProblem, normalizeHub, OFF_AFTER_CHOICES, offAfterText, parseKeyLines } from '../../lib/benchlink';
+import type { Benchlink, BenchlinkConfig, BenchlinkPair } from '../../api/types';
+import { BL_CLASS, BL_LABEL, DEVICE_MAX, deviceProblem, HUB_MAX, KEY_MAX, keyProblem, normalizeHub, OFF_AFTER_CHOICES, offAfterText, pairInput, parseKeyLines } from '../../lib/benchlink';
 import { fmtDuration } from '../../lib/format';
 import { useLoad } from '../../lib/hooks';
 import { onDeviceEvent, useApp } from '../../store/app';
@@ -29,7 +29,7 @@ function withAdmin(fn: () => Promise<unknown>, fail: (msg: string) => void): voi
   else unlockAdmin(run, WHY);
 }
 
-type Where = 'enabled' | 'connection' | 'away';
+type Where = 'enabled' | 'pair' | 'connection' | 'away';
 
 export default function BenchlinkPage() {
   const { data, error, loading, reload, setData } = useLoad(() => api.benchlink().then((r) => r.benchlink));
@@ -49,13 +49,24 @@ export default function BenchlinkPage() {
     const id = setInterval(reload, 3000);
     return () => clearInterval(id);
   }, [pending, reload]);
+  // pairing takes some seconds: its end is looked for every second
+  const pairing = data?.pair?.state === 'running';
+  useEffect(() => {
+    if (!pairing) return;
+    setErrs((e) => ({ ...e, pair: undefined })); // of an earlier try
+    const id = setInterval(reload, 1000);
+    return () => clearInterval(id);
+  }, [pairing, reload]);
 
-  const apply = (where: Where, body: BenchlinkConfig) => {
+  const apply = (where: Where, body: BenchlinkConfig) => change(where, () => api.benchlinkWrite(body));
+
+  const change = (where: Where, send: () => Promise<{ benchlink: Benchlink }>) => {
     setErrs((e) => ({ ...e, [where]: undefined }));
     withAdmin(
       () => {
         setBusy(where);
-        return api.benchlinkWrite(body).then(
+        const before = JSON.stringify(data?.pair);
+        return send().then(
           (r) => {
             setBusy(null);
             setErrs({}); // also of another card: "enter the address first" is done now
@@ -66,6 +77,16 @@ export default function BenchlinkPage() {
           },
           (e: unknown) => {
             setBusy(null);
+            if (where === 'pair') {
+              // it may have started, or even ended, although no answer came: then its result counts
+              api.benchlink().then(
+                (r) => {
+                  setData(r.benchlink);
+                  if (JSON.stringify(r.benchlink.pair) !== before) setErrs((x) => ({ ...x, pair: undefined }));
+                },
+                () => undefined,
+              );
+            }
             throw e;
           },
         );
@@ -74,11 +95,24 @@ export default function BenchlinkPage() {
     );
   };
 
+  const pair = (body: BenchlinkPair) => {
+    const start = () => change('pair', () => api.benchlinkPair(body));
+    if (!data?.key_set) return start();
+    confirmDialog(
+      'Replace the connection?',
+      <p>
+        The controller belongs to Benchlink already, as <b>{data.device_id}</b>. When the new pairing works, it takes its place, and Benchlink then has a new device. Delete the old one there. Pairing itself does not change the output{data.off_after_s ? `, but without a connection it still goes off after ${offAfterText(data.off_after_s)}` : ''}.
+      </p>,
+      'Pair again',
+      start,
+    );
+  };
+
   const forget = () =>
     confirmDialog(
       'Forget this connection?',
       <p>
-        The controller disconnects and deletes the address, the device ID and the key. To connect again you need a new key from the Benchlink dashboard. The supply and its output are not changed.
+        The controller disconnects and deletes the address, the device ID and the key. To connect again you need a new link or code from the Benchlink dashboard. The supply and its output are not changed.
       </p>,
       'Forget',
       () => apply('connection', { enabled: false, hub: '', device_id: '', key: '' }),
@@ -133,7 +167,9 @@ export default function BenchlinkPage() {
       </Card>
       {data ? (
         <>
-          <ConnectionCard key={formKey} data={data} busy={busy !== null} err={errs.connection} save={(b) => apply('connection', b)} forget={forget} />
+          <PairCard data={data} busy={busy !== null || pairing} pairing={pairing || busy === 'pair'} err={errs.pair} pair={pair} forget={forget}>
+            <KeyForm key={`${formKey} ${data.hub} ${data.device_id}`} data={data} busy={busy !== null || pairing} err={errs.connection} save={(b) => apply('connection', b)} />
+          </PairCard>
           <AwayCard data={data} busy={busy !== null} err={errs.away} save={(s) => apply('away', { off_after_s: s })} />
           <RightsCard />
         </>
@@ -154,7 +190,126 @@ function SinceText({ status }: { status: Benchlink['status'] }) {
   );
 }
 
-function ConnectionCard({ data, busy, err, save, forget }: { data: Benchlink; busy: boolean; err?: string; save: (b: BenchlinkConfig) => void; forget: () => void }) {
+function PairCard({ data, busy, pairing, err, pair, forget, children }: { data: Benchlink; busy: boolean; pairing: boolean; err?: string; pair: (b: BenchlinkPair) => void; forget: () => void; children: ReactNode }) {
+  const [text, setText] = useState('');
+  const [hub, setHub] = useState(data.hub);
+  const [problem, setProblem] = useState<string | null>(null);
+  const input = pairInput(text);
+  const known = data.hub !== '' || data.device_id !== '' || data.key_set;
+  const state = data.pair?.state ?? 'none';
+  const failed = state === 'failed' ? data.pair?.text : undefined;
+  const plain = (input.kind === 'link' && /^http:|hub=ws(:|%3a)/i.test(input.link)) || (input.kind === 'code' && /^(ws|http):/.test(hub));
+
+  // used up or done: the field is empty again; after "not reachable" the same link can be sent once more
+  const again = data.pair?.again;
+  useEffect(() => {
+    if (state === 'done' || (state === 'failed' && !again)) setText('');
+  }, [state, again]);
+
+  useEffect(() => setHub(data.hub), [data.hub]);
+
+  const submit = () => {
+    setProblem(null);
+    if (input.kind === 'link') return pair({ link: input.link });
+    if (input.kind !== 'code') {
+      setProblem('This is not a pairing link or a code of 8 digits. Copy it again from the Benchlink dashboard.');
+      return;
+    }
+    if (!hub) {
+      setProblem('A code also needs the address of Benchlink, such as benchlink.example.com.');
+      return;
+    }
+    const h = normalizeHub(hub);
+    if ('error' in h) return setProblem(h.error);
+    pair({ code: input.code, hub });
+  };
+
+  return (
+    <Card title={known ? 'Pair again' : 'Pair with Benchlink'} testId="benchlink-connection">
+      <ol className="small bl-steps">
+        <li>
+          In the Benchlink dashboard, open <b>Devices</b> and tap <b>+ Add device</b>. It shows a link and a code of 8 digits.
+        </li>
+        <li>Paste the link here, or type the code. Both work once, for 10 minutes.</li>
+      </ol>
+      <label className="field">
+        <span className="label">Pairing link or code</span>
+        <input
+          value={text}
+          placeholder="https://…/device/connect/pair#…  or  1234 5678"
+          onChange={(e) => {
+            setText(e.target.value);
+            setProblem(null);
+          }}
+          disabled={pairing}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoComplete="off"
+          maxLength={400}
+          data-testid="benchlink-pair-input"
+        />
+      </label>
+      {input.kind === 'code' || input.kind === 'partial' ? (
+        <label className="field">
+          <span className="label">Benchlink address</span>
+          <input
+            value={hub}
+            placeholder="benchlink.example.com"
+            onChange={(e) => {
+              setHub(e.target.value.trim());
+              setProblem(null);
+            }}
+            disabled={pairing}
+            spellCheck={false}
+            autoCapitalize="off"
+            maxLength={HUB_MAX}
+            data-testid="benchlink-pair-hub"
+          />
+        </label>
+      ) : null}
+      {plain ? (
+        <p className="note" data-testid="benchlink-pair-plain">
+          This address is not encrypted: the key that Benchlink sends can be read on the network. Use it only for a test on your own network.
+        </p>
+      ) : null}
+      {pairing ? (
+        <p className="small" role="status" data-testid="benchlink-pairing">
+          Pairing… This takes up to 15 seconds.
+        </p>
+      ) : (problem ?? err ?? failed) ? (
+        <p className="err-text" role="alert" data-testid="benchlink-pair-error">
+          {problem ?? err ?? failed}
+        </p>
+      ) : state === 'done' ? (
+        <p className="small" role="status" data-testid="benchlink-paired">
+          {data.pair?.text}
+        </p>
+      ) : null}
+      {!data.key_set && data.off_after_s ? (
+        <p className="note" data-testid="benchlink-pair-away">
+          Pairing switches Benchlink on, and with it your rule below: without a connection, the output goes off after {offAfterText(data.off_after_s)}.
+        </p>
+      ) : null}
+      <div className="btnrow">
+        <button className="btn pri" disabled={busy || input.kind === 'empty'} onClick={submit} data-testid="benchlink-pair">
+          Pair
+        </button>
+        {known ? (
+          <button className="btn" disabled={busy} onClick={forget} data-testid="benchlink-forget">
+            Forget
+          </button>
+        ) : null}
+      </div>
+      <details className="bl-hand" data-testid="benchlink-by-hand">
+        <summary>Enter a key by hand</summary>
+        {children}
+      </details>
+    </Card>
+  );
+}
+
+/** The way without pairing: the lines the dashboard shows under "With a device key". */
+function KeyForm({ data, busy, err, save }: { data: Benchlink; busy: boolean; err?: string; save: (b: BenchlinkConfig) => void }) {
   const [hub, setHub] = useState(data.hub);
   const [device, setDevice] = useState(data.device_id);
   const [key, setKey] = useState('');
@@ -165,7 +320,6 @@ function ConnectionCard({ data, busy, err, save, forget }: { data: Benchlink; bu
   const plain = parsed !== null && 'hub' in parsed && parsed.plain;
   const sameDevice = parsed !== null && 'hub' in parsed && parsed.hub === data.hub && device === data.device_id;
   const dirty = !sameDevice || key !== '';
-  const known = data.hub !== '' || data.device_id !== '' || data.key_set;
 
   const takeLines = (text: string) => {
     const r = parseKeyLines(text);
@@ -196,20 +350,10 @@ function ConnectionCard({ data, busy, err, save, forget }: { data: Benchlink; bu
   };
 
   return (
-    <Card title="Connection" sub="from the Benchlink dashboard" testId="benchlink-connection">
-      {known ? null : (
-        <ol className="small bl-steps">
-          <li>
-            In the Benchlink dashboard, open <b>Devices</b> and tap <b>+ Add device</b>, then <b>With a device key</b>.
-          </li>
-          <li>
-            Choose a device ID, such as <code>psu-rd6024</code>, and add it.
-          </li>
-          <li>
-            Tap <b>Copy the lines</b> there and paste them here. The dashboard shows the key only once.
-          </li>
-        </ol>
-      )}
+    <>
+      <p className="small">
+        In the Benchlink dashboard, choose <b>With a device key</b> under <b>+ Add device</b> and tap <b>Copy the lines</b>. It shows the key only once.
+      </p>
       <label className="field">
         <span className="label">Paste the lines from the dashboard</span>
         <textarea
@@ -287,16 +431,11 @@ function ConnectionCard({ data, busy, err, save, forget }: { data: Benchlink; bu
         </p>
       ) : null}
       <div className="btnrow">
-        <button className="btn pri" disabled={busy || !dirty} onClick={submit} data-testid="benchlink-save">
+        <button className="btn" disabled={busy || !dirty} onClick={submit} data-testid="benchlink-save">
           Save and connect
         </button>
-        {known ? (
-          <button className="btn" disabled={busy} onClick={forget} data-testid="benchlink-forget">
-            Forget
-          </button>
-        ) : null}
       </div>
-    </Card>
+    </>
   );
 }
 

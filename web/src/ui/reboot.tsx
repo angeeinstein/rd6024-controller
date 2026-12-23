@@ -1,6 +1,7 @@
 /* After a firmware update or a restart: a sheet that waits for the controller to come back
    (GET /api/status every 2 s, VibraShock's waitForReboot) and then reloads the page, so the new
-   UI is loaded. */
+   UI is loaded. An answer alone is not "back": before the restart the controller still answers, for
+   up to half a minute while it ends a pairing with Benchlink and writes a recording. */
 import { useEffect, useState } from 'react';
 import { setRebooting } from '../store/app';
 import { openOverlay } from './overlay-store';
@@ -8,6 +9,8 @@ import { openOverlay } from './overlay-store';
 const FIRST_WAIT_MS = 3000;
 const EVERY_MS = 2000;
 const MAX_TRIES = 60;
+/** The restart may have begun this long before the sheet opened (an update noticed late). */
+const EARLIER_MS = 15_000;
 
 function RebootSheet({ why }: { why: string }) {
   const [text, setText] = useState('Restarting…');
@@ -16,27 +19,29 @@ function RebootSheet({ why }: { why: string }) {
     let tries = 0;
     let dead = false;
     let timer: ReturnType<typeof setTimeout>;
+    const opened = Date.now();
     const poll = () => {
       if (dead) return;
       tries++;
       fetch('/api/status', { cache: 'no-store' })
-        .then((r) => {
+        .then(async (r) => {
+          const up = r.ok ? ((await r.json()) as { t_ms?: number }).t_ms : undefined; // since its start
           if (dead) return;
-          if (r.ok) {
+          if (up !== undefined && up < Date.now() - opened + EARLIER_MS) {
             setText('Back. Reloading the page…');
             timer = setTimeout(() => location.reload(), 800);
-          } else next();
+          } else next(r.ok);
         })
         .catch(() => !dead && next());
     };
-    const next = () => {
+    const next = (still = false) => {
       if (tries >= MAX_TRIES) {
         setFailed(true);
         setText('The controller did not come back within 2 minutes.');
         setRebooting(false);
         return;
       }
-      setText(`Waiting for the controller to come back… (${tries * 2} s)`);
+      setText(`${still ? 'The controller is finishing what it does and then restarts…' : 'Waiting for the controller to come back…'} (${tries * 2} s)`);
       timer = setTimeout(poll, EVERY_MS);
     };
     timer = setTimeout(poll, FIRST_WAIT_MS);
