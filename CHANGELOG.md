@@ -38,6 +38,10 @@ section becomes the release notes. Changes that are not part of the firmware wai
 - The Benchlink library is version 0.10.0 (it was 0.2.0): large answers use less of the scarce internal
   memory, and the dashboard's live values follow faster while somebody watches.
 
+### Fixed
+- After a restart or an update, the page waits until the controller has really restarted before it says
+  *Back*. Before, a restart that took a moment to begin could show the old page again.
+
 ## [0.1.7] - 2026-12-23
 
 ### Added

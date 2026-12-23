@@ -65,6 +65,7 @@ export default function BenchlinkPage() {
     withAdmin(
       () => {
         setBusy(where);
+        const before = JSON.stringify(data?.pair);
         return send().then(
           (r) => {
             setBusy(null);
@@ -76,7 +77,16 @@ export default function BenchlinkPage() {
           },
           (e: unknown) => {
             setBusy(null);
-            if (where === 'pair') reload(); // it may have started although no answer came
+            if (where === 'pair') {
+              // it may have started, or even ended, although no answer came: then its result counts
+              api.benchlink().then(
+                (r) => {
+                  setData(r.benchlink);
+                  if (JSON.stringify(r.benchlink.pair) !== before) setErrs((x) => ({ ...x, pair: undefined }));
+                },
+                () => undefined,
+              );
+            }
             throw e;
           },
         );
@@ -91,7 +101,7 @@ export default function BenchlinkPage() {
     confirmDialog(
       'Replace the connection?',
       <p>
-        The controller is connected to Benchlink already, as <b>{data.device_id}</b>. When the new pairing works, it takes its place, and Benchlink then has a new device. Delete the old one there. Pairing itself does not change the output{data.off_after_s ? `, but without a connection it still goes off after ${offAfterText(data.off_after_s)}` : ''}.
+        The controller belongs to Benchlink already, as <b>{data.device_id}</b>. When the new pairing works, it takes its place, and Benchlink then has a new device. Delete the old one there. Pairing itself does not change the output{data.off_after_s ? `, but without a connection it still goes off after ${offAfterText(data.off_after_s)}` : ''}.
       </p>,
       'Pair again',
       start,
@@ -273,6 +283,11 @@ function PairCard({ data, busy, pairing, err, pair, forget, children }: { data: 
       ) : state === 'done' ? (
         <p className="small" role="status" data-testid="benchlink-paired">
           {data.pair?.text}
+        </p>
+      ) : null}
+      {!data.key_set && data.off_after_s ? (
+        <p className="note" data-testid="benchlink-pair-away">
+          Pairing switches Benchlink on, and with it your rule below: without a connection, the output goes off after {offAfterText(data.off_after_s)}.
         </p>
       ) : null}
       <div className="btnrow">

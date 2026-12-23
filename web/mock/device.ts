@@ -1888,6 +1888,7 @@ export class MockDevice {
       case 'PUT /api/config':
         if (!admin) return needAdmin();
         if (!b || typeof b !== 'object' || (b as { version?: unknown }).version !== 1) return err(422, 'This is not a configuration backup of this controller.');
+        if (this.benchlink.isPairing() && 'benchlink' in b) return err(409, 'The controller is being paired with Benchlink. Try again in a moment. Nothing was restored.');
         this.event('info', 'config_restored', 'Configuration restored.');
         return ok();
       case 'GET /api/events': {

@@ -86,7 +86,7 @@ test('benchlink: pair by link and by code, what goes wrong, and pairing again', 
   // once more: asked first
   await input.fill(link);
   await go.click();
-  await expect(page.getByRole('dialog')).toContainText('connected to Benchlink already, as rd6024');
+  await expect(page.getByRole('dialog')).toContainText('belongs to Benchlink already, as rd6024');
   await page.getByRole('dialog').getByRole('button', { name: 'Pair again' }).click();
   await expect(page.getByTestId('benchlink-paired')).toHaveText('Paired with benchlink.example.com as rd6024-2.');
   await page.setViewportSize({ width: 360, height: 740 });
@@ -165,4 +165,47 @@ test('benchlink: paste the lines, connect, the chip, a refused key, output off a
   await expect(page.getByTestId('benchlink-forget')).toHaveCount(0);
   await expect(page.getByTestId('benchlink-chip')).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+for (const end of ['ok', 'refused'] as const)
+  for (const wait of [0, 2500])
+    test(`benchlink: the answer to Pair is lost (${end}, after ${wait} ms): the result counts`, async ({ page }) => {
+      await post(page, '/api/_mock', { benchlink_reset: true });
+      await post(page, '/api/_mock', { benchlink_pair: end });
+      await page.goto('/settings/benchlink');
+      await page.getByTestId('unlock').click();
+      for (const d of '1234') await page.getByTestId('pin-dialog').getByRole('button', { name: d, exact: true }).click();
+      await page.getByTestId('pin-dialog').getByRole('button', { name: 'Unlock' }).click();
+      await page.route('**/api/benchlink/pair', async (r) => {
+        await r.fetch();
+        await new Promise((f) => setTimeout(f, wait));
+        await r.abort();
+      });
+      await page.getByTestId('benchlink-pair-input').fill(`https://benchlink.example.com/device/connect/pair#${'Q'.repeat(22)}`);
+      await page.getByTestId('benchlink-pair').click();
+      if (end === 'ok') await expect(page.getByTestId('benchlink-paired')).toContainText('Paired');
+      else await expect(page.getByTestId('benchlink-pair-error')).toContainText('wrong, used or expired');
+    });
+
+test('the restart sheet waits while the controller still answers before its restart', async ({ page }) => {
+  await page.goto('/settings/device');
+  await page.route('**/api/system/reboot', (r) => r.fulfill({ status: 200, json: { ok: true } })); // answered, and held for a pairing
+  const t = ((await (await page.request.get('/api/status')).json()) as { t_ms: number }).t_ms;
+  await page.route('**/api/status', async (r) => {
+    const a = await r.fetch();
+    await r.fulfill({ response: a, json: { ...((await a.json()) as object), t_ms: t + 3_600_000 } }); // running for an hour
+  });
+  await page.getByTestId('reboot').click();
+  await page.getByTestId('confirm').getByRole('button').last().click();
+  const pin = page.getByTestId('pin-dialog');
+  await expect(pin.or(page.getByTestId('reboot-sheet'))).toBeVisible();
+  if (await pin.isVisible()) {
+    for (const d of '1234') await pin.getByRole('button', { name: d, exact: true }).click();
+    await pin.getByRole('button', { name: 'Unlock' }).click();
+  }
+  await expect(page.getByTestId('reboot-sheet')).toContainText('finishing what it does');
+  await page.unroute('**/api/status');
+  await post(page, '/api/_mock', { reboot: true });
+  await page.waitForEvent('load', { timeout: 30_000 });
+  await expect(page.getByTestId('reboot-sheet')).toHaveCount(0);
 });
