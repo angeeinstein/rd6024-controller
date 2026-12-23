@@ -232,7 +232,7 @@ void BenchDevice::add_output() {
         if (x.status != 200) return respond(q.op, r, x);
         std::optional<bool> want;
         if (a.has("enabled")) want = on;
-        wait_settled(r, q.op, failures, "", want);
+        wait_settled(r, q.op, failures, "", want, off_only);
       });
   dev_.action("release_stop",
               "Release a STOP, so the output can be used again. The output stays off: switching it on is a separate "
@@ -1018,7 +1018,7 @@ void BenchDevice::run(Reply& r, Request&& q) {
 
 // The answer comes once the supply has the setting (it is read back), so the values in it are the
 // supply's and not only what was asked for.
-void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string text, std::optional<bool> on) {
+void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string text, std::optional<bool> on, bool off_only) {
   Open* o = open_slot();
   if (o == nullptr) {
     r.error("The setting was given, but the controller is too busy to confirm it. Ask with get_status.");
@@ -1030,6 +1030,7 @@ void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string t
   o->failures = failures;
   o->text = std::move(text);
   o->on = on;
+  o->off_only = off_only;
   o->reply = r;
   r.defer();
 }
@@ -1082,7 +1083,7 @@ void BenchDevice::finish_settled(Open& open, bool in_time) {
                                            : "the supply has not confirmed that the output is off.";
   std::string say = o.text;
   switch (o.op) {
-    case Op::limits_set: return answer_limits(r, o);
+    case Op::limits_set: return answer_limits(r, o, sure);
     case Op::charge_stop:
     case Op::run_stop:
       if (off) {  // its last state, with the sentence of its end
@@ -1104,6 +1105,7 @@ void BenchDevice::finish_settled(Open& open, bool in_time) {
     default:
       if (o.op == Op::set_output && o.on && !*o.on) {  // off: only the output itself counts
         if (!off) say = "The \"off\" was given, but " + not_off;
+        else if (!o.off_only && be_.write_failures() != o.failures) return r.error("The output is off, but the supply did not take the voltage or current. Look at get_status.");
         break;
       }
       if (be_.write_failures() != o.failures) {
@@ -1125,7 +1127,7 @@ void BenchDevice::finish_settled(Open& open, bool in_time) {
 }
 
 // The new limits are in force and saved at this point, whatever became of the setpoints.
-void BenchDevice::answer_limits(Reply& r, const Open& o) {
+void BenchDevice::answer_limits(Reply& r, const Open& o, bool sure) {
   Request q;
   q.op = Op::limits_get;
   Answer a;
@@ -1142,7 +1144,11 @@ void BenchDevice::answer_limits(Reply& r, const Open& o) {
   auto above = [](const std::optional<float>& set, JsonVariantConst max) {
     return set && max.is<double>() && static_cast<double>(*set) > max.as<double>() + 0.0005;
   };
-  if (above(s.v_set, d["v_max"]) || above(s.i_set, d["i_max"])) {
+  const JsonVariantConst p_max = d["p_max"];
+  const bool power = s.v_set && s.i_set && p_max.is<double>() && static_cast<double>(*s.v_set) * static_cast<double>(*s.i_set) > p_max.as<double>() + 0.05;
+  if (!sure) {
+    r.text("The limits are changed. If a setpoint had to be lowered for them, the supply has not confirmed that: look at get_status.");
+  } else if (above(s.v_set, d["v_max"]) || above(s.i_set, d["i_max"]) || power) {
     r.text("The limits are changed, but the supply still has a setpoint above them. Lower it with set_output, or switch the output off.");
   }
   r.jsonValue().set(d);

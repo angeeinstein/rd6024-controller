@@ -192,22 +192,33 @@ TEST(away_off_starts_again_after_local_mode) {
 
 TEST(a_trip_is_kept_until_it_is_reset) {
   TripLatch t;
-  t.on_status(Protection::none, true);
+  t.on_status(Protection::none, true, true);
   CHECK(t.latched() == Protection::none);
-  t.on_status(Protection::ocp, false);
+  t.on_status(Protection::ocp, false, true);
   CHECK(t.latched() == Protection::ocp);
-  t.on_status(Protection::none, false);  // an "output off" made the supply forget it
-  t.on_status(std::nullopt, std::nullopt);
+  t.on_status(Protection::none, false, true);  // an "output off" made the supply forget it
+  t.on_status(std::nullopt, std::nullopt, true);
   CHECK(t.latched() == Protection::ocp);
   t.reset();
-  t.on_status(Protection::none, false);
+  CHECK(t.latched() == Protection::ocp);  // not before the supply was read
+  t.on_status(Protection::none, false, false);
+  CHECK(t.latched() == Protection::ocp);
+  t.on_status(Protection::none, false, true);
   CHECK(t.latched() == Protection::none);
-  t.on_status(Protection::ovp, false);
+  t.on_status(Protection::ovp, false, true);
+  t.on_status(Protection::none, true, false);  // a person switched it on again
+  CHECK(t.latched() == Protection::none);
+}
+
+TEST(a_reset_that_failed_leaves_the_trip) {
+  TripLatch t;
+  t.on_status(Protection::other, false, true);
   t.reset();
-  t.on_status(Protection::ovp, false);  // read before the reset arrived: not a new trip
-  CHECK(t.latched() == Protection::none);
-  t.on_status(Protection::none, false);
-  t.on_status(Protection::ovp, false);
-  t.on_status(Protection::none, true);  // a person switched it on again
+  t.on_status(Protection::other, false, false);
+  t.on_status(Protection::other, false, true);  // still tripped after the write: this reset is over
+  t.on_status(Protection::none, false, true);   // a later "off" is no reset
+  CHECK(t.latched() == Protection::other);
+  t.reset();
+  t.on_status(Protection::none, false, true);
   CHECK(t.latched() == Protection::none);
 }

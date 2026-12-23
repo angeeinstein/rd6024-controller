@@ -499,6 +499,7 @@ void wake_task() {
 }
 
 void clear_pending_locked(); // below
+bool writes_settled_locked(); // below
 
 // Forgets the cached presets and settings, which the status read does not cover: after Local mode
 // or a lost link they may have been changed at the front panel, and a preset recall must never be
@@ -596,6 +597,14 @@ Setpoints current_locked() {
 
 // Forget writes that will not happen (STOP, Local mode, a failed write, a mode switch): the read
 // values are the truth again, and the limits are checked on them after the next read.
+// Every accepted write has ended, and a status read sent after the last one shows what the supply holds.
+bool writes_settled_locked() {
+    const Service &s = *g_svc;
+    return s.sched.pending_writes() == 0 && !s.sched.write_in_flight() && !s.sched.stop_pending() && s.pending.empty() &&
+           (s.last_write_end_ms < 0 ||
+            s.group_read_ms[static_cast<size_t>(GroupId::status)] >= s.last_write_end_ms);
+}
+
 void clear_pending_locked() {
     g_svc->pending.clear();
     g_svc->check_limits = true;
@@ -1040,6 +1049,9 @@ void apply_mode_locked() {
     s.sim_transport.reset();
     s.sim.reset();
     s.load.reset();
+    if (s.sim_on != s.want_sim) {
+        s.trip = rdc::bench::TripLatch(); // it was the other supply's
+    }
     s.sim_on = s.want_sim;
     snprintf(s.sim_model, sizeof(s.sim_model), "%s", s.want_model);
     s.sim_ohms = s.want_ohms;
@@ -1248,7 +1260,7 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
     }
 
     // Protection trips.
-    s.trip.on_status(st.protection, st.output);
+    s.trip.on_status(st.protection, st.output, writes_settled_locked());
     if (st.protection && *st.protection != rdc::Protection::none &&
         (!prev.protection || *prev.protection == rdc::Protection::none)) {
         char text[120];
@@ -1591,9 +1603,6 @@ void psu_task(void *arg) {
             const size_t n = s.sched.take_dropped_tags(dropped, sizeof(dropped) / sizeof(dropped[0]));
             for (size_t k = 0; k < n; k++) {
                 count_tag_failure_locked(dropped[k]);
-            }
-            if (n > 0) {
-                g_write_failures.fetch_add(1);
             }
         }
         s.stats = master->stats();
@@ -3184,6 +3193,7 @@ void psu_service_brief(psu_brief_t *out) {
         default: out->link = PSU_LINK_NONE; break;
     }
     out->output_on = s.state.output.value_or(false);
+    out->output_known = s.state.output.has_value();
     out->stop_latched = out->stop_latched || s.guard.stop_latched();
     out->local = s.guard.local();
     out->engine_active = s.guard.owner() == rdc::Source::charger || s.guard.owner() == rdc::Source::sequence;
@@ -4799,13 +4809,7 @@ bool psu_service_writes_settled(void) {
         return true;
     }
     Lock lock;
-    const Service &s = *g_svc;
-    if (s.sched.pending_writes() > 0 || s.sched.write_in_flight() || s.sched.stop_pending() || !s.pending.empty()) {
-        return false;
-    }
-    // A status read sent after the last write ended shows what the supply now holds.
-    return s.last_write_end_ms < 0 ||
-           s.group_read_ms[static_cast<size_t>(GroupId::status)] >= s.last_write_end_ms;
+    return writes_settled_locked();
 }
 
 // The presets (and the OVP and OCP in force, M0) were read after the last write that changed them.
@@ -4825,7 +4829,11 @@ bool psu_service_presets_settled(void) {
 }
 
 uint32_t psu_service_write_failures(void) {
-    return g_write_failures.load();
+    if (g_svc == nullptr) {
+        return g_write_failures.load();
+    }
+    Lock lock;
+    return g_write_failures.load() + g_svc->sched.dropped_writes();
 }
 
 psu_xread_t psu_service_ext_read_start(uint16_t start, uint16_t count, uint32_t *token) {

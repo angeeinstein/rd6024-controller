@@ -169,12 +169,14 @@ AwayOff::Act AwayOff::step(int64_t now_ms, bool connected, const Supply& s) {
   return Act::switch_off;
 }
 
-void TripLatch::on_status(std::optional<Protection> now, std::optional<bool> on) {
+void TripLatch::on_status(std::optional<Protection> now, std::optional<bool> on, bool settled) {
   if (!now) return;
-  const bool tripped = *now != Protection::none;
-  if (tripped && !was_) latched_ = *now;
-  if (!tripped && on && *on) latched_ = Protection::none;
-  was_ = tripped;
+  if (*now != Protection::none) {
+    latched_ = *now;
+  } else if (on && (*on || (resetting_ && settled))) {
+    latched_ = Protection::none;
+  }
+  if (settled) resetting_ = false;
 }
 
 }  // namespace rdc::bench

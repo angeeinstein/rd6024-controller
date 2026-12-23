@@ -59,6 +59,7 @@ typedef enum {
 typedef struct {
     psu_link_t link;
     bool output_on;     // false also when unknown
+    bool output_known;  // it was read
     bool stop_latched;
     bool local;
     bool engine_active; // a charger or sequence owns the output

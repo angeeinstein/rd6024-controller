@@ -86,19 +86,22 @@ class AwayOff {
   bool told_ = false;
 };
 
-// Remembers a tripped protection until it is reset. The supply itself forgets it at the next "output
+// Remembers a tripped protection until it was reset. The supply itself forgets it at the next "output
 // off", also at one that was not meant as a reset (docs/spec/benchlink.md: only reset_protection
 // releases a trip). When the output reads on again without a trip, a person switched it on at the
 // supply or in the web interface: that ends it as well.
 class TripLatch {
  public:
-  void on_status(std::optional<Protection> now, std::optional<bool> on);
-  void reset() { latched_ = Protection::none; }
+  // After each status read; `settled`: it was sent after the last write ended, and none is waiting.
+  void on_status(std::optional<Protection> now, std::optional<bool> on, bool settled);
+  // A reset was asked for. It counts once a settled read shows the output off and no trip: one that
+  // did not get through, or whose cause is still there, leaves the trip in place.
+  void reset() { resetting_ = true; }
   Protection latched() const { return latched_; }
 
  private:
   Protection latched_ = Protection::none;
-  bool was_ = false;
+  bool resetting_ = false;
 };
 
 }  // namespace rdc::bench

@@ -51,7 +51,7 @@ class Sim : public Backend {
     s_.v = *s_.on ? *s_.v_set : 0.0f;
     s_.i = *s_.on ? *s_.v_set / 100.0f : 0.0f;
     s_.p = *s_.v * *s_.i;
-    latch_.on_status(s_.protection, s_.on);
+    latch_.on_status(s_.protection, s_.on, settled(false));
     out.state = s_;
     out.trip = latch_.latched();
     out.charge_active = charge_;
@@ -137,6 +137,7 @@ class Sim : public Backend {
       JsonDocument d;
       deserializeJson(d, req_.body);
       if (!d["v_max"].isNull()) s_.limits->v_max = d["v_max"].as<float>();
+      if (!d["p_max"].isNull()) p_max_ = d["p_max"].as<double>();
       if (*s_.v_set > s_.limits->v_max) s_.v_set = s_.limits->v_max;
       change();
       a.json.append(limits().data(), limits().size());
@@ -152,6 +153,7 @@ class Sim : public Backend {
     if (c == "trip") s_.protection = arg == "OCP" ? Protection::ocp : Protection::ovp, s_.on = false;
     else if (c == "clear") s_.protection = Protection::none;
     else if (c == "tripnext") trip_next_ = true;  // the next "on" trips at once
+    else if (c == "stuck") stuck_ = arg == "on";  // the cause of the trip stays
     else if (c == "mute") mute_ = arg == "on";    // the supply never confirms
     else if (c == "charge") charge_ = arg == "on";
     else if (c == "stop") stop();                 // somebody else presses STOP
@@ -195,9 +197,9 @@ class Sim : public Backend {
   }
   // As the real supply: an output that is switched off forgets a tripped protection.
   void switch_off() {
-    latch_.on_status(s_.protection, s_.on);
+    latch_.on_status(s_.protection, s_.on, false);
     s_.on = false;
-    s_.protection = Protection::none;
+    if (!stuck_) s_.protection = Protection::none;
   }
   void change() {
     settle_ = p_.millis() + settle_ms_;
@@ -206,8 +208,8 @@ class Sim : public Backend {
   }
   std::string limits() const {
     char b[160];
-    snprintf(b, sizeof(b), "{\"v_max\":%g,\"i_max\":5,\"p_max\":150,\"hardware\":{\"v_max\":60,\"i_max\":24}}",
-             static_cast<double>(s_.limits->v_max));
+    snprintf(b, sizeof(b), "{\"v_max\":%g,\"i_max\":5,\"p_max\":%g,\"hardware\":{\"v_max\":60,\"i_max\":24}}",
+             static_cast<double>(s_.limits->v_max), p_max_);
     return b;
   }
   static void echo(const Request& r, Answer& a) {
@@ -231,7 +233,8 @@ class Sim : public Backend {
   uint32_t ticket_ = 0, due_ = 0, slow_ = 20, settle_ = 0, settle_ms_ = 150, update_ms_ = 0, failures_ = 0;
   size_t big_ = 0;
   TripLatch latch_;
-  bool mute_ = false, trip_next_ = false, charge_ = false;
+  double p_max_ = 150;  // its setpoints are not lowered for it: a write that got lost
+  bool mute_ = false, stuck_ = false, trip_next_ = false, charge_ = false;
   bool busy_ = false, fail_next_ = false, failed_ = false;
 };
 

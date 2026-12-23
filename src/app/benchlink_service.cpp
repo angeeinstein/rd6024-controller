@@ -838,7 +838,7 @@ void away_task(void *arg) {
         AwayOff::Supply now_is;
         now_is.answers = b.link == PSU_LINK_OK;
         now_is.local = b.local;
-        now_is.off = !b.output_on;
+        now_is.off = b.output_known && !b.output_on;
         now_is.engine = b.engine_active;
         now_is.settled = psu_service_writes_settled();
         char text[160];
@@ -973,8 +973,14 @@ int put(const cJSON *body, bool restore, char *err, size_t err_len) {
     const bool rebound = strcmp(c.hub, before.hub) != 0 || strcmp(c.device, before.device) != 0;
     bool ok = !((rebound || key_changed) && before.key[0] != '\0') || save_key("");
     ok = ok && save_config(c) && (!(rebound || key_changed) || save_key(c.key));
-    if (!ok && save_key("") && save_config(before)) {
-        save_key(before.key); // back to what it was, in the same order
+    if (!ok && (rebound || key_changed)) { // back to what it was, in the same order
+        const auto old_stored = [&before] {
+            const Config now = load_config();
+            return strcmp(now.hub, before.hub) == 0 && strcmp(now.device, before.device) == 0;
+        };
+        if (old_stored() || (save_key("") && save_config(before))) {
+            save_key(before.key);
+        }
     }
     if (!ok) {
         snprintf(err, err_len, "The settings could not be saved (NVS); nothing was changed.");

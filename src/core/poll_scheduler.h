@@ -178,6 +178,8 @@ class PollScheduler {
   // each once (0, "no tag", is never listed): those writes never reached the supply, so their
   // writers must hear of it like a failed write. Copies at most `max` into out; returns how many.
   size_t take_dropped_tags(uint32_t* out, size_t max);
+  // How many queued writes a cancel, a STOP or Local mode dropped since the start, tagged or not.
+  uint32_t dropped_writes() const { return dropped_writes_; }
 
   // The next transaction, or kind none when nothing is due yet.
   PollTx next(int64_t now_ms);
@@ -218,6 +220,7 @@ class PollScheduler {
 
   std::array<uint32_t, kWriteQueueSize> dropped_tags_{};
   size_t dropped_count_ = 0;
+  uint32_t dropped_writes_ = 0;
   SchedulerConfig config_;
   const Model* model_ = nullptr;
   float status_hz_;

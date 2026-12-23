@@ -51,7 +51,7 @@ library 0.2.0, the hub and the dashboard.
   what is active and since when. After a release the output is still off; switching it on is a second
   action. Both are in the event list, with who did it. The supply itself forgets a trip at the next
   "output off"; the controller remembers it for Benchlink, so an "off" or a STOP is not a hidden reset.
-  It ends with `reset_protection`, a reset from the web page or MQTT, or when somebody switches the
+  It ends with `reset_protection`, a reset from the web page or an instrument program, or when somebody switches the
   output on again there or at the supply.
 - An action says "the output is off", "stored" or "reset" only once the supply was read back so, for up
   to 5 s. Otherwise the answer says that the supply has not confirmed it.

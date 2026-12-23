@@ -254,6 +254,16 @@ class OutputTest(DeviceTest):
         await self.sim.do("link off")
         await self.refused("reset_protection", None, "does not answer")
 
+    async def test_a_reset_that_fails_leaves_the_trip(self):
+        await self.ok("set_output", {"enabled": True})
+        await self.sim.do("stuck on")
+        await self.sim.do("trip OCP")
+        await self.refused("reset_protection", None, "still tripped")
+        await self.sim.do("stuck off")
+        self.assertTrue((await self.hub.call("set_output", {"enabled": False}))["ok"])
+        await self.refused("set_output", {"enabled": True}, "OCP", "reset_protection")
+        self.assertIsNone((await self.ok("reset_protection"))["protection"])
+
     async def test_an_output_that_trips_at_once(self):
         await self.sim.do("tripnext")
         await self.refused("set_output", {"enabled": True}, "OCP", "tripped at once")
@@ -293,6 +303,16 @@ class OutputTest(DeviceTest):
     async def test_limits_stay_changed_when_a_setpoint_cannot_be_lowered(self):
         await self.sim.do("fail")
         self.assertEqual((await self.ok("set_limits", {"v_max": 10}))["v_max"], 10)
+        await self.ok("set_output", {"voltage_v": 5, "current_a": 2})
+        self.assertIn("setpoint above them", json.dumps(await self.hub.call("set_limits", {"p_max": 5})))
+        await self.sim.do("mute on")
+        self.assertIn("not confirmed", json.dumps(await self.hub.call("set_limits", {"v_max": 9})))
+
+    async def test_an_off_with_a_voltage_that_was_not_taken(self):
+        await self.sim.do("fail")
+        await self.refused("set_output", {"voltage_v": 5, "enabled": False}, "output is off, but")
+        await self.sim.do("fail")
+        self.assertTrue((await self.hub.call("set_output", {"enabled": False}))["ok"])
 
     async def test_limits(self):
         r = await self.ok("set_limits", {"v_max": 10})

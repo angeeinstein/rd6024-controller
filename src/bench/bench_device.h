@@ -166,6 +166,7 @@ class BenchDevice {
     std::string text;                      // a sentence to go with the answer
     std::optional<float> v_set, i_set;     // before new limits: which setpoints were lowered
     std::optional<bool> on;                // what set_output was asked for
+    bool off_only = false;                 // and nothing but "off"
     Reply reply;
   };
 
@@ -183,13 +184,14 @@ class BenchDevice {
 
   void refresh(bool now);
   void run(Reply& r, Request&& q);
-  void wait_settled(Reply& r, Op op, uint32_t failures, std::string text = "", std::optional<bool> on = {});
+  void wait_settled(Reply& r, Op op, uint32_t failures, std::string text = "", std::optional<bool> on = {},
+                    bool off_only = false);
   void respond(Op op, Reply& r, Answer& a);
   void finish_settled(Open& o, bool in_time);
   Open* open_slot();
   bool blocked(Reply& r, bool switches_on);
   void stop_running(Reply& r, Op op);
-  void answer_limits(Reply& r, const Open& o);
+  void answer_limits(Reply& r, const Open& o, bool sure);
   std::string for_how_long(int64_t since_ms) const;
   void status_json(JsonObject o) const;
   void channel(const char* name, const char* unit, const char* label, std::function<double(const View&)> get);
