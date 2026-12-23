@@ -46,6 +46,8 @@ constexpr uint32_t kTaskStack = 16384;
 constexpr UBaseType_t kTaskPriority = 4; // below httpd (5) and the psu task (10)
 // As the httpd task, which runs the same requests, minus the web server's own part.
 constexpr uint32_t kJobStack = 10240;
+// Of the requests that need no flash: a charge start uses 8.9 KB (measured in the built image).
+constexpr uint32_t kJobStackExt = 16384;
 constexpr uint32_t kAwayStack = 6144; // psu_service_set_output parses the body and builds the state
 constexpr int64_t kEventMaxAgeMs = 5 * 60 * 1000; // older events (after a long absence) stay in the log only
 constexpr size_t kEventsPerTick = 4;
@@ -53,7 +55,6 @@ constexpr uint32_t kOnlineTickMs = 10;   // how soon a request (and STOP) is see
 constexpr uint32_t kIdleTickMs = 100;
 constexpr int64_t kModelWaitMs = 10000;  // after the start: the supply's model decides the ranges
 constexpr int64_t kAwayTickMs = 500;
-constexpr int64_t kAwayRetryMs = 10000;  // an "off" that could not be given is given again
 constexpr size_t kJsonLen = 8192;        // as the REST API's buffers
 constexpr size_t kErrLen = 200;
 constexpr size_t kAnswerMax = 2 * 1024 * 1024; // a CSV that is longer must be asked for in parts
@@ -217,8 +218,7 @@ struct Job {
     std::atomic<int> state{0}; // 0 free, 1 running, 2 done (the task waits to be deleted)
     uint32_t ticket = 0;
     uint32_t device = 0;       // of which BenchDevice: another one gets no answer
-    uint32_t stop_seq = 0;     // STOPs when it was accepted
-    uint32_t run_generation = 0;
+    uint32_t generation = 0;   // psu_run_generation() when it was accepted: a stop from then on cancels a start
     Request req;
     Answer answer;
     TaskHandle_t task = nullptr;
@@ -229,9 +229,6 @@ bool without_flash(Op op) {
     return op == Op::profiles || op == Op::charge_check || op == Op::charge_start || op == Op::run_results ||
            op == Op::history_recent;
 }
-
-// These switch the output on: not after a STOP that came in while they waited.
-bool starts_output(Op op) { return op == Op::charge_start || op == Op::run_start; }
 
 struct Sink {
     Answer *a;
@@ -289,10 +286,6 @@ void run_job(Job &j) {
     if (!r.body.empty() && body == nullptr) {
         return refuse(a, 500, "Out of memory.");
     }
-    if (starts_output(r.op) && psu_service_stop_seq() != j.stop_seq) {
-        cJSON_Delete(body);
-        return refuse(a, 409, "Stopped before it started.");
-    }
     Sink sink{&a};
     const char *id = r.id.c_str();
     switch (r.op) {
@@ -338,7 +331,7 @@ void run_job(Job &j) {
         }
         case Op::charge_check:
         case Op::charge_start: {
-            const int st = charge_request(body, r.op == Op::charge_start, &out, err, sizeof(err));
+            const int st = charge_request(body, j.generation, r.op == Op::charge_start, &out, err, sizeof(err));
             take(a, st, out, err);
             break;
         }
@@ -359,7 +352,7 @@ void run_job(Job &j) {
         }
         case Op::run_check:
         case Op::run_start: {
-            const int st = run_request(body, j.run_generation, r.op == Op::run_start, &out, err, sizeof(err));
+            const int st = run_request(body, j.generation, r.op == Op::run_start, &out, err, sizeof(err));
             take(a, st, out, err);
             break;
         }
@@ -446,6 +439,9 @@ class Service final : public rdc::bench::Backend {
         out = rdc::bench::View();
         out.state = v_.state;
         out.v_bat = v_.v_bat;
+        out.ovp = v_.ovp;
+        out.ocp = v_.ocp;
+        out.trip = v_.trip;
         out.charge_active = v_.charge.active;
         out.soc = v_.charge.soc;
         out.run_active = v_.run.active;
@@ -495,9 +491,9 @@ class Service final : public rdc::bench::Backend {
             case Op::update_check: st = ota_github_start_check(err, sizeof(err)) ? 200 : 409; break;
             case Op::update_result: out = update_result(); break;
             case Op::update_install:
-                if (psu_service_output_on()) {
+                if (psu_service_output_on() || psu_service_owns_output_engine(nullptr, 0)) {
                     st = 409;
-                    snprintf(err, sizeof(err), "The output is on. Switch it off first: the controller restarts.");
+                    snprintf(err, sizeof(err), "The output is on, or a charge or a program is running. End it first: the controller restarts.");
                 } else if (!ota_github_start_install(r.id.c_str(), err, sizeof(err))) {
                     st = 409;
                 } else {
@@ -511,19 +507,17 @@ class Service final : public rdc::bench::Backend {
     }
 
     bool start(uint32_t ticket, Request &&r) override {
-        reap(nullptr);
         if (job.state.load() != 0) {
-            return false;
+            return false; // also when it just ended: its answer is still to be given (reap)
         }
         const bool ext = without_flash(r.op);
         job.ticket = ticket;
         job.device = device_no;
-        job.stop_seq = psu_service_stop_seq();
-        job.run_generation = psu_run_generation();
+        job.generation = psu_run_generation();
         job.req = std::move(r);
         job.answer = Answer();
         job.state.store(1);
-        if (xTaskCreateWithCaps(job_task, "bl_job", kJobStack, &job, kTaskPriority, &job.task,
+        if (xTaskCreateWithCaps(job_task, "bl_job", ext ? kJobStackExt : kJobStack, &job, kTaskPriority, &job.task,
                                 ext ? MALLOC_CAP_SPIRAM : (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != pdPASS) {
             ESP_LOGW(TAG, "no memory for a request's task");
             job.state.store(0);
@@ -532,7 +526,8 @@ class Service final : public rdc::bench::Backend {
         return true;
     }
 
-    // The finished job: its task ends here, and its answer goes to the device that asked.
+    // The finished job: its task ends here, and its answer goes to the device that asked (nullptr: there
+    // is none any more).
     void reap(rdc::bench::BenchDevice *dev) {
         if (job.state.load() != 2) {
             return;
@@ -553,7 +548,9 @@ class Service final : public rdc::bench::Backend {
         }
     }
 
-    bool settled() override { return psu_service_writes_settled(); }
+    bool settled(bool presets) override {
+        return psu_service_writes_settled() && (!presets || psu_service_presets_settled());
+    }
     uint32_t write_failures() override { return psu_service_write_failures(); }
     bool update_check_done() override {
         ota_github_check_state_t st;
@@ -709,7 +706,8 @@ void follow_connection(Ctx &x) {
     char host[80], text[240];
     host_of(x.cfg.hub, host, sizeof(host));
     const bool online = x.dev->online();
-    g_online.store(online);
+    // Without Wi-Fi nothing gets through, though the library notices it only after up to a minute.
+    g_online.store(online && x.wifi);
     if (online) {
         if (!x.was_online) {
             snprintf(text, sizeof(text), "Connected to %s as %s.", host, x.cfg.device);
@@ -825,9 +823,8 @@ void task(void *arg) {
 
 void away_task(void *arg) {
     (void)arg;
-    rdc::bench::AwayRule rule;
-    int64_t next_try = 0;
-    bool told = false;
+    using rdc::bench::AwayOff;
+    AwayOff rule;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(kAwayTickMs));
         const int64_t now = time_ms_since_boot();
@@ -836,36 +833,36 @@ void away_task(void *arg) {
         const uint32_t after = g_cfg.off_after_s;
         unlock();
         rule.configure(now, enabled, after);
-        if (!rule.due(now, g_online.load())) {
-            next_try = 0;
-            told = false;
-            continue;
-        }
-        if (now < next_try) {
-            continue;
-        }
         psu_brief_t b;
         psu_service_brief(&b);
-        if (b.link == PSU_LINK_OK && !b.output_on && !b.engine_active) {
-            rule.done(); // it is off already
-            continue;
-        }
-        char err[kErrLen] = "";
-        const int st = psu_service_set_output(PSU_SRC_BENCHLINK, "{\"on\":false}", g_ctx->away_answer,
-                                              sizeof(g_ctx->away_answer), err, sizeof(err));
+        AwayOff::Supply now_is;
+        now_is.answers = b.link == PSU_LINK_OK;
+        now_is.local = b.local;
+        now_is.off = !b.output_on;
+        now_is.engine = b.engine_active;
+        now_is.settled = psu_service_writes_settled();
         char text[160];
-        if (st == 200) {
-            rule.done();
-            snprintf(text, sizeof(text), "Benchlink has been away for %lu s: the output was switched off (Settings \xE2\x80\xBA Benchlink).",
-                     static_cast<unsigned long>(after));
-            event(PSU_EV_WARNING, "benchlink_lost_off", text);
-        } else {
-            next_try = now + kAwayRetryMs;
-            if (!told) {
-                told = true;
-                snprintf(text, sizeof(text), "Benchlink is away, but the output could not be switched off: %.90s", err);
-                event(PSU_EV_ALARM, "benchlink_lost_off", text);
+        switch (rule.step(now, g_online.load(), now_is)) {
+            case AwayOff::Act::none: break;
+            case AwayOff::Act::switch_off: {
+                char err[kErrLen] = "";
+                if (psu_service_set_output(PSU_SRC_BENCHLINK, "{\"on\":false}", g_ctx->away_answer,
+                                           sizeof(g_ctx->away_answer), err, sizeof(err)) != 200) {
+                    ESP_LOGW(TAG, "off while Benchlink is away: %s", err); // given again
+                }
+                break;
             }
+            case AwayOff::Act::confirmed:
+                snprintf(text, sizeof(text), "Benchlink has been away for %lu s: the output was switched off (Settings \xE2\x80\xBA Benchlink).",
+                         static_cast<unsigned long>(after));
+                event(PSU_EV_WARNING, "benchlink_lost_off", text);
+                break;
+            case AwayOff::Act::alarm:
+                if (b.link != PSU_LINK_NONE) { // no supply was ever found: nothing to switch off
+                    event(PSU_EV_ALARM, "benchlink_lost_off",
+                          "Benchlink is away, but the output is not confirmed off yet. The controller goes on trying.");
+                }
+                break;
         }
     }
 }
@@ -969,15 +966,15 @@ int put(const cJSON *body, bool restore, char *err, size_t err_len) {
                      : "Enter the device key first. The Benchlink dashboard shows it once, when the device is added.");
         return 422;
     }
-    // The key, then the settings. When the settings fail, the key is put back, so "nothing was
-    // changed" is true (as far as NVS can write at all).
+    // Two NVS entries, and the power can go between them. A key must never meet an address or device ID
+    // it does not belong to, so it is removed first and the new one is written last: a cut leaves the
+    // connection without a key, and so off.
     const bool key_changed = strcmp(before.key, c.key) != 0;
-    bool ok = !key_changed || save_key(c.key);
-    if (ok && !save_config(c)) {
-        ok = false;
-        if (key_changed) {
-            save_key(before.key);
-        }
+    const bool rebound = strcmp(c.hub, before.hub) != 0 || strcmp(c.device, before.device) != 0;
+    bool ok = !((rebound || key_changed) && before.key[0] != '\0') || save_key("");
+    ok = ok && save_config(c) && (!(rebound || key_changed) || save_key(c.key));
+    if (!ok && save_key("") && save_config(before)) {
+        save_key(before.key); // back to what it was, in the same order
     }
     if (!ok) {
         snprintf(err, err_len, "The settings could not be saved (NVS); nothing was changed.");

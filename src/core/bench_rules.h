@@ -6,6 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+
+#include "rd_models.h"
 
 namespace rdc::bench {
 
@@ -51,6 +54,51 @@ class AwayRule {
   bool fired_ = false;
   int64_t since_ms_ = 0;
   int64_t after_ms_ = 0;
+};
+
+// Carries that rule out: gives the "off", and gives it again until the supply is read back as off. An
+// "off" that was only accepted may still get lost on the way to the supply.
+class AwayOff {
+ public:
+  struct Supply {
+    bool answers = false;  // the link is ok: the values below are current
+    bool local = false;    // Local mode: somebody works at the front panel, and the controller is silent
+    bool off = false;      // the output reads off
+    bool engine = false;   // a charge or a program owns the output, or is ending
+    bool settled = false;  // no write is on its way, and the values were read after the last one
+  };
+  enum class Act : uint8_t {
+    none,
+    switch_off,  // give the "off" now
+    confirmed,   // it was given and the output reads off now
+    alarm,       // due for kRetryMs and still not off; told once per absence
+  };
+  static constexpr int64_t kRetryMs = 10000;
+
+  void configure(int64_t now_ms, bool enabled, uint32_t off_after_s) { rule_.configure(now_ms, enabled, off_after_s); }
+  // Call it every half second or so. In Local mode the time does not count: it starts again after it.
+  Act step(int64_t now_ms, bool connected, const Supply& s);
+
+ private:
+  AwayRule rule_;
+  int64_t due_ms_ = -1;    // since when it is due
+  int64_t asked_ms_ = -1;  // the last "off" given
+  bool told_ = false;
+};
+
+// Remembers a tripped protection until it is reset. The supply itself forgets it at the next "output
+// off", also at one that was not meant as a reset (docs/spec/benchlink.md: only reset_protection
+// releases a trip). When the output reads on again without a trip, a person switched it on at the
+// supply or in the web interface: that ends it as well.
+class TripLatch {
+ public:
+  void on_status(std::optional<Protection> now, std::optional<bool> on);
+  void reset() { latched_ = Protection::none; }
+  Protection latched() const { return latched_; }
+
+ private:
+  Protection latched_ = Protection::none;
+  bool was_ = false;
 };
 
 }  // namespace rdc::bench

@@ -68,8 +68,9 @@
 // "mqtt/*" and "notify/*" are written by PUT /api/mqtt and PUT /api/notify (httpd task): the
 // secrets first, then the settings blob. A blob of another version or size, or with a wrong CRC,
 // leaves MQTT or the notification channels off.
-// "bench/*" is written by PUT /api/benchlink (httpd task): the key first, then the settings blob. A
-// blob of another version or size, or with a wrong CRC, leaves Benchlink off.
+// "bench/*" is written by PUT /api/benchlink (httpd task): the old key is removed first, then
+// the settings blob is written, then the new key, so a power cut in between leaves no key, never one that
+// belongs to another hub. A blob of another version or size, or with a wrong CRC, leaves Benchlink off.
 
 #include <stdbool.h>
 #include <stddef.h>

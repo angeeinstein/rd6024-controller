@@ -29,6 +29,9 @@ struct ChargeRequest {
     rdc::Battery battery;
     rdc::Profile profile;
     ChargeRequestOptions options;
+    // psu_run_generation() when the request came in: a start is refused (409 "Stopped before it
+    // started.") after a STOP, a stop or "output off" from then on.
+    uint32_t generation = 0;
 };
 
 // POST /api/charge/check (start = false) and /api/charge/start (start = true). Waits up to 2 s for

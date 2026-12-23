@@ -147,4 +147,34 @@ bool AwayRule::due(int64_t now_ms, bool connected) {
   return on_ && !fired_ && now_ms - since_ms_ >= after_ms_;
 }
 
+AwayOff::Act AwayOff::step(int64_t now_ms, bool connected, const Supply& s) {
+  if (!rule_.due(now_ms, connected || s.local)) {
+    due_ms_ = asked_ms_ = -1;
+    told_ = false;
+    return Act::none;
+  }
+  if (due_ms_ < 0) due_ms_ = now_ms;
+  if (s.answers && s.off && !s.engine && s.settled) {
+    const bool ours = asked_ms_ >= 0;
+    rule_.done();
+    return ours ? Act::confirmed : Act::none;  // it was off already: nothing to tell
+  }
+  if (!told_ && now_ms - due_ms_ >= kRetryMs) {
+    told_ = true;
+    return Act::alarm;
+  }
+  // Without an answering supply an "off" would only be lost: it is given as soon as it answers.
+  if (!s.answers || (asked_ms_ >= 0 && now_ms - asked_ms_ < kRetryMs)) return Act::none;
+  asked_ms_ = now_ms;
+  return Act::switch_off;
+}
+
+void TripLatch::on_status(std::optional<Protection> now, std::optional<bool> on) {
+  if (!now) return;
+  const bool tripped = *now != Protection::none;
+  if (tripped && !was_) latched_ = *now;
+  if (!tripped && on && *on) latched_ = Protection::none;
+  was_ = tripped;
+}
+
 }  // namespace rdc::bench

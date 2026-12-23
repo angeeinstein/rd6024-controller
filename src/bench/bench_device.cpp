@@ -96,7 +96,16 @@ const char* protection_words(Protection p) {
   }
 }
 
-bool tripped(const mqtt::State& s) { return s.protection && *s.protection != Protection::none; }
+// The protection that keeps the output off: as the supply reports it, or not reset yet.
+Protection trip_of(const View& v) {
+  return v.state.protection && *v.state.protection != Protection::none ? *v.state.protection : v.trip;
+}
+bool tripped(const View& v) { return trip_of(v) != Protection::none; }
+
+// These wait for the presets too: they change them, or the OVP and OCP in force.
+bool changes_presets(Op op) { return op == Op::preset_put || op == Op::protection_set; }
+
+constexpr const char* kNoAnswer = "The supply does not answer now. Try again when it does (get_status).";
 
 }  // namespace
 
@@ -180,7 +189,8 @@ BenchDevice::BenchDevice(benchlink::Platform& platform, Backend& backend, const 
 void BenchDevice::add_output() {
   dev_.action("get_status",
               "The output (on or off, setpoints, measured voltage, current and power, CV or CC), a tripped protection, "
-              "the limits, and what keeps the output from being changed. null means not known.")
+              "OVP and OCP, the limits, and what keeps the output from being changed. null means not known; only "
+              "protection and locked are null when there is nothing.")
       .ui("Output", "readout")
       .order(0)
       .handler([this](Args&, Reply& r) {
@@ -190,7 +200,7 @@ void BenchDevice::add_output() {
   dev_.action("set_output",
               "Set the voltage and/or the current limit and/or switch the output. Refused above the limits "
               "(get_limits), while a charge or a program controls the output, and while a STOP or a tripped protection "
-              "is active. Switching off always works, and ends a running charge or program.")
+              "is active. Switching off (enabled: false alone) always works, and ends a running charge or program.")
       .mutating()
       .ui("Output")
       .order(1)
@@ -216,7 +226,13 @@ void BenchDevice::add_output() {
         Request q;
         q.op = Op::set_output;
         q.body = Body(a).take("voltage_v", "v_set").take("current_a", "i_set").take("enabled", "on").str();
-        run(r, std::move(q));
+        const uint32_t failures = be_.write_failures();
+        Answer x;
+        be_.quick(q, x);
+        if (x.status != 200) return respond(q.op, r, x);
+        std::optional<bool> want;
+        if (a.has("enabled")) want = on;
+        wait_settled(r, q.op, failures, "", want);
       });
   dev_.action("release_stop",
               "Release a STOP, so the output can be used again. The output stays off: switching it on is a separate "
@@ -228,15 +244,17 @@ void BenchDevice::add_output() {
       .order(0)
       .handler([this](Args&, Reply& r) {
         refresh(true);
-        const bool was = view_.state.stop_latched;
+        if (!view_.state.stop_latched) {
+          r.text("No STOP was active.");
+          status_json(r.json());
+          return;
+        }
         Request q;
         q.op = Op::stop_release;
         Answer a;
         be_.quick(q, a);
         if (a.status != 200) return respond(q.op, r, a);
-        refresh(true);
-        r.text(was ? "STOP is released. The output stays off." : "No STOP was active.");
-        status_json(r.json());
+        wait_settled(r, q.op, 0);  // the STOP may still be on its way to the supply
       });
   dev_.action("reset_protection",
               "Clear a tripped protection (OVP, OCP or over-temperature). The output stays off: switching it on is a "
@@ -248,9 +266,13 @@ void BenchDevice::add_output() {
       .order(1)
       .handler([this](Args&, Reply& r) {
         refresh(true);
-        const bool was = tripped(view_.state);
-        std::string t = "No protection had tripped.";
-        if (was) t = std::string("The ") + protection_words(*view_.state.protection) + " is reset. The output stays off.";
+        if (view_.state.link != LinkState::ok) return r.error(kNoAnswer);
+        if (!tripped(view_)) {  // a reset switches the output off: not for nothing
+          r.text("No protection has tripped. Nothing was changed.");
+          status_json(r.json());
+          return;
+        }
+        std::string t = std::string("The ") + protection_words(trip_of(view_)) + " is reset. The output stays off.";
         const uint32_t failures = be_.write_failures();
         Request q;
         q.op = Op::protection_reset;
@@ -306,6 +328,8 @@ void BenchDevice::add_output_settings() {
       .handler([this](Args& a, Reply& r) {
         Request q;
         q.op = Op::preset_put;
+        refresh(true);
+        if (view_.state.link != LinkState::ok) return r.error(kNoAnswer);
         q.n = static_cast<int>(a.integer("n"));
         q.body = Body(a).take("voltage_v", "v").take("current_a", "i").take("ovp_v", "ovp").take("ocp_a", "ocp").take("name").str();
         run(r, std::move(q));
@@ -406,7 +430,7 @@ void charge_args(ActionBuilder& b, float i_max) {
       .string("finish_by_utc", 32, "Be done at this time instead, such as 2026-12-18T10:00:00Z")
       .boolean("storage", "Charge only to the storage voltage")
       .boolean("equalize", "Lead batteries: equalize")
-      .boolean("maintain", "Keep the battery charged afterwards")
+      .boolean("maintain", "Keep the battery charged afterwards, where its profile has that (default: true)")
       .boolean("record", "Record the charge (without it: yes)");
 }
 
@@ -467,9 +491,7 @@ void BenchDevice::add_charging() {
       .ui("Charging")
       .order(5)
       .handler([this](Args&, Reply& r) {
-        Request q;
-        q.op = Op::charge_stop;
-        run(r, std::move(q));
+        stop_running(r, Op::charge_stop);
       });
 }
 
@@ -660,9 +682,7 @@ void BenchDevice::add_program_runs() {
       .ui("Programs")
       .order(7)
       .handler([this](Args&, Reply& r) {
-        Request q;
-        q.op = Op::run_stop;
-        run(r, std::move(q));
+        stop_running(r, Op::run_stop);
       });
 }
 
@@ -924,7 +944,7 @@ void BenchDevice::refresh(bool now) {
   be_.view(view_);
   auto track = [this](bool active, int64_t& since) { since = !active ? -1 : since < 0 ? now_ms_ : since; };
   track(view_.state.stop_latched, stop_since_ms_);
-  track(tripped(view_.state), trip_since_ms_);
+  track(tripped(view_), trip_since_ms_);
 }
 
 std::string BenchDevice::for_how_long(int64_t since_ms) const {
@@ -945,8 +965,8 @@ bool BenchDevice::blocked(Reply& r, bool switches_on) {
     r.error("STOP has been active" + for_how_long(stop_since_ms_) + ": the output stays off until it is released (release_stop).");
     return true;
   }
-  if (switches_on && tripped(view_.state)) {
-    r.error(std::string("The ") + protection_words(*view_.state.protection) + " has been tripped" + for_how_long(trip_since_ms_) +
+  if (switches_on && tripped(view_)) {
+    r.error(std::string("The ") + protection_words(trip_of(view_)) + " has been tripped" + for_how_long(trip_since_ms_) +
             ": the output stays off until it is reset (reset_protection).");
     return true;
   }
@@ -969,7 +989,7 @@ void BenchDevice::run(Reply& r, Request&& q) {
     Answer a;
     const uint32_t failures = be_.write_failures();
     be_.quick(q, a);
-    const bool settles = op == Op::set_output || op == Op::protection_set || op == Op::preset_recall || op == Op::supply_settings;
+    const bool settles = op == Op::protection_set || op == Op::preset_recall || op == Op::supply_settings;
     if (a.status != 200 || !settles) return respond(op, r, a);
     wait_settled(r, op, failures);
     return;
@@ -980,6 +1000,7 @@ void BenchDevice::run(Reply& r, Request&& q) {
     return;
   }
   o->ticket = next_ticket_++;
+  o->failures = be_.write_failures();
   if (op == Op::limits_set) {
     refresh(true);
     o->v_set = view_.state.v_set;
@@ -997,7 +1018,7 @@ void BenchDevice::run(Reply& r, Request&& q) {
 
 // The answer comes once the supply has the setting (it is read back), so the values in it are the
 // supply's and not only what was asked for.
-void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string text) {
+void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string text, std::optional<bool> on) {
   Open* o = open_slot();
   if (o == nullptr) {
     r.error("The setting was given, but the controller is too busy to confirm it. Ask with get_status.");
@@ -1008,6 +1029,7 @@ void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string t
   o->until_ms = now_ms_ + kSettleMs;
   o->failures = failures;
   o->text = std::move(text);
+  o->on = on;
   o->reply = r;
   r.defer();
 }
@@ -1019,10 +1041,9 @@ void BenchDevice::done(uint32_t ticket, Answer&& a) {
       o = Open();
       return;
     }
-    if (o.op == Op::limits_set && a.status == 200) {
-      o.wait = Wait::settle;  // lowered setpoints go to the supply first
+    if ((o.op == Op::limits_set || o.op == Op::preset_put) && a.status == 200) {
+      o.wait = Wait::settle;  // a lowered setpoint or the preset goes to the supply first
       o.until_ms = now_ms_ + kSettleMs;
-      o.failures = be_.write_failures();
       return;
     }
     Reply r = o.reply;
@@ -1033,41 +1054,98 @@ void BenchDevice::done(uint32_t ticket, Answer&& a) {
   }
 }
 
+// The end of a charge or a program on request. It says "the output is off" only once the supply does.
+void BenchDevice::stop_running(Reply& r, Op op) {
+  refresh(true);
+  const bool charge = op == Op::charge_stop;
+  const bool was = charge ? view_.charge_active : view_.run_active;
+  Request q;
+  q.op = op;
+  Answer a;
+  be_.quick(q, a);  // always: it also cancels a start that is still waiting for its readings
+  if (a.status != 200) return respond(op, r, a);
+  if (was) return wait_settled(r, op, 0);
+  r.text(charge ? "No charge was running." : "No program and no constant power was running.");
+  status_json(r.json());
+}
+
 void BenchDevice::finish_settled(Open& open, bool in_time) {
   Open o = open;
   open = Open();
   refresh(true);
   Reply r = o.reply;
-  if (be_.write_failures() != o.failures) {
-    r.error("The supply did not take the setting. Look at get_status and the events.");
+  const mqtt::State& s = view_.state;
+  // What the state says counts only when it was read after the change, from a supply that answers.
+  const bool sure = in_time && s.link == LinkState::ok;
+  const bool off = sure && s.on && !*s.on;
+  const std::string not_off = sure && s.on ? "the output still reads on. Use emergency_stop."
+                                           : "the supply has not confirmed that the output is off.";
+  std::string say = o.text;
+  switch (o.op) {
+    case Op::limits_set: return answer_limits(r, o);
+    case Op::charge_stop:
+    case Op::run_stop:
+      if (off) {  // its last state, with the sentence of its end
+        Request q;
+        q.op = o.op == Op::charge_stop ? Op::charge_get : Op::run_get;
+        Answer a;
+        be_.quick(q, a);
+        return respond(q.op, r, a);
+      }
+      say = "The stop was given, but " + not_off;
+      break;
+    case Op::stop_release:
+      say = off ? "STOP is released. The output stays off." : "STOP is released, but " + not_off;
+      break;
+    case Op::protection_reset:
+      if (sure && tripped(view_)) return r.error("The protection is still tripped: its cause is still there.");
+      if (!off) say = "The reset was given, but " + not_off;
+      break;
+    default:
+      if (o.op == Op::set_output && o.on && !*o.on) {  // off: only the output itself counts
+        if (!off) say = "The \"off\" was given, but " + not_off;
+        break;
+      }
+      if (be_.write_failures() != o.failures) {
+        return r.error(s.stop_latched ? "STOP was pressed before the supply had the setting: it was not made."
+                                      : "The supply did not take the setting. Look at get_status and the events.");
+      }
+      if (off && o.on && *o.on) {
+        return r.error(tripped(view_) ? std::string("The output was switched on, and the ") + protection_words(trip_of(view_)) + " tripped at once."
+                                      : std::string("The output is off again. Look at the events."));
+      }
+      if (!sure) say = "Given, but the supply has not confirmed it yet: these values may be old.";
+      else if (o.op == Op::preset_put) say = "The preset is stored in the supply.";
+  }
+  if (!say.empty()) r.text(say);
+  JsonObject j = r.json();
+  status_json(j);
+  if (o.op == Op::protection_reset) j["message"] = say;
+  r.send();
+}
+
+// The new limits are in force and saved at this point, whatever became of the setpoints.
+void BenchDevice::answer_limits(Reply& r, const Open& o) {
+  Request q;
+  q.op = Op::limits_get;
+  Answer a;
+  be_.quick(q, a);
+  JsonDocument d;
+  if (a.status != 200 || deserializeJson(d, a.json.data(), a.json.size())) {
+    r.error("The limits are changed, but could not be read back. Ask with get_limits.");
     return;
   }
-  if (o.op == Op::protection_reset && in_time && tripped(view_.state)) {
-    r.error("The protection is still tripped: its cause is still there.");
-    return;
+  JsonObject lowered = d["setpoints_lowered"].to<JsonObject>();
+  const mqtt::State& s = view_.state;
+  if (o.v_set && s.v_set && *s.v_set < *o.v_set) put(lowered, "v_set", s.v_set);
+  if (o.i_set && s.i_set && *s.i_set < *o.i_set) put(lowered, "i_set", s.i_set);
+  auto above = [](const std::optional<float>& set, JsonVariantConst max) {
+    return set && max.is<double>() && static_cast<double>(*set) > max.as<double>() + 0.0005;
+  };
+  if (above(s.v_set, d["v_max"]) || above(s.i_set, d["i_max"])) {
+    r.text("The limits are changed, but the supply still has a setpoint above them. Lower it with set_output, or switch the output off.");
   }
-  if (!in_time) r.text("Given, but the supply has not confirmed it yet: these values may be old.");
-  else if (!o.text.empty()) r.text(o.text);
-  if (o.op == Op::limits_set) {
-    Request q;
-    q.op = Op::limits_get;
-    Answer a;
-    be_.quick(q, a);
-    JsonDocument d;
-    if (a.status != 200 || deserializeJson(d, a.json.data(), a.json.size())) {
-      r.error("The limits are changed, but could not be read back. Ask with get_limits.");
-      return;
-    }
-    JsonObject lowered = d["setpoints_lowered"].to<JsonObject>();
-    const mqtt::State& s = view_.state;
-    if (o.v_set && s.v_set && *s.v_set < *o.v_set) put(lowered, "v_set", s.v_set);
-    if (o.i_set && s.i_set && *s.i_set < *o.i_set) put(lowered, "i_set", s.i_set);
-    r.jsonValue().set(d);
-  } else {
-    JsonObject j = r.json();
-    status_json(j);
-    if (o.op == Op::protection_reset) j["message"] = o.text;
-  }
+  r.jsonValue().set(d);
   r.send();
 }
 
@@ -1127,9 +1205,11 @@ void BenchDevice::status_json(JsonObject o) const {
   num(out, "p_meas", s.p, 3);
   if (!live || !s.on || (*s.on && !s.mode)) out["mode"] = nullptr;
   else out["mode"] = !*s.on ? "OFF" : *s.mode == OutputMode::cc ? "CC" : "CV";
-  if (!live || !s.protection) o["protection"] = "unknown";
-  else if (*s.protection == Protection::none) o["protection"] = nullptr;
-  else o["protection"] = protection_name(*s.protection);
+  if (tripped(view_)) o["protection"] = protection_name(trip_of(view_));  // also one that is not reset yet
+  else if (!live || !s.protection) o["protection"] = "unknown";
+  else o["protection"] = nullptr;
+  num(o, "ovp_v", view_.ovp, 3);
+  num(o, "ocp_a", view_.ocp, 4);
   if (s.limits) {
     JsonObject l = o["limits"].to<JsonObject>();
     put(l, "v_max", s.limits->v_max, 3);
@@ -1152,7 +1232,7 @@ void BenchDevice::status_json(JsonObject o) const {
   if (s.stop_latched) o["locked"] = "STOP is active: release_stop, then switch the output on.";
   else if (s.local) o["locked"] = "Local mode: the supply is used at its front panel.";
   else if (!live) o["locked"] = "The supply does not answer.";
-  else if (tripped(s)) o["locked"] = "A protection has tripped: reset_protection, then switch the output on.";
+  else if (tripped(view_)) o["locked"] = "A protection has tripped: reset_protection, then switch the output on.";
   else if (s.owner != Source::manual) o["locked"] = "A charge or a program controls the output.";
   else o["locked"] = nullptr;
 }
@@ -1166,7 +1246,7 @@ void BenchDevice::tick(int64_t now_ms) {
     if (!o.reply.active()) {
       o = Open();
     } else if (o.wait == Wait::settle) {
-      const bool ok = be_.settled();
+      const bool ok = be_.settled(changes_presets(o.op));
       if (ok || now_ms >= o.until_ms) finish_settled(o, ok);
     } else if (o.wait == Wait::update) {
       if (be_.update_check_done()) {

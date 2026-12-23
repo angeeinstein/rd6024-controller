@@ -33,6 +33,7 @@ Everything goes through the same limits and checks as this page: a value above y
 | **Only you, in the dashboard** | look for a firmware update and install it (refused while the output is on) |
 | **Never** | Wi-Fi, MQTT, notifications, interfaces, the PIN, the calibration |
 
+- **A tripped protection stays locked for Benchlink** until it is reset as a step of its own, or until you switch the output on again here or at the supply. Switching the output off does not count as a reset.
 - **STOP always works**, also from Benchlink. It does the same as the button here: the output goes off, everything ends, and the output stays locked until somebody releases the STOP.
 - **Releasing a STOP or resetting a protection is always a step of its own.** No other action does it on the way, and afterwards the output is still off.
 - In the Benchlink dashboard you can take rights away from AI agents, or make the supply read-only.
@@ -43,6 +44,8 @@ Everything goes through the same limits and checks as this page: a value above y
 By default the output **goes on**: a charge or a program supervises itself in the controller and does not need Benchlink, and what was set by hand stays as it is.
 
 If you would rather not leave it unattended, choose a time from 10 seconds to 24 hours. When Benchlink has been away that long, the output is **switched off once**, whoever switched it on, and that also ends a charge or a program. The event **Output off: Benchlink away** says so (it is among the [notifications](help:settings-notifications) sent by default). You can switch the output on again here at any time; the time counts again after the next connection. After the controller starts, the time counts from the start, also if Benchlink was never reached.
+
+A lost connection is noticed at once when the Wi-Fi is gone, otherwise after up to a minute, and the time counts from then. In Local mode (somebody works at the supply's front panel) it does not count. If the supply does not confirm that the output is off, the controller tries again every 10 seconds and sends an alarm.
 
 **Not tried yet:** the actions are tested on a PC against a simulated supply, with Benchlink's own test tool. The connection in the firmware is built but has not yet run against a real hub.
 

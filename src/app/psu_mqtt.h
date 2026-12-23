@@ -30,6 +30,8 @@ struct PsuMqttView {
     // and the supply's ratings (valid once the model is known).
     std::optional<float> v_bat;
     int64_t run_max_ms = 0;
+    std::optional<float> ovp, ocp;                      // in force; nullopt until read after a change
+    rdc::Protection trip = rdc::Protection::none;       // tripped and not reset yet (TripLatch)
     bool ratings_known = false;
     float v_max = 0, i_max = 0, ovp_max = 0, ocp_max = 0;
 

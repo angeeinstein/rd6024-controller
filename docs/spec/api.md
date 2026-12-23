@@ -247,7 +247,7 @@ Values that were not known are `null`.
 |---|---|---|
 | `GET /api/charge` | | `{"charge": <charge> \| null}`: the running session, or the last one since boot |
 | `POST /api/charge/check` | `<charge request>` | 200 `{"check": <check>}` (also when `check.ok` is false: the refusal is in `check.message`); 409 when the supply cannot be checked now (link not `ok`, Local mode, STOP latched, another owner, the output on, a session running); 422 for an unknown battery or profile, a missing `terminal`, or both `current_a` and `finish_by_utc`; 503 for a `battery_id` while the library is unavailable |
-| `POST /api/charge/start` | `<charge request>` | 200 `{"charge": <charge>}`; 422 `{"error", "check": <check>}` when the check refuses; otherwise as for check |
+| `POST /api/charge/start` | `<charge request>` | 200 `{"charge": <charge>}`; 422 `{"error", "check": <check>}` when the check refuses; 409 "Stopped before it started." when STOP, a stop or "output off" came in since the request; otherwise as for check |
 
 Check and start wait up to 2 s for a fresh reading on a worker, not in the web server's task, so
 STOP keeps being served meanwhile. With two of them already waiting, the answer is 503.
@@ -785,9 +785,11 @@ events) is in `docs/spec/benchlink.md`.
   `""` removes it. It belongs to one hub and device ID: when either changes and no key comes with it,
   the stored one is removed, so it is never sent to another hub.
 - `off_after_s`: whole seconds from 10 to 86400 without Benchlink after which the output is switched
-  off, or `null` (the default): it goes on. The time counts from the loss of the connection, or
+  off, or `null` (the default): it goes on. The time counts from the moment the loss is noticed (at
+  once without Wi-Fi or when the hub closes the connection, else after up to a minute), or
   from the controller's start or the last change of this setting when Benchlink was not reached since.
-  The output goes off once per absence, whoever switched it on, and that ends a charge or a run.
+  The output goes off once per absence, whoever switched it on, and that ends a charge or a run. In
+  Local mode the time does not count; it starts again afterwards.
 - To forget the connection: `{"enabled": false, "hub": "", "device_id": "", "key": ""}`.
 - A change is applied at once; a changed connection is closed and opened again.
 
@@ -812,8 +814,8 @@ the events. **STOP** from Benchlink is `POST /api/stop`.
 **Events:** `benchlink_connected` (info), `benchlink_disconnected` (warning: a connection was lost,
 with the reason), `benchlink_failed` (warning: the first failed attempt after a start or a change;
 then quiet until a connection succeeds), `benchlink_changed` (info, never the key),
-`benchlink_lost_off` (warning: the output was switched off after `off_after_s`; alarm: it could not be
-switched off, it is tried again every 10 s).
+`benchlink_lost_off` (warning: the output was switched off after `off_after_s` and reads off; alarm,
+once per absence: it is not confirmed off after 10 s, it is tried again every 10 s).
 
 ## Notifications (PLAN 5, `docs/spec/mqtt-notify.md` "Notifications")
 

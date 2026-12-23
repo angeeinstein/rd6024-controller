@@ -51,11 +51,15 @@ class Sim : public Backend {
     s_.v = *s_.on ? *s_.v_set : 0.0f;
     s_.i = *s_.on ? *s_.v_set / 100.0f : 0.0f;
     s_.p = *s_.v * *s_.i;
+    latch_.on_status(s_.protection, s_.on);
     out.state = s_;
+    out.trip = latch_.latched();
+    out.charge_active = charge_;
   }
   void stop() override {
+    if (!settled(false)) failures_++;  // a STOP drops the settings on their way
     s_.stop_latched = true;
-    s_.on = false;
+    switch_off();
     fprintf(stderr, "sim: STOP\n");
   }
   void quick(const Request& r, Answer& a) override {
@@ -74,12 +78,21 @@ class Sim : public Backend {
         if (failed_) return;
         if (!d["v_set"].isNull()) s_.v_set = d["v_set"].as<float>();
         if (!d["i_set"].isNull()) s_.i_set = d["i_set"].as<float>();
-        if (!d["on"].isNull()) s_.on = d["on"].as<bool>();
+        if (!d["on"].isNull() && !d["on"].as<bool>()) switch_off();
+        else if (!d["on"].isNull()) s_.on = !trip_next_, s_.protection = trip_next_ ? Protection::ocp : Protection::none, trip_next_ = false;
         return;
       case Op::stop_release: s_.stop_latched = false; return;
       case Op::protection_reset:
         change();
-        s_.protection = Protection::none;
+        switch_off();
+        latch_.reset();
+        return;
+      case Op::charge_stop:
+      case Op::run_stop:
+        echo(r, a);
+        change();
+        charge_ = false;
+        switch_off();
         return;
       case Op::limits_get: a.json.append(limits().data(), limits().size()); return;
       case Op::protection_set:
@@ -96,12 +109,12 @@ class Sim : public Backend {
     req_ = std::move(r);
     return true;
   }
-  bool settled() override { return static_cast<int32_t>(p_.millis() - settle_) >= 0; }
+  bool settled(bool) override { return !mute_ && static_cast<int32_t>(p_.millis() - settle_) >= 0; }
   uint32_t write_failures() override { return failures_; }
   bool update_check_done() override { return static_cast<int32_t>(p_.millis() - update_ms_) >= 0; }
 
   void tick() {
-    if (failed_ && settled()) {
+    if (failed_ && settled(false)) {
       failed_ = false;
       failures_++;
     }
@@ -138,11 +151,16 @@ class Sim : public Backend {
     const std::string c = line.substr(0, sp), arg = sp == std::string::npos ? "" : line.substr(sp + 1);
     if (c == "trip") s_.protection = arg == "OCP" ? Protection::ocp : Protection::ovp, s_.on = false;
     else if (c == "clear") s_.protection = Protection::none;
+    else if (c == "tripnext") trip_next_ = true;  // the next "on" trips at once
+    else if (c == "mute") mute_ = arg == "on";    // the supply never confirms
+    else if (c == "charge") charge_ = arg == "on";
+    else if (c == "stop") stop();                 // somebody else presses STOP
     else if (c == "link") s_.link = arg == "off" ? LinkState::lost : LinkState::ok;
     else if (c == "owner") s_.owner = arg == "sequence" ? Source::sequence : Source::manual;
     else if (c == "refuse") refuse_ = arg;
     else if (c == "check") check_ = arg;
     else if (c == "fail") fail_next_ = true;
+    else if (c == "settle") settle_ms_ = static_cast<uint32_t>(std::atoi(arg.c_str()));
     else if (c == "slow") slow_ = static_cast<uint32_t>(std::atoi(arg.c_str()));
     else if (c == "big") big_ = static_cast<size_t>(std::atoi(arg.c_str()));
     else if (c == "event") {
@@ -158,8 +176,15 @@ class Sim : public Backend {
     fflush(stderr);
   }
 
+  AwayOff::Supply supply() {
+    AwayOff::Supply a;
+    a.answers = s_.link == LinkState::ok;
+    a.off = !*s_.on;
+    a.settled = settled(false);
+    return a;
+  }
   void off() {
-    s_.on = false;
+    switch_off();
     fprintf(stderr, "sim: output off (Benchlink away)\n");
   }
 
@@ -168,8 +193,14 @@ class Sim : public Backend {
     a.status = status;
     a.text = text;
   }
+  // As the real supply: an output that is switched off forgets a tripped protection.
+  void switch_off() {
+    latch_.on_status(s_.protection, s_.on);
+    s_.on = false;
+    s_.protection = Protection::none;
+  }
   void change() {
-    settle_ = p_.millis() + 150;
+    settle_ = p_.millis() + settle_ms_;
     failed_ = fail_next_;
     fail_next_ = false;
   }
@@ -189,6 +220,7 @@ class Sim : public Backend {
     d["body"] = body;
     std::string s;
     serializeJson(d, s);
+    fprintf(stderr, "sim: got %s\n", s.c_str());
     a.json.append(s.data(), s.size());
   }
 
@@ -196,8 +228,10 @@ class Sim : public Backend {
   mqtt::State s_;
   Request req_;
   std::string refuse_, check_;
-  uint32_t ticket_ = 0, due_ = 0, slow_ = 20, settle_ = 0, update_ms_ = 0, failures_ = 0;
+  uint32_t ticket_ = 0, due_ = 0, slow_ = 20, settle_ = 0, settle_ms_ = 150, update_ms_ = 0, failures_ = 0;
   size_t big_ = 0;
+  TripLatch latch_;
+  bool mute_ = false, trip_next_ = false, charge_ = false;
   bool busy_ = false, fail_next_ = false, failed_ = false;
 };
 
@@ -221,7 +255,7 @@ int main(int argc, char** argv) {
   BenchDevice dev(platform, sim, id, ratings);
   sim.dev = &dev;
   if (!dev.begin()) return fprintf(stderr, "begin() refused\n"), 2;
-  AwayRule away;
+  AwayOff away;
   int64_t now = 0;
   uint32_t last = platform.millis();
   away.configure(now, true, id.off_after_s);
@@ -237,10 +271,7 @@ int main(int argc, char** argv) {
     last = platform.millis();
     sim.tick();
     dev.tick(now);
-    if (away.due(now, dev.online())) {
-      sim.off();
-      away.done();
-    }
+    if (away.step(now, dev.online(), sim.supply()) == AwayOff::Act::switch_off) sim.off();
     platform.sleepMs(2);
   }
   dev.end();

@@ -195,6 +195,8 @@ void psu_service_limits_now(psu_limits_t *out);
 bool psu_service_writes_settled(void);
 // Writes to the supply that failed since boot (the write_failed event).
 uint32_t psu_service_write_failures(void);
+// The presets, and the OVP and OCP in force, were read after the last write that changed them.
+bool psu_service_presets_settled(void);
 
 // A read of registers start..start+count-1 for an instrument interface ("forwarded"; Modbus TCP and
 // the RTU bridge), run by the psu task as one transaction between its own (the bus has one owner).

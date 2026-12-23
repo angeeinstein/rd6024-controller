@@ -34,7 +34,10 @@ library 0.2.0, the hub and the dashboard.
   the web page.
 - When the connection is lost, the output and everything running **go on by default**, because the
   charger and the programs supervise themselves in the controller. A setting can switch the output
-  off after a chosen time instead.
+  off after a chosen time instead. That "off" is given again every 10 s until the supply is read back
+  as off, and the event says so only then. A lost connection is noticed at once without Wi-Fi or when
+  the hub closes it, otherwise after up to a minute; the time counts from then. In Local mode it does
+  not count, because somebody works at the front panel; it starts again afterwards.
 
 ### Rules that stay in the controller
 
@@ -46,7 +49,12 @@ library 0.2.0, the hub and the dashboard.
 - **Releasing a STOP or a tripped protection** is always its own action, for people and AI agents
   alike. No other action does it on the way: `set_output` is refused while one is active, and says
   what is active and since when. After a release the output is still off; switching it on is a second
-  action. Both are in the event list, with who did it.
+  action. Both are in the event list, with who did it. The supply itself forgets a trip at the next
+  "output off"; the controller remembers it for Benchlink, so an "off" or a STOP is not a hidden reset.
+  It ends with `reset_protection`, a reset from the web page or MQTT, or when somebody switches the
+  output on again there or at the supply.
+- An action says "the output is off", "stored" or "reset" only once the supply was read back so, for up
+  to 5 s. Otherwise the answer says that the supply has not confirmed it.
 - A value that is not known is sent as "unknown", never as 0.
 
 ### Actions

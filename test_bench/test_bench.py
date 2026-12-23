@@ -52,6 +52,7 @@ class Sim:
             if time.monotonic() > end:
                 raise AssertionError(f"not seen: {text}\n" + "".join(self.log))
             await asyncio.sleep(0.005)
+        return next(x for x in self.log[start:] if text in x)
 
     def stop(self):
         self.proc.terminate()
@@ -229,6 +230,70 @@ class OutputTest(DeviceTest):
         self.assertIsNone(self.data(r)["protection"])
         self.assertFalse((await self.out())["enabled"])
 
+    async def test_an_off_is_not_a_reset(self):
+        # the supply forgets a trip at the next "off", the controller does not: only reset_protection releases it
+        for off in ("set_output", "emergency_stop"):
+            await self.ok("set_output", {"enabled": True})
+            await self.sim.do("trip OCP")
+            self.assertTrue((await self.hub.call(off, {"enabled": False} if off == "set_output" else None))["ok"])
+            if off == "emergency_stop":
+                await self.ok("release_stop")
+            st = await self.ok("get_status")
+            self.assertEqual(st["protection"], "OCP")
+            self.assertIn("reset_protection", st["locked"])
+            for action, args in (("set_output", {"enabled": True}), ("recall_preset", {"n": 1}), ("start_charge", {"battery_id": "b1", "terminal": "battery"}), ("run_sequence", {"sequence_id": "p1"})):
+                await self.refused(action, args, "OCP", "reset_protection")
+            self.assertIsNone((await self.ok("reset_protection"))["protection"])
+        self.assertTrue((await self.ok("set_output", {"enabled": True}))["outputs"][0]["enabled"])
+
+    async def test_a_reset_without_a_trip_changes_nothing(self):
+        await self.ok("set_output", {"enabled": True})
+        r = await self.hub.call("reset_protection")
+        self.assertIn("Nothing was changed", json.dumps(r))
+        self.assertTrue((await self.out())["enabled"])
+        await self.sim.do("link off")
+        await self.refused("reset_protection", None, "does not answer")
+
+    async def test_an_output_that_trips_at_once(self):
+        await self.sim.do("tripnext")
+        await self.refused("set_output", {"enabled": True}, "OCP", "tripped at once")
+
+    async def test_the_end_of_a_charge(self):
+        await self.ok("set_output", {"enabled": True})
+        await self.sim.do("charge on")
+        self.assertEqual((await self.ok("stop_charge"))["op"], "charge_get")  # its last state, read after the end
+        self.assertFalse((await self.out())["enabled"])
+
+    async def test_nothing_is_claimed_before_the_supply_confirms_it(self):
+        await self.ok("set_output", {"enabled": True})
+        await self.sim.do("charge on")
+        await self.sim.do("mute on")
+        self.assertIn("has not confirmed", json.dumps(await self.hub.call("stop_charge")))
+        self.assertIn("No charge was running", json.dumps(await self.hub.call("stop_charge")))
+        self.assertIn("has not confirmed", json.dumps(await self.hub.call("set_output", {"enabled": False})))
+        self.assertIn("has not confirmed", json.dumps(await self.hub.call("save_preset", {"n": 1, "voltage_v": 5, "current_a": 1, "ovp_v": 6, "ocp_a": 2})))
+        await self.hub.call("emergency_stop")
+        r = json.dumps(await self.hub.call("release_stop"))
+        self.assertIn("has not confirmed", r)
+        self.assertNotIn("stays off", r)
+        await self.sim.do("mute off")
+        await self.hub.call("emergency_stop")
+        self.assertIn("The output stays off", json.dumps(await self.hub.call("release_stop")))
+        self.assertIn("No STOP was active", json.dumps(await self.hub.call("release_stop")))
+
+    async def test_a_stop_drops_the_setting_on_its_way(self):
+        await self.sim.do("settle 1500")
+        waiting = await self.hub.send("set_protection", {"ovp_v": 20})
+        await asyncio.sleep(0.5)  # it is accepted, and on its way to the supply
+        await self.sim.do("stop")
+        r = await self.hub.answer(waiting)
+        self.assertFalse(r["ok"], r)
+        self.assertIn("STOP was pressed", json.dumps(r))
+
+    async def test_limits_stay_changed_when_a_setpoint_cannot_be_lowered(self):
+        await self.sim.do("fail")
+        self.assertEqual((await self.ok("set_limits", {"v_max": 10}))["v_max"], 10)
+
     async def test_limits(self):
         r = await self.ok("set_limits", {"v_max": 10})
         self.assertEqual((r["v_max"], r["setpoints_lowered"], r["hardware"]["v_max"]), (10, {"v_set": 10}, 60))
@@ -288,6 +353,10 @@ class RequestTest(DeviceTest):
         for action, args, op, want in cases:
             with self.subTest(action=action, args=args):
                 got = await self.ok(action, args)
+                if op in ("preset_put", "charge_stop", "run_stop"):  # these answer with the state after it
+                    self.assertIn("outputs", got)
+                    line = await self.sim.seen(f'got {{"op":"{op}"')
+                    got = json.loads(line.split("got ", 1)[1])
                 self.assertEqual(got["op"], op)
                 self.assertEqual({k: v for k, v in got.items() if k != "op" and v}, want)
         # Every action of the manifest is in the table above or has its own test.
@@ -350,6 +419,7 @@ class AwayTest(DeviceTest):
 
     async def test_the_output_goes_off_while_benchlink_is_away(self):
         self.assertIn("after 10 s", self.hub.hello["manifest"]["description"])
+        await self.ok("set_output", {"enabled": True})
         self.server.close()
         await self.hub.ws.close(1001, "going away")
         t0 = time.monotonic()

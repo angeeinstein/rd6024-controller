@@ -6,6 +6,7 @@
 #include "testing.h"
 
 using namespace rdc::bench;
+using rdc::Protection;
 
 namespace {
 
@@ -120,4 +121,93 @@ TEST(away_rule_switched_on_during_an_absence) {
   CHECK(!r.due(3600001, false));
   r.configure(3630000, true, 60);  // unchanged: the time goes on
   CHECK(r.due(3660000, false));
+}
+
+TEST(away_off_is_given_until_the_output_reads_off) {
+  using Act = AwayOff::Act;
+  AwayOff a;
+  a.configure(0, true, 60);
+  AwayOff::Supply on;
+  on.answers = on.settled = true;
+  CHECK(a.step(1000, true, on) == Act::none);
+  CHECK(a.step(60999, false, on) == Act::none);
+  CHECK(a.step(61000, false, on) == Act::switch_off);
+  AwayOff::Supply waiting = on;
+  waiting.settled = false;
+  CHECK(a.step(61500, false, waiting) == Act::none);
+  CHECK(a.step(70000, false, on) == Act::none);  // the write was lost
+  CHECK(a.step(71000, false, on) == Act::alarm);
+  CHECK(a.step(71500, false, on) == Act::switch_off);
+  CHECK(a.step(80000, false, on) == Act::none);
+  CHECK(a.step(81500, false, on) == Act::switch_off);  // again and again, but told only once
+  AwayOff::Supply off = on;
+  off.off = true;
+  CHECK(a.step(82000, false, off) == Act::confirmed);
+  CHECK(a.step(82500, false, off) == Act::none);
+  CHECK(a.step(99999999, false, on) == Act::none);  // switched on again by a person: it stays on
+}
+
+TEST(away_off_waits_for_a_supply_that_answers) {
+  using Act = AwayOff::Act;
+  AwayOff a;
+  a.configure(0, true, 10);
+  AwayOff::Supply gone;  // nothing is known: not taken as off
+  gone.off = true;
+  CHECK(a.step(10000, false, gone) == Act::none);
+  CHECK(a.step(20000, false, gone) == Act::alarm);
+  CHECK(a.step(30000, false, gone) == Act::none);
+  AwayOff::Supply on;
+  on.answers = on.settled = true;
+  CHECK(a.step(40000, false, on) == Act::switch_off);
+  on.off = true;
+  on.engine = true;  // a charge between two pulses, or one that is ending
+  CHECK(a.step(41000, false, on) == Act::none);
+  on.engine = false;
+  CHECK(a.step(42000, false, on) == Act::confirmed);
+}
+
+TEST(away_off_says_nothing_when_it_is_off_already) {
+  using Act = AwayOff::Act;
+  AwayOff a;
+  a.configure(0, true, 10);
+  AwayOff::Supply off;
+  off.answers = off.settled = off.off = true;
+  CHECK(a.step(10000, false, off) == Act::none);
+  off.off = false;
+  CHECK(a.step(30000, false, off) == Act::none);
+}
+
+TEST(away_off_starts_again_after_local_mode) {
+  using Act = AwayOff::Act;
+  AwayOff a;
+  a.configure(0, true, 10);
+  AwayOff::Supply s;
+  s.local = true;
+  CHECK(a.step(900000, false, s) == Act::none);
+  s.local = false;
+  s.answers = s.settled = true;
+  CHECK(a.step(901000, false, s) == Act::none);
+  CHECK(a.step(910000, false, s) == Act::switch_off);
+}
+
+TEST(a_trip_is_kept_until_it_is_reset) {
+  TripLatch t;
+  t.on_status(Protection::none, true);
+  CHECK(t.latched() == Protection::none);
+  t.on_status(Protection::ocp, false);
+  CHECK(t.latched() == Protection::ocp);
+  t.on_status(Protection::none, false);  // an "output off" made the supply forget it
+  t.on_status(std::nullopt, std::nullopt);
+  CHECK(t.latched() == Protection::ocp);
+  t.reset();
+  t.on_status(Protection::none, false);
+  CHECK(t.latched() == Protection::none);
+  t.on_status(Protection::ovp, false);
+  t.reset();
+  t.on_status(Protection::ovp, false);  // read before the reset arrived: not a new trip
+  CHECK(t.latched() == Protection::none);
+  t.on_status(Protection::none, false);
+  t.on_status(Protection::ovp, false);
+  t.on_status(Protection::none, true);  // a person switched it on again
+  CHECK(t.latched() == Protection::none);
 }

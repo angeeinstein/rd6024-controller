@@ -90,6 +90,10 @@ struct Answer {
 struct View {
   mqtt::State state;
   std::optional<float> v_bat;
+  std::optional<float> ovp, ocp;      // in force
+  // A tripped protection that nobody has reset yet: the supply itself forgets it at the next "output
+  // off" (rdc::bench::TripLatch).
+  Protection trip = Protection::none;
   bool charge_active = false;
   std::optional<float> soc;           // 0..1, of the running charge
   bool run_active = false;
@@ -116,9 +120,12 @@ class Backend {
   // Takes the work; its answer comes through BenchDevice::done(ticket). False: another one is still
   // running, or no memory.
   virtual bool start(uint32_t ticket, Request&& r) = 0;
-  // Every accepted setting has reached the supply and was read back.
-  virtual bool settled() = 0;
-  virtual uint32_t write_failures() = 0;    // settings the supply did not take, since the start
+  // Every accepted setting has reached the supply and the state was read after it; with `presets`, the
+  // presets and the OVP and OCP in force too.
+  virtual bool settled(bool presets) = 0;
+  // Settings that did not reach the supply since the start: it did not take them, or a STOP or Local
+  // mode dropped them on the way.
+  virtual uint32_t write_failures() = 0;
   virtual bool update_check_done() = 0;
 };
 
@@ -158,6 +165,7 @@ class BenchDevice {
     uint32_t failures = 0;
     std::string text;                      // a sentence to go with the answer
     std::optional<float> v_set, i_set;     // before new limits: which setpoints were lowered
+    std::optional<bool> on;                // what set_output was asked for
     Reply reply;
   };
 
@@ -175,11 +183,13 @@ class BenchDevice {
 
   void refresh(bool now);
   void run(Reply& r, Request&& q);
-  void wait_settled(Reply& r, Op op, uint32_t failures, std::string text = "");
+  void wait_settled(Reply& r, Op op, uint32_t failures, std::string text = "", std::optional<bool> on = {});
   void respond(Op op, Reply& r, Answer& a);
   void finish_settled(Open& o, bool in_time);
   Open* open_slot();
   bool blocked(Reply& r, bool switches_on);
+  void stop_running(Reply& r, Op op);
+  void answer_limits(Reply& r, const Open& o);
   std::string for_how_long(int64_t since_ms) const;
   void status_json(JsonObject o) const;
   void channel(const char* name, const char* unit, const char* label, std::function<double(const View&)> get);

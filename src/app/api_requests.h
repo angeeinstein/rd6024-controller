@@ -14,8 +14,9 @@
 #include "psu_service.h"
 
 // POST /api/charge/check and /start: waits up to 2 s for a fresh reading of the battery. Never writes
-// or reads the flash: a stack in PSRAM is fine.
-int charge_request(const cJSON *body, bool start, cJSON **out, char *err, size_t err_len);
+// or reads the flash: a stack in PSRAM is fine, and it needs 9 KB. `generation`: psu_run_generation()
+// when the request came in, so a stop from then on cancels the start.
+int charge_request(const cJSON *body, uint32_t generation, bool start, cJSON **out, char *err, size_t err_len);
 
 // GET /api/charge/profiles in short: id, name, family, chemistry, method and the voltages per cell.
 int charge_profiles_brief(cJSON **out, char *err, size_t err_len);

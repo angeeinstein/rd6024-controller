@@ -18,6 +18,13 @@ section becomes the release notes. Changes that are not part of the firmware wai
 - When the Benchlink connection is lost, the output goes on by default. It can be switched off after a
   time of your choice instead.
 
+### Fixed
+- Starting or checking a charge could crash the controller: the task that does it had less memory for its
+  stack (6 KB) than the check of the profile needs (8.4 KB). The supply's own task got a reserve as well.
+- A charge no longer starts when STOP, the charge's *Stop* or "output off" came in during the up to 2 s in
+  which the start waits for a fresh reading, also when that STOP has been released again.
+- Two updates or update checks asked for at the same moment can no longer run into each other.
+
 ## [0.1.6] - 2026-12-22
 
 ### Added

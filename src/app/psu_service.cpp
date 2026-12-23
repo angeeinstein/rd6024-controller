@@ -34,6 +34,7 @@
 #include "auto_store.h"
 #include "automation_session.h"
 #include "battery_model.h"
+#include "bench_rules.h"
 #include "cJSON.h"
 #include "charge_link.h"
 #include "charge_profile.h"
@@ -97,9 +98,10 @@ constexpr int64_t kSimLatencyUs = 40000; // the stock firmware answers after ~40
 // away from the Wi-Fi/LWIP tasks on core 0, so bus timing does not depend on network load.
 // Stack in internal RAM: PSRAM would be allowed (the task never writes flash), but this is the
 // timing-critical bus owner, and internal RAM is faster and is not stalled by PSRAM cache misses.
-// 8 KB: the charge engine's resume() needs about 2.5 KB of stack on top of the bus loop.
+// 10 KB: the deepest path, a charge that resumes after a restart, needs 7.7 KB without counting an
+// interrupt's frame (measured in the built image).
 constexpr UBaseType_t kTaskPriority = 10;
-constexpr uint32_t kTaskStack = 8192;
+constexpr uint32_t kTaskStack = 10240;
 constexpr BaseType_t kTaskCore = 1;
 constexpr int64_t kRateWindowMs = 3000; // the readings per second are counted over this
 constexpr int64_t kIdleWaitMaxMs = 200; // wake at least this often (link supervision)
@@ -349,6 +351,8 @@ struct Service {
     // When the last write transaction ended (-1: none since boot): *OPC? waits for a status read
     // sent after it.
     int64_t last_write_end_ms = -1;
+    int64_t presets_write_end_ms = -1; // the last one that changed a preset, or OVP/OCP (M0)
+    rdc::bench::TripLatch trip;        // a tripped protection nobody has reset yet
     // A forwarded read (psu_service_ext_read_start): one at a time, run by the psu task.
     uint8_t xr_state = 0; // XrState
     uint16_t xr_start = 0;
@@ -1244,6 +1248,7 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
     }
 
     // Protection trips.
+    s.trip.on_status(st.protection, st.output);
     if (st.protection && *st.protection != rdc::Protection::none &&
         (!prev.protection || *prev.protection == rdc::Protection::none)) {
         char text[120];
@@ -1495,6 +1500,11 @@ void psu_task(void *arg) {
         }
         if (tx.kind == PollKind::write || tx.kind == PollKind::stop) {
             s.last_write_end_ms = now;
+            // M0 holds the OVP and OCP in force; a recall changes them as well.
+            if (tx.start + tx.count > rdc::reg::kPresetsFirst ||
+                (tx.start <= rdc::reg::kPreset && tx.start + tx.count > rdc::reg::kPreset)) {
+                s.presets_write_end_ms = now;
+            }
         }
         bool status_read = false;
         if (tx.kind == PollKind::read && r.ok()) {
@@ -1581,6 +1591,9 @@ void psu_task(void *arg) {
             const size_t n = s.sched.take_dropped_tags(dropped, sizeof(dropped) / sizeof(dropped[0]));
             for (size_t k = 0; k < n; k++) {
                 count_tag_failure_locked(dropped[k]);
+            }
+            if (n > 0) {
+                g_write_failures.fetch_add(1);
             }
         }
         s.stats = master->stats();
@@ -2297,7 +2310,7 @@ void run_poll_locked(int64_t now, bool status_read) {
                                             : auto_store_erase_auto_off();
         x.ao_in_flight = true;
     }
-    // The psu task's stack (8 KB, internal RAM): its deepest paths are a run's ticks and a charge's
+    // The psu task's stack (10 KB, internal RAM): its deepest paths are a run's ticks and a charge's
     // resume. Logged once, after a run has ticked for a while.
     if (!x.stack_logged && x.session.running() && x.session.status().elapsed_ms >= kStackLogAfterMs) {
         x.stack_logged = true;
@@ -3709,6 +3722,7 @@ int psu_service_protection_reset(psu_source_t src, char *err, size_t err_len) {
     const uint16_t off = 0;
     const int status = queue_locked(rdc::reg::kOutput, &off, 1, err, err_len);
     if (status == 200) {
+        s.trip.reset();
         add_event_locked(rdc::EventLevel::info, "protection_reset", "Protection reset: the output is off.");
     }
     return status;
@@ -3772,6 +3786,7 @@ int psu_service_protection_set(psu_source_t src, const char *body, char *err, si
         rdc::format_number(*ocp, b, sizeof(b));
         snprintf(text, sizeof(text), "Protection set: OCP %s A.", b);
     }
+    s.sched.refresh(GroupId::presets); // OVP and OCP are read with them
     add_event_locked(rdc::EventLevel::info, "protection_changed", text);
     return 200;
 }
@@ -4793,6 +4808,22 @@ bool psu_service_writes_settled(void) {
            s.group_read_ms[static_cast<size_t>(GroupId::status)] >= s.last_write_end_ms;
 }
 
+// The presets (and the OVP and OCP in force, M0) were read after the last write that changed them.
+static bool presets_settled_locked() {
+    const Service &s = *g_svc;
+    return s.presets_unconfirmed == 0 && s.sched.pending_writes() == 0 && !s.sched.write_in_flight() &&
+           (s.presets_write_end_ms < 0 ||
+            s.group_read_ms[static_cast<size_t>(GroupId::presets)] >= s.presets_write_end_ms);
+}
+
+bool psu_service_presets_settled(void) {
+    if (g_svc == nullptr) {
+        return true;
+    }
+    Lock lock;
+    return presets_settled_locked();
+}
+
 uint32_t psu_service_write_failures(void) {
     return g_write_failures.load();
 }
@@ -5068,6 +5099,12 @@ int psu_charge_check(const ChargeRequest &req, bool start, cJSON **out, char *er
     if (!charge_ready_locked(err, err_len, true)) {
         return 409;
     }
+    // As for a run: STOP, the charge's stop or "output off" during the wait above cancels the start,
+    // also when the STOP has been released again.
+    if (start && g_run_gen.load() != req.generation) {
+        snprintf(err, err_len, "Stopped before it started.");
+        return 409;
+    }
     rdc::ChargeSession &x = s.chg->session;
     const int64_t now = now_ms();
     const rdc::LinkSnapshot snap = snapshot_locked(now);
@@ -5163,6 +5200,7 @@ cJSON *psu_charge_get(void) {
 }
 
 cJSON *psu_charge_stop(psu_source_t src) {
+    g_run_gen.fetch_add(1); // also a start that is still waiting for its reading
     if (g_svc != nullptr) {
         Lock lock;
         Service &s = *g_svc;
@@ -5757,6 +5795,9 @@ void psu_service_mqtt_view(PsuMqttView &out) {
     out.v_step = 0.01f;
     out.i_step = 0.001f;
     out.v_bat.reset();
+    out.ovp.reset();
+    out.ocp.reset();
+    out.trip = rdc::Protection::none;
     out.run_max_ms = 0;
     out.ratings_known = false;
     if (g_svc == nullptr) {
@@ -5781,10 +5822,17 @@ void psu_service_mqtt_view(PsuMqttView &out) {
             out.ratings_known = true;
             out.v_max = s.model->v_max;
             out.i_max = s.model->i_max;
-            out.ovp_max = s.model->v_max * kOvpCeilingFactor;
-            out.ocp_max = s.model->i_max * kOcpCeilingFactor;
+            // 24 A * 1.05 is 25.199999 as a float: the nearest 25.2, or the highest value is refused.
+            out.ovp_max = std::round(s.model->v_max * kOvpCeilingFactor * 1000.0f) / 1000.0f;
+            out.ocp_max = std::round(s.model->i_max * kOcpCeilingFactor * 1000.0f) / 1000.0f;
         }
         out.v_bat = s.state.v_battery;
+        out.trip = s.trip.latched();
+        const std::optional<rdc::PresetValue> &m0 = s.state.presets[0];
+        if (m0 && presets_settled_locked()) {
+            out.ovp = m0->ovp;
+            out.ocp = m0->ocp;
+        }
         if (s.state.firmware_raw) {
             rdc::format_firmware(*s.state.firmware_raw, out.supply_fw, sizeof(out.supply_fw));
         }

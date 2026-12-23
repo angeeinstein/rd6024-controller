@@ -23,6 +23,7 @@
 #include "http_util.h"
 #include "mem.h"
 #include "psu_charge.h"
+#include "psu_run.h"
 #include "psu_service.h"
 #include "recorder.h"
 #include "timeutil.h"
@@ -448,7 +449,8 @@ struct ChargeJob {
 };
 
 constexpr size_t kJobQueue = 2;
-constexpr uint32_t kWorkerStack = 6144;
+// A start needs 8.4 KB (measured in the built image: the pre-check of the profile is the deepest path).
+constexpr uint32_t kWorkerStack = 14336;
 QueueHandle_t g_jobs = nullptr;
 
 void finish_job(ChargeJob *j, int status, cJSON *out, const char *err) {
@@ -499,6 +501,7 @@ bool worker_ready() {
 }
 
 esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
+    const uint32_t generation = psu_run_generation();
     cJSON *body = http_read_json(req, HTTP_BODY_MAX);
     if (body == nullptr) {
         return ESP_FAIL; // answered (Connection: close): the rest of the body is not read
@@ -509,6 +512,7 @@ esp_err_t charge_check_or_start(httpd_req_t *req, bool start) {
         cJSON_Delete(body);
         return http_send_error(req, 500, "Out of memory.");
     }
+    r->generation = generation;
     char err[kErrLen] = "";
     RecordRequest record;
     const int st = parse_body(body, r.get(), &record, err, sizeof(err));
@@ -556,7 +560,7 @@ esp_err_t handler_charge_stop(httpd_req_t *req) {
 
 } // namespace
 
-int charge_request(const cJSON *body, bool start, cJSON **out, char *err, size_t err_len) {
+int charge_request(const cJSON *body, uint32_t generation, bool start, cJSON **out, char *err, size_t err_len) {
     *out = nullptr;
     ext_ptr<ChargeRequest> r = ext_new<ChargeRequest>();
     if (!r) {
@@ -564,6 +568,7 @@ int charge_request(const cJSON *body, bool start, cJSON **out, char *err, size_t
         return 500;
     }
     RecordRequest record;
+    r->generation = generation;
     const int st = parse_body(body, r.get(), &record, err, err_len);
     return st == 200 ? check_or_start(*r, record, start, out, err, err_len) : st;
 }
