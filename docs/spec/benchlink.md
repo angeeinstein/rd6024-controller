@@ -1,10 +1,11 @@
 # Benchlink: design and suggested changes
 
-**Status: draft for review with the owner. Nothing here is built yet.**
+**Status: agreed with the owner (2026-12-23), nothing here is built yet.**
 
 Part A is what this controller will offer to Benchlink. Part B lists what should change in
-Benchlink itself. The owner decides which of those changes are made; the agreed ones are handed over
-as a pull request, and the Claude Code session that works on Benchlink builds them. Nothing in the
+Benchlink itself. All of them are handed over, in order of priority, as
+[angeeinstein/benchlink#85](https://github.com/angeeinstein/benchlink/issues/85), and the Claude
+Code session that works on Benchlink builds them. The issue is what counts from now on. Nothing in the
 Benchlink repository is changed from here (D4).
 
 It was written from Benchlink's code at commit `cf12c4b` (2026-12-22): the protocol, the ESP32
@@ -204,10 +205,10 @@ the controller reconnects, which works, but shows it offline for a moment.
   Most trips are a wrong setting or a short touch, and nobody should have to walk to the device for
   that.
 - **The output goes on when Benchlink is gone**, with the setting to switch it off after a time.
+- **All of B1 to B20 are wanted**, the most important first (2026-12-23).
 
 ## Open
 
-- **Which of B1 to B20?** Recommended: all but B16 to B18, which can come later.
 - Is anything missing in the table, or in the wrong column?
 
 ## How it will be tested
