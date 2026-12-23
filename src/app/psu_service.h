@@ -32,7 +32,7 @@ extern "C" {
 typedef enum {
     PSU_SRC_WEB = 0,   // web UI / REST / WebSocket
     PSU_SRC_BUTTON,    // the physical STOP button(s)
-    PSU_SRC_BENCHLINK, // benchlink hub (phase 3)
+    PSU_SRC_BENCHLINK, // the Benchlink hub (benchlink_service.cpp)
     PSU_SRC_SYSTEM,    // the firmware itself (watchdogs, boot)
     PSU_SRC_REMOTE,    // an instrument interface (SCPI, Modbus TCP, the RTU bridge): named by
                        // psu_service_remote_name() right before the call ("SCPI 192.168.1.20")
@@ -228,6 +228,11 @@ void psu_service_set_remote_clients(int n);
 // For "mqtt": {"enabled", "connected"} in <state> and /api/status (the status bar). Set by the MQTT
 // task when either changes; the ws push then sends the new state.
 void psu_service_set_mqtt(bool enabled, bool connected);
+
+// --- Benchlink (docs/spec/benchlink.md) ---------------------------------------------------------------
+
+// The same for "benchlink": {"enabled", "connected"}. Set by the Benchlink task.
+void psu_service_set_benchlink(bool enabled, bool connected);
 
 // --- configuration backup (GET/PUT /api/config, "psu" part) --------------------------------------
 

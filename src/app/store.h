@@ -39,6 +39,8 @@
 // | notify    | ntfy_token   | str, at most 128 bytes | the ntfy access token (secret) | no token | next |
 // | notify    | wh_secret    | str, at most 128 bytes | the webhook's signing secret (secret) | not signed | next |
 // | notify    | events       | str, notify::Filter::to_text: "+write_failed,-stop", at most 64 entries | the owner's per-event choices (overrides of the defaults) | the defaults | next |
+// | bench     | cfg          | blob: CfgBlob v1 (benchlink_service.cpp), 288 bytes: version, size, CRC-32, then Benchlink on (0/1), 3 reserved bytes, the seconds without Benchlink after which the output goes off (u32, 0 = never), the hub's address (204 bytes), the device ID (68) | the connection to Benchlink (docs/spec/benchlink.md) | Benchlink off | 0.1.7 |
+// | bench     | key          | str, at most 128 bytes | the device key (secret: never sent by the API or the backup) | no key | 0.1.7 |
 // | ota       | prerelease   | u8 (0/1)             | updates also take GitHub pre-releases        | 0 (full releases only)| 0.1.2 |
 // | limits    | v_max_mv     | (retired, never reuse) was u32 mV; too coarse                          | -                     | -     |
 // | limits    | i_max_ma     | (retired, never reuse) was u32 mA; too coarse for 0.1 mA models        | -                     | -     |
@@ -66,7 +68,8 @@
 // "mqtt/*" and "notify/*" are written by PUT /api/mqtt and PUT /api/notify (httpd task): the
 // secrets first, then the settings blob. A blob of another version or size, or with a wrong CRC,
 // leaves MQTT or the notification channels off.
-// Namespaces reserved for later: "bench".
+// "bench/*" is written by PUT /api/benchlink (httpd task): the key first, then the settings blob. A
+// blob of another version or size, or with a wrong CRC, leaves Benchlink off.
 
 #include <stdbool.h>
 #include <stddef.h>

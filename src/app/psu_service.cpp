@@ -435,6 +435,8 @@ std::atomic<uint32_t> g_write_failures{0};
 std::atomic<int> g_remote_clients{0};
 // state.mqtt: bit 0 enabled, bit 1 connected (psu_service_set_mqtt).
 std::atomic<uint8_t> g_mqtt_bits{0};
+// state.benchlink: the same bits (psu_service_set_benchlink).
+std::atomic<uint8_t> g_bench_bits{0};
 // The writer of the current PSU_SRC_REMOTE call: its writes carry this tag in the scheduler, so a
 // failure is reported to that client alone. Only for calls from that task (under g_mtx).
 uint32_t g_writer_tag = 0;
@@ -479,7 +481,7 @@ const char *source_phrase(int src) {
     switch (src) {
         case PSU_SRC_REMOTE: return g_remote_name;
         case PSU_SRC_BUTTON: return "the button";
-        case PSU_SRC_BENCHLINK: return "benchlink";
+        case PSU_SRC_BENCHLINK: return "Benchlink";
         case PSU_SRC_SYSTEM: return "the controller";
         case PSU_SRC_MQTT: return "MQTT";
         default: return "the web interface";
@@ -2761,6 +2763,10 @@ void status_members(cJSON *o, const Snap &s) {
     cJSON *mqtt = cJSON_AddObjectToObject(o, "mqtt");
     cJSON_AddBoolToObject(mqtt, "enabled", (mq & 1) != 0);
     cJSON_AddBoolToObject(mqtt, "connected", (mq & 2) != 0);
+    const uint8_t bl = g_bench_bits.load();
+    cJSON *bench = cJSON_AddObjectToObject(o, "benchlink");
+    cJSON_AddBoolToObject(bench, "enabled", (bl & 1) != 0);
+    cJSON_AddBoolToObject(bench, "connected", (bl & 2) != 0);
     if (s.rec.active) {
         cJSON *r = cJSON_AddObjectToObject(o, "recording");
         cJSON_AddStringToObject(r, "id", s.rec.id);
@@ -4863,13 +4869,21 @@ void psu_service_set_remote_clients(int n) {
     g_svc->state_seq++; // the ws push sends the new state
 }
 
-void psu_service_set_mqtt(bool enabled, bool connected) {
+static void set_connection_bits(std::atomic<uint8_t> &to, bool enabled, bool connected) {
     const uint8_t bits = static_cast<uint8_t>((enabled ? 1 : 0) | (connected ? 2 : 0));
-    if (g_mqtt_bits.exchange(bits) == bits || g_svc == nullptr) {
+    if (to.exchange(bits) == bits || g_svc == nullptr) {
         return;
     }
     Lock lock;
     g_svc->state_seq++; // the ws push sends the new state
+}
+
+void psu_service_set_mqtt(bool enabled, bool connected) {
+    set_connection_bits(g_mqtt_bits, enabled, connected);
+}
+
+void psu_service_set_benchlink(bool enabled, bool connected) {
+    set_connection_bits(g_bench_bits, enabled, connected);
 }
 
 void psu_service_event(psu_event_level_t level, const char *name, const char *text) {
@@ -5742,6 +5756,9 @@ void psu_service_mqtt_view(PsuMqttView &out) {
     out.supply_fw[0] = '\0';
     out.v_step = 0.01f;
     out.i_step = 0.001f;
+    out.v_bat.reset();
+    out.run_max_ms = 0;
+    out.ratings_known = false;
     if (g_svc == nullptr) {
         out.state.stop_latched = g_stop_req.load();
         return;
@@ -5761,7 +5778,13 @@ void psu_service_mqtt_view(PsuMqttView &out) {
             snprintf(out.model, sizeof(out.model), "%s", s.model->name);
             out.v_step = v_step_locked();
             out.i_step = i_step_locked();
+            out.ratings_known = true;
+            out.v_max = s.model->v_max;
+            out.i_max = s.model->i_max;
+            out.ovp_max = s.model->v_max * kOvpCeilingFactor;
+            out.ocp_max = s.model->i_max * kOcpCeilingFactor;
         }
+        out.v_bat = s.state.v_battery;
         if (s.state.firmware_raw) {
             rdc::format_firmware(*s.state.firmware_raw, out.supply_fw, sizeof(out.supply_fw));
         }
@@ -5824,6 +5847,7 @@ void psu_service_mqtt_view(PsuMqttView &out) {
         r.present = true;
         r.active = !ended;
         r.id = rv->id;
+        out.run_max_ms = rv->max_duration_ms;
         r.kind = power ? "power" : "program";
         r.name = out.run_name;
         r.outcome = run_outcome_key(*rv);

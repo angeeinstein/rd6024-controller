@@ -111,6 +111,11 @@ constexpr KnownEvent kEvents[] = {
     {"mqtt_command_refused", W, false, "MQTT command refused", nullptr},
     {"mqtt_retained", W, false, "Retained MQTT command", nullptr},
     {"mqtt_subscribe_failed", W, false, "MQTT commands not subscribed", nullptr},
+    {"benchlink_connected", I, false, "Benchlink connected", nullptr},
+    {"benchlink_disconnected", W, false, "Benchlink connection lost", nullptr},
+    {"benchlink_failed", W, false, "Benchlink not reachable", nullptr},
+    {"benchlink_changed", I, false, "Benchlink settings changed", nullptr},
+    {"benchlink_lost_off", W, true, "Output off: Benchlink away", nullptr},
     {"notify_changed", I, false, "Notification settings changed", nullptr},
 };
 

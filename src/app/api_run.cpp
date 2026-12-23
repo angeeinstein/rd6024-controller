@@ -11,6 +11,7 @@
 #include <optional>
 
 #include "api.h"
+#include "api_requests.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -411,6 +412,24 @@ int parse_run_request(const cJSON *o, RunRequest *r, bool start, char *err, size
     return parse_power(power, r, err, len);
 }
 
+// The whole body: the run and what to record (nothing unless asked, recording.md).
+int parse_body(const cJSON *body, RunRequest *r, RecordRequest *record, bool start, char *err, size_t len) {
+    const int st = parse_run_request(body, r, start, err, len);
+    if (st != 200) {
+        return st;
+    }
+    return recorder_parse_request(cJSON_GetObjectItemCaseSensitive(body, "record"), RecordRequest(), record, err, len);
+}
+
+int check_or_start(RunRequest &r, const RecordRequest &record, bool start, cJSON **out, char *err, size_t len) {
+    const uint32_t seq = recorder_session_seq(2);
+    const uint32_t events_from = recorder_events_mark(); // a later bump is this run's end
+    const int st = psu_run_check(r, start, out, err, len);
+    const char *src = r.power ? r.regulator.name : r.program.name;
+    recorder_annotate(*out, start, st, record, rdc::rec::Source::run, src[0] ? src : "Constant power", seq, events_from);
+    return st;
+}
+
 // Check and start wait up to 2 s for a fresh reading. That wait runs on a worker of its own, not on
 // the (single) httpd task: STOP over REST and the WebSocket stays served meanwhile. The request is
 // parsed here first (a saved program is read from the flash on the httpd task, whose stack is in
@@ -452,11 +471,7 @@ void run_worker(void *arg) {
         }
         char err[kErrLen] = "";
         cJSON *out = nullptr;
-        const uint32_t seq = recorder_session_seq(2);
-        const uint32_t events_from = recorder_events_mark(); // a later bump is this run's end
-        const int st = psu_run_check(*j->r, j->start, &out, err, sizeof(err));
-        const char *src = j->r->power ? j->r->regulator.name : j->r->program.name;
-        recorder_annotate(out, j->start, st, j->record, rdc::rec::Source::run, src[0] ? src : "Constant power", seq, events_from);
+        const int st = check_or_start(*j->r, j->record, j->start, &out, err, sizeof(err));
         finish_job(j, st, out, err);
     }
 }
@@ -494,12 +509,8 @@ esp_err_t run_check_or_start(httpd_req_t *req, bool start) {
     }
     r->generation = generation;
     char err[kErrLen] = "";
-    int st = parse_run_request(body, r.get(), start, err, sizeof(err));
-    RecordRequest record; // runs record nothing unless asked (recording.md)
-    if (st == 200) {
-        st = recorder_parse_request(cJSON_GetObjectItemCaseSensitive(body, "record"), RecordRequest(), &record, err,
-                                    sizeof(err));
-    }
+    RecordRequest record;
+    const int st = parse_body(body, r.get(), &record, start, err, sizeof(err));
     cJSON_Delete(body);
     if (st != 200) {
         return http_send_error(req, st, err);
@@ -569,13 +580,13 @@ int format_row(const rdc::ResultRow &r, bool json, char *buf, size_t len) {
 // Rows go out in chunks of about 2 KB, not one per row (257 rows would be 257 TCP sends).
 class RowBatch {
  public:
-    explicit RowBatch(httpd_req_t *req) : req_(req) {}
+    RowBatch(psu_write_fn write, void *ctx) : write_(write), ctx_(ctx) {}
     bool add(const char *data, size_t len) {
         if (len_ + len > sizeof(buf_) && !flush()) {
             return false;
         }
         if (len > sizeof(buf_)) {
-            return httpd_resp_send_chunk(req_, data, static_cast<ssize_t>(len)) == ESP_OK;
+            return write_(ctx_, data, len) == 0;
         }
         memcpy(buf_ + len_, data, len);
         len_ += len;
@@ -585,39 +596,33 @@ class RowBatch {
         if (len_ == 0) {
             return true;
         }
-        const bool ok = httpd_resp_send_chunk(req_, buf_, static_cast<ssize_t>(len_)) == ESP_OK;
+        const bool ok = write_(ctx_, buf_, len_) == 0;
         len_ = 0;
         return ok;
     }
 
  private:
-    httpd_req_t *req_;
+    psu_write_fn write_;
+    void *ctx_;
     char buf_[2048];
     size_t len_ = 0;
 };
 
-ext_ptr<RunResults> load_results(httpd_req_t *req) {
-    ext_ptr<RunResults> res = ext_new<RunResults>(); // the table is ~10 KB: PSRAM
+int load_results(ext_ptr<RunResults> &res, char *err, size_t len) {
+    res = ext_new<RunResults>(); // the table is ~10 KB: PSRAM
     if (!res) {
-        http_send_error(req, 500, "Out of memory.");
-        return res;
+        snprintf(err, len, "Out of memory.");
+        return 500;
     }
-    char err[kErrLen] = "";
-    const int st = psu_run_results(res.get(), err, sizeof(err));
-    if (st != 200) {
-        http_send_error(req, st, err);
-        res.reset();
-    }
-    return res;
+    return psu_run_results(res.get(), err, len);
 }
 
-esp_err_t handler_results(httpd_req_t *req) {
-    ext_ptr<RunResults> res = load_results(req);
-    if (!res) {
-        return ESP_OK;
+int write_results(psu_write_fn write, void *ctx, char *err, size_t err_len) {
+    ext_ptr<RunResults> res;
+    const int st = load_results(res, err, err_len);
+    if (st != 200) {
+        return st;
     }
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     cJSON *head = cJSON_CreateObject();
     cJSON *cols = cJSON_AddArrayToObject(head, "columns");
     for (const char *c : kColumns) {
@@ -635,14 +640,14 @@ esp_err_t handler_results(httpd_req_t *req) {
     char *text = cJSON_PrintUnformatted(head);
     cJSON_Delete(head);
     if (text == nullptr) {
-        return http_send_error(req, 500, "Out of memory.");
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
     }
     // {"columns":[...],"run":{...},"rows":[...]}: the head without its closing brace, then the rows.
     const size_t n = strlen(text);
-    bool ok = httpd_resp_send_chunk(req, text, static_cast<ssize_t>(n - 1)) == ESP_OK &&
-              httpd_resp_send_chunk(req, ",\"rows\":[", HTTPD_RESP_USE_STRLEN) == ESP_OK;
+    RowBatch b(write, ctx);
+    bool ok = b.add(text, n - 1) && b.add(",\"rows\":[", 9);
     cJSON_free(text);
-    RowBatch b(req);
     for (size_t k = 0; ok && k < res->table.count; k++) {
         if (k > 0) {
             ok = b.add(",", 1);
@@ -651,10 +656,18 @@ esp_err_t handler_results(httpd_req_t *req) {
         const int len = format_row(res->table.rows[k], true, line, sizeof(line));
         ok = ok && len > 0 && b.add(line, static_cast<size_t>(len));
     }
-    if (!ok || !b.add("]}", 2) || !b.flush()) {
-        return ESP_FAIL;
+    return ok && b.add("]}", 2) && b.flush() ? 200 : -1;
+}
+
+esp_err_t handler_results(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    char err[kErrLen] = "";
+    const int st = write_results(http_chunk_writer, req, err, sizeof(err));
+    if (st == 200) {
+        return httpd_resp_send_chunk(req, nullptr, 0);
     }
-    return httpd_resp_send_chunk(req, nullptr, 0);
+    return st < 0 ? ESP_FAIL : http_send_error(req, st, err); // refused before the first byte
 }
 
 // "<name>_<YYYY-MM-DD_HHMMSS>.csv" (UTC), or "run_<t_ms>.csv" without a clock. The name keeps
@@ -689,9 +702,11 @@ void csv_filename(const RunResults &r, char *out, size_t len) {
 }
 
 esp_err_t handler_results_csv(httpd_req_t *req) {
-    ext_ptr<RunResults> res = load_results(req);
-    if (!res) {
-        return ESP_OK;
+    ext_ptr<RunResults> res;
+    char err[kErrLen] = "";
+    const int st = load_results(res, err, sizeof(err));
+    if (st != 200) {
+        return http_send_error(req, st, err);
     }
     char file[80], disp[120];
     csv_filename(*res, file, sizeof(file));
@@ -699,7 +714,7 @@ esp_err_t handler_results_csv(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/csv; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "Content-Disposition", disp); // the buffer lives until the answer is sent
-    RowBatch b(req);
+    RowBatch b(http_chunk_writer, req);
     bool ok = b.add(kCsvHeader, strlen(kCsvHeader));
     for (size_t k = 0; ok && k < res->table.count; k++) {
         char line[200];
@@ -735,6 +750,23 @@ esp_err_t handler_auto_off_delete(httpd_req_t *req) {
 }
 
 } // namespace
+
+int run_request(const cJSON *body, uint32_t generation, bool start, cJSON **out, char *err, size_t err_len) {
+    *out = nullptr;
+    ext_ptr<RunRequest> r = ext_new<RunRequest>();
+    if (!r) {
+        snprintf(err, err_len, "Out of memory.");
+        return 500;
+    }
+    r->generation = generation;
+    RecordRequest record;
+    const int st = parse_body(body, r.get(), &record, start, err, err_len);
+    return st == 200 ? check_or_start(*r, record, start, out, err, err_len) : st;
+}
+
+int run_results_write(psu_write_fn write, void *ctx, char *err, size_t err_len) {
+    return write_results(write, ctx, err, err_len);
+}
 
 // Every field named: C++ warns about members left out of a designated initializer.
 #define ROUTE(u, m, h)                                                                                       \

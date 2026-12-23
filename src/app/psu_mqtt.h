@@ -1,6 +1,6 @@
 #pragma once
 
-// The supply as typed values for MQTT (C++ only; docs/spec/mqtt-notify.md): what the core's
+// The supply as typed values for MQTT and Benchlink (C++ only; docs/spec/mqtt-notify.md): what the core's
 // payload builders (core/mqtt_payloads.h) and Home Assistant discovery (core/ha_discovery.h) need,
 // copied from the psu service in one go.
 //
@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "mqtt_payloads.h"
 
@@ -25,6 +26,12 @@ struct PsuMqttView {
     char supply_fw[12] = ""; // the supply's firmware ("1.36"); "" while not known
     float v_step = 0.01f;    // the supply's steps (1 / divisor)
     float i_step = 0.001f;
+    // For Benchlink: the battery terminal, the longest time the running program may take (0: no end),
+    // and the supply's ratings (valid once the model is known).
+    std::optional<float> v_bat;
+    int64_t run_max_ms = 0;
+    bool ratings_known = false;
+    float v_max = 0, i_max = 0, ovp_max = 0, ocp_max = 0;
 
     // Storage the summaries point into.
     char chg_battery[128] = "";

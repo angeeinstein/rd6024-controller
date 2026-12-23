@@ -7,6 +7,7 @@
 
 #include "admin.h"
 #include "api.h"
+#include "benchlink_service.h"
 #include "device_id.h"
 #include "esp_app_desc.h"
 #include "esp_chip_info.h"
@@ -216,12 +217,14 @@ static esp_err_t handler_config_get(httpd_req_t *req) {
         cJSON_AddNullToObject(o, "psu");
     }
     // Not in the backup: "Offer pre-releases". A restore must not switch it on.
-    // The instrument interfaces, MQTT and the notifications, as their PUTs take them. No secrets:
-    // the MQTT password and certificate, the ntfy token and the webhook secret are not in a backup.
+    // The instrument interfaces, MQTT, the notifications and Benchlink, as their PUTs take them. No secrets:
+    // the MQTT password and certificate, the ntfy token, the webhook secret and the Benchlink device
+    // key are not in a backup.
     // The ntfy topic and the webhook address only in a backup taken with admin.
-    cJSON *parts[3] = {instruments_backup_json(), mqtt_backup_json(), notifier_backup_json(admin_check(req))};
-    const char *keys[3] = {"interfaces", "mqtt", "notify"};
-    for (size_t k = 0; k < 3; k++) {
+    cJSON *parts[4] = {instruments_backup_json(), mqtt_backup_json(), notifier_backup_json(admin_check(req)),
+                       benchlink_backup_json()};
+    const char *keys[4] = {"interfaces", "mqtt", "notify", "benchlink"};
+    for (size_t k = 0; k < 4; k++) {
         if (parts[k] != NULL) {
             cJSON_AddItemToObject(o, keys[k], parts[k]);
         } else {
@@ -261,7 +264,8 @@ static esp_err_t handler_config_put(httpd_req_t *req) {
     const struct {
         const char *key;
         int (*fn)(const cJSON *, char *, size_t);
-    } parts[] = {{"interfaces", instruments_put}, {"mqtt", mqtt_put}, {"notify", notifier_put}};
+    } parts[] = {{"interfaces", instruments_put}, {"mqtt", mqtt_put}, {"notify", notifier_put},
+                 {"benchlink", benchlink_restore}};
     for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]) && status == 200; k++) {
         const cJSON *p = cJSON_GetObjectItemCaseSensitive(o, parts[k].key);
         if (cJSON_IsObject(p)) {
