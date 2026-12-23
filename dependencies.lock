@@ -1,4 +1,17 @@
 dependencies:
+  bblanchon/arduinojson:
+    component_hash: 5e6aff2bc5bc988b36c8e90c01e637495ee895ad3af93911860c21ec6da79b6a
+    source:
+      service_url: https://api.components.espressif.com/
+      type: service
+    version: 7.4.3
+  benchlink:
+    component_hash: 73a7bb4b6c5cf4aab345c8d1f1c31850a502a27a42866418b7e570e89eb5a0a0
+    source:
+      git: https://github.com/angeeinstein/benchlink.git
+      path: firmware/benchlink
+      type: git
+    version: 7cb3b768098ac58f0b2027c789976e2c7d274416
   espressif/led_strip:
     component_hash: 28c6509a727ef74925b372ed404772aeedf11cce10b78c3f69b3c66799095e2d
     source:
@@ -22,6 +35,6 @@ dependencies:
       service_url: https://api.components.espressif.com/
       type: service
     version: 1.23.4
-manifest_hash: 843cc3078650bdbede29aa07e9da2ea9f39761e88bd4e545fe8b0297a3dcdefa
+manifest_hash: dc6126329fca64a7274b3e3d07862ed956604a53c80f5ed81414a157992b4fc6
 target: esp32s3
 version: 1.0.0

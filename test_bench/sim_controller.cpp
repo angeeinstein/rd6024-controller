@@ -1,0 +1,248 @@
+// A simulated controller for the test of src/bench: the output and its state are simulated; every
+// other request is answered with what was asked ({"op","id","n","body","query"}), so the test can
+// compare it with docs/spec/api.md.
+//
+//   sim_controller <hub url> <device id> <key> [off_after_s]
+//
+// Lines on the standard input change the simulation: "trip OVP", "clear", "link off", "link on",
+// "owner sequence", "owner manual", "refuse <sentence>" (the next request), "fail" (the next setting
+// is not taken by the supply), "slow <ms>" (later work), "big <bytes>" (the next later answer),
+// "check <sentence>" (a refusal with problems), "event <level> <name> <text>".
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "PosixPlatform.h"
+#include "bench_device.h"
+#include "bench_rules.h"
+
+using namespace rdc;
+using namespace rdc::bench;
+
+namespace {
+
+volatile sig_atomic_t g_stop = 0;
+
+class Sim : public Backend {
+ public:
+  explicit Sim(benchlink::PosixPlatform& p) : p_(p) {
+    s_.on = false;
+    s_.v_set = 12.0f;
+    s_.i_set = 1.0f;
+    s_.protection = Protection::none;
+    s_.link = LinkState::ok;
+    s_.v_in = 36.1f;
+    s_.temp_int = 31.0f;
+    Limits l;
+    l.v_max = 30;
+    l.i_max = 5;
+    l.p_max = 150;
+    s_.limits = l;
+  }
+  BenchDevice* dev = nullptr;
+
+  void view(View& out) override {
+    out = View();
+    s_.mode = OutputMode::cv;
+    s_.v = *s_.on ? *s_.v_set : 0.0f;
+    s_.i = *s_.on ? *s_.v_set / 100.0f : 0.0f;
+    s_.p = *s_.v * *s_.i;
+    out.state = s_;
+  }
+  void stop() override {
+    s_.stop_latched = true;
+    s_.on = false;
+    fprintf(stderr, "sim: STOP\n");
+  }
+  void quick(const Request& r, Answer& a) override {
+    if (!is_quick(r.op)) return refuse(a, 500, "not a quick request");
+    if (!refuse_.empty()) {
+      refuse(a, 422, refuse_);
+      refuse_.clear();
+      return;
+    }
+    JsonDocument d;
+    deserializeJson(d, r.body);
+    switch (r.op) {
+      case Op::set_output:
+        if (d["v_set"].as<float>() > s_.limits->v_max) return refuse(a, 422, "Refused: the limit is 30.0 V.");
+        change();
+        if (failed_) return;
+        if (!d["v_set"].isNull()) s_.v_set = d["v_set"].as<float>();
+        if (!d["i_set"].isNull()) s_.i_set = d["i_set"].as<float>();
+        if (!d["on"].isNull()) s_.on = d["on"].as<bool>();
+        return;
+      case Op::stop_release: s_.stop_latched = false; return;
+      case Op::protection_reset:
+        change();
+        s_.protection = Protection::none;
+        return;
+      case Op::limits_get: a.json.append(limits().data(), limits().size()); return;
+      case Op::protection_set:
+      case Op::preset_recall: change(); return;
+      case Op::update_check: update_ms_ = p_.millis() + 300; return;
+      default: echo(r, a);
+    }
+  }
+  bool start(uint32_t ticket, Request&& r) override {
+    if (busy_ || is_quick(r.op)) return false;
+    busy_ = true;
+    ticket_ = ticket;
+    due_ = p_.millis() + slow_;
+    req_ = std::move(r);
+    return true;
+  }
+  bool settled() override { return static_cast<int32_t>(p_.millis() - settle_) >= 0; }
+  uint32_t write_failures() override { return failures_; }
+  bool update_check_done() override { return static_cast<int32_t>(p_.millis() - update_ms_) >= 0; }
+
+  void tick() {
+    if (failed_ && settled()) {
+      failed_ = false;
+      failures_++;
+    }
+    if (!busy_ || static_cast<int32_t>(p_.millis() - due_) < 0) return;
+    busy_ = false;
+    Answer a;
+    if (!check_.empty()) {
+      a.status = 422;
+      const std::string j = "{\"error\":\"" + check_ + "\",\"check\":{\"ok\":false,\"message\":\"x\",\"problems\":[\"First.\",\"Second.\"]}}";
+      a.json.append(j.data(), j.size());
+      check_.clear();
+    } else if (big_ > 0) {
+      std::string j = req_.op == Op::recording_csv ? "time,V\n" : "{\"rows\":\"";
+      a.csv = req_.op == Op::recording_csv;
+      while (j.size() < big_) j += "0123456789";
+      if (!a.csv) j += "\"}";
+      a.json.append(j.data(), j.size());
+      big_ = 0;
+    } else if (req_.op == Op::limits_set) {
+      JsonDocument d;
+      deserializeJson(d, req_.body);
+      if (!d["v_max"].isNull()) s_.limits->v_max = d["v_max"].as<float>();
+      if (*s_.v_set > s_.limits->v_max) s_.v_set = s_.limits->v_max;
+      change();
+      a.json.append(limits().data(), limits().size());
+    } else {
+      echo(req_, a);
+    }
+    dev->done(ticket_, std::move(a));
+  }
+
+  void command(const std::string& line) {
+    const size_t sp = line.find(' ');
+    const std::string c = line.substr(0, sp), arg = sp == std::string::npos ? "" : line.substr(sp + 1);
+    if (c == "trip") s_.protection = arg == "OCP" ? Protection::ocp : Protection::ovp, s_.on = false;
+    else if (c == "clear") s_.protection = Protection::none;
+    else if (c == "link") s_.link = arg == "off" ? LinkState::lost : LinkState::ok;
+    else if (c == "owner") s_.owner = arg == "sequence" ? Source::sequence : Source::manual;
+    else if (c == "refuse") refuse_ = arg;
+    else if (c == "check") check_ = arg;
+    else if (c == "fail") fail_next_ = true;
+    else if (c == "slow") slow_ = static_cast<uint32_t>(std::atoi(arg.c_str()));
+    else if (c == "big") big_ = static_cast<size_t>(std::atoi(arg.c_str()));
+    else if (c == "event") {
+      const size_t a = arg.find(' '), b = arg.find(' ', a + 1);
+      Event e;
+      const std::string level = arg.substr(0, a);
+      e.level = level == "alarm" ? EventLevel::alarm : level == "warning" ? EventLevel::warning : EventLevel::info;
+      copy_text(e.name.data(), e.name.size(), arg.substr(a + 1, b - a - 1).c_str());
+      copy_text(e.text.data(), e.text.size(), arg.substr(b + 1).c_str());
+      dev->event(e, "2026-12-23T10:00:00Z");
+    }
+    fprintf(stderr, "sim: ok %s\n", line.c_str());
+    fflush(stderr);
+  }
+
+  void off() {
+    s_.on = false;
+    fprintf(stderr, "sim: output off (Benchlink away)\n");
+  }
+
+ private:
+  static void refuse(Answer& a, int status, const std::string& text) {
+    a.status = status;
+    a.text = text;
+  }
+  void change() {
+    settle_ = p_.millis() + 150;
+    failed_ = fail_next_;
+    fail_next_ = false;
+  }
+  std::string limits() const {
+    char b[160];
+    snprintf(b, sizeof(b), "{\"v_max\":%g,\"i_max\":5,\"p_max\":150,\"hardware\":{\"v_max\":60,\"i_max\":24}}",
+             static_cast<double>(s_.limits->v_max));
+    return b;
+  }
+  static void echo(const Request& r, Answer& a) {
+    JsonDocument d, body;
+    d["op"] = op_name(r.op);
+    d["id"] = r.id;
+    d["n"] = r.n;
+    d["query"] = r.query;
+    if (!r.body.empty()) deserializeJson(body, r.body);
+    d["body"] = body;
+    std::string s;
+    serializeJson(d, s);
+    a.json.append(s.data(), s.size());
+  }
+
+  benchlink::PosixPlatform& p_;
+  mqtt::State s_;
+  Request req_;
+  std::string refuse_, check_;
+  uint32_t ticket_ = 0, due_ = 0, slow_ = 20, settle_ = 0, update_ms_ = 0, failures_ = 0;
+  size_t big_ = 0;
+  bool busy_ = false, fail_next_ = false, failed_ = false;
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 4) return fprintf(stderr, "usage: %s <hub url> <device id> <key> [off_after_s]\n", argv[0]), 2;
+  benchlink::PosixPlatform platform;
+  platform.verbose = false;
+  Sim sim(platform);
+  Identity id;
+  char hub[kHubMax + 1], err[200];
+  if (!normalize_hub(argv[1], hub, sizeof(hub), err, sizeof(err))) return fprintf(stderr, "%s\n", err), 2;
+  id.hub = hub;
+  id.device_id = argv[2];
+  id.key = argv[3];
+  id.firmware = "0.0.0-test";
+  id.off_after_s = argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 0;
+  Ratings ratings;
+  copy_text(ratings.model.data(), ratings.model.size(), "RD6024");
+  BenchDevice dev(platform, sim, id, ratings);
+  sim.dev = &dev;
+  if (!dev.begin()) return fprintf(stderr, "begin() refused\n"), 2;
+  AwayRule away;
+  int64_t now = 0;
+  uint32_t last = platform.millis();
+  away.configure(now, true, id.off_after_s);
+  signal(SIGTERM, [](int) { g_stop = 1; });
+  fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
+  std::string in;
+  while (!g_stop) {
+    char b[512];
+    const ssize_t n = read(0, b, sizeof(b));
+    if (n > 0) in.append(b, static_cast<size_t>(n));
+    for (size_t nl; (nl = in.find('\n')) != std::string::npos; in.erase(0, nl + 1)) sim.command(in.substr(0, nl));
+    now += platform.millis() - last;
+    last = platform.millis();
+    sim.tick();
+    dev.tick(now);
+    if (away.due(now, dev.online())) {
+      sim.off();
+      away.done();
+    }
+    platform.sleepMs(2);
+  }
+  dev.end();
+  return 0;
+}

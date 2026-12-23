@@ -1,0 +1,361 @@
+"""The controller's Benchlink part (src/bench), tested on a PC against a simulated controller.
+
+1. Benchlink's own device test tool (benchlink-agent conform) checks the description, every
+   read-only answer, STOP, reconnects and the live values.
+2. A small hub sends what the tool does not: setpoints, STOP and its release, protections, and every
+   action's request to the controller (compared with docs/spec/api.md).
+
+    cmake -S test_bench -B build/bench && cmake --build build/bench -j
+    python test_bench/test_bench.py            (needs: pip install websockets)
+"""
+
+import asyncio
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+BUILD = Path(os.environ.get("BENCH_BUILD", Path(__file__).resolve().parents[1] / "build" / "bench"))
+BIN = BUILD / "sim_controller"
+sys.path.insert(0, str(Path((BUILD / "benchlink_dir.txt").read_text().strip()) / "agent"))
+
+from websockets.asyncio.server import serve  # noqa: E402
+
+from benchlink_agent.conform import Conformance  # noqa: E402
+
+KEY = "k" * 43
+
+
+class Sim:
+    """The simulated controller as a process, with its command line."""
+
+    def __init__(self, port, off_after_s=0):
+        self.proc = subprocess.Popen([str(BIN), f"ws://127.0.0.1:{port}", "psu-test", KEY, str(off_after_s)], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.log = []
+        self.reader = threading.Thread(target=lambda: self.log.extend(iter(self.proc.stderr.readline, "")), daemon=True)
+        self.reader.start()
+
+    async def do(self, line):
+        n = len(self.log)
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        await self.seen(f"sim: ok {line}", n)
+
+    async def seen(self, text, start=0, timeout=5.0):
+        end = time.monotonic() + timeout
+        while not any(text in x for x in self.log[start:]):
+            if time.monotonic() > end:
+                raise AssertionError(f"not seen: {text}\n" + "".join(self.log))
+            await asyncio.sleep(0.005)
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.reader.join(2)
+        self.proc.stdin.close()
+        self.proc.stderr.close()
+        return "".join(self.log)
+
+
+class ConformTest(unittest.IsolatedAsyncioTestCase):
+    async def test_conformance(self):
+        lines = []
+        tool = Conformance(host="127.0.0.1", port=0, quick=True, ping_interval_s=1, telemetry_interval_s=1, action_timeout_s=5, reply_timeout_s=2, wait_s=10, out=lines.append)
+        task = asyncio.ensure_future(tool.run())
+        await asyncio.wait_for(tool.listening.wait(), 5)
+        sim = Sim(tool.port)
+        try:
+            report = await asyncio.wait_for(task, 100)
+        finally:
+            log = sim.stop()
+        text = "\n".join(lines) + "\n--- device ---\n" + log
+        self.assertNotIn("Sanitizer", log)
+        self.assertNotIn("runtime error", log)
+        self.assertFalse(report.failed, text)
+        self.assertEqual([c for c in report.checks if c.status not in ("pass", "skip")], [], text)
+        if os.environ.get("BENCH_VERBOSE"):
+            print(text)
+
+
+class Hub:
+    def __init__(self):
+        self.ws, self.n = None, 0
+        self.connected, self.new_msg = asyncio.Event(), asyncio.Event()
+        self.msgs = []
+
+    async def handler(self, ws):
+        self.hello = json.loads(await ws.recv())
+        await ws.send(json.dumps({"type": "welcome", "protocol": 1, "device_id": self.hello["device_id"], "server_time": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+                                  "ping_interval_s": 1, "offline_after_s": 60, "max_frame_bytes": 262144, "chunk_bytes": 49152, "features": ["telemetry", "event_levels"], "telemetry_interval_s": 1}))
+        self.ws = ws
+        self.connected.set()
+        try:
+            async for frame in ws:
+                msg = json.loads(frame)
+                if msg["type"] == "ping":
+                    await ws.send('{"type":"pong"}')
+                    continue
+                self.msgs.append(msg)
+                self.new_msg.set()
+        finally:
+            self.connected.clear()
+
+    async def wait_for(self, pred, timeout=5.0):
+        end = time.monotonic() + timeout
+        while True:
+            for m in self.msgs:
+                if pred(m):
+                    return m
+            left = end - time.monotonic()
+            if left <= 0:
+                raise AssertionError(f"timed out; got {[(m.get('type'), m.get('name') or m.get('id')) for m in self.msgs]}")
+            self.new_msg.clear()
+            try:
+                await asyncio.wait_for(self.new_msg.wait(), left)
+            except asyncio.TimeoutError:
+                pass
+
+    async def send(self, action, args=None):
+        self.n += 1
+        await self.ws.send(json.dumps({"type": "request", "id": f"h-{self.n}", "action": action, "args": args or {}, "timeout_ms": 30000}))
+        return f"h-{self.n}"
+
+    async def answer(self, rid, timeout=5.0):
+        return await self.wait_for(lambda m: m.get("type") == "response" and m.get("id") == rid, timeout)
+
+    async def call(self, action, args=None):
+        return await self.answer(await self.send(action, args))
+
+
+class DeviceTest(unittest.IsolatedAsyncioTestCase):
+    off_after_s = 0
+
+    async def asyncSetUp(self):
+        self.hub = Hub()
+        self.server = await serve(self.hub.handler, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        self.sim = Sim(self.port, self.off_after_s)
+        await asyncio.wait_for(self.hub.connected.wait(), 10)
+
+    async def asyncTearDown(self):
+        log = self.sim.stop()
+        self.server.close()
+        await self.server.wait_closed()
+        self.assertNotIn("Sanitizer", log)
+        self.assertNotIn("runtime error", log)
+
+    def data(self, r):
+        self.assertTrue(r["ok"], r)
+        return next(i["data"] for i in r["content"] if i["type"] == "json")
+
+    async def ok(self, action, args=None):
+        return self.data(await self.hub.call(action, args))
+
+    async def refused(self, action, args, *parts):
+        r = await self.hub.call(action, args)
+        self.assertFalse(r["ok"], r)
+        for p in parts:
+            self.assertIn(p, r["error"])
+        return r["error"]
+
+    async def out(self):
+        return (await self.ok("get_status"))["outputs"][0]
+
+
+class OutputTest(DeviceTest):
+    async def test_status_and_setpoints(self):
+        st = await self.ok("get_status")
+        self.assertEqual(st["outputs"][0], {"id": "out1", "enabled": False, "v_set": 12, "i_set": 1, "v_meas": 0, "i_meas": 0, "p_meas": 0, "mode": "OFF"})
+        self.assertEqual(st["limits"], {"v_max": 30, "i_max": 5, "p_max": 150})
+        self.assertIsNone(st["protection"])
+        self.assertIsNone(st["locked"])
+        self.assertIsNone(st["temp_probe_c"])  # no probe: unknown, not 0
+        t0 = time.monotonic()
+        o = (await self.ok("set_output", {"voltage_v": 5, "current_a": 2, "enabled": True}))["outputs"][0]
+        self.assertGreater(time.monotonic() - t0, 0.12)  # answered once the supply has it
+        self.assertEqual((o["enabled"], o["v_set"], o["i_set"], o["v_meas"], o["mode"]), (True, 5, 2, 5, "CV"))
+        await self.refused("set_output", {"voltage_v": 31}, "limit")
+        await self.refused("set_output", {}, "Give voltage_v")
+        await self.refused("set_output", {"voltage_v": 61}, "60")  # the supply's own range
+        self.assertEqual((await self.out())["v_set"], 5)
+
+    async def test_the_supply_does_not_take_it(self):
+        await self.sim.do("fail")
+        await self.refused("set_output", {"voltage_v": 7}, "did not take")
+
+    async def test_an_unknown_supply_is_null_not_zero(self):
+        await self.sim.do("link off")
+        st = await self.ok("get_status")
+        self.assertEqual(set(st["outputs"][0].values()), {"out1", None})
+        self.assertEqual((st["protection"], st["supply_answers"], st["input_v"]), ("unknown", False, None))
+        self.hub.msgs.clear()
+        s = (await self.hub.wait_for(lambda m: m.get("type") == "telemetry", 4))["samples"][-1]["values"]
+        self.assertEqual(set(s.values()), {None}, s)
+
+    async def test_stop_and_its_release(self):
+        await self.ok("set_output", {"enabled": True})
+        await self.sim.do("slow 3000")
+        waiting = await self.hub.send("list_recordings")
+        self.assertTrue((await self.hub.call("emergency_stop"))["ok"])
+        self.assertFalse((await self.hub.answer(waiting))["ok"])  # ended by the STOP
+        self.assertFalse((await self.out())["enabled"])
+        for action, args in (("set_output", {"enabled": True}), ("set_output", {"voltage_v": 3}), ("recall_preset", {"n": 1}), ("start_charge", {"battery_id": "b1", "terminal": "battery"}),
+                             ("run_sequence", {"sequence_id": "p1"}), ("run_constant_power", {"target_w": 5, "v_max": 5, "i_max": 1})):
+            await self.refused(action, args, "STOP", "release_stop")
+        self.assertTrue((await self.hub.call("set_output", {"enabled": False}))["ok"])  # off always works
+        st = await self.ok("release_stop")
+        self.assertEqual((st["stop_active"], st["outputs"][0]["enabled"]), (False, False))
+        self.assertTrue((await self.ok("set_output", {"enabled": True}))["outputs"][0]["enabled"])
+
+    async def test_a_tripped_protection(self):
+        await self.ok("set_output", {"enabled": True})
+        await self.sim.do("trip OCP")
+        st = await self.ok("get_status")
+        self.assertEqual(st["protection"], "OCP")
+        self.assertIn("reset_protection", st["locked"])
+        await self.refused("set_output", {"enabled": True}, "OCP", "reset_protection")
+        self.assertTrue((await self.hub.call("set_output", {"voltage_v": 4}))["ok"])  # the cause can be set right first
+        r = await self.hub.call("reset_protection")
+        self.assertIn("stays off", json.dumps(r))
+        self.assertIsNone(self.data(r)["protection"])
+        self.assertFalse((await self.out())["enabled"])
+
+    async def test_limits(self):
+        r = await self.ok("set_limits", {"v_max": 10})
+        self.assertEqual((r["v_max"], r["setpoints_lowered"], r["hardware"]["v_max"]), (10, {"v_set": 10}, 60))
+        self.assertEqual((await self.ok("get_limits"))["v_max"], 10)
+        await self.refused("set_limits", {}, "Give")
+
+    async def test_events_and_levels(self):
+        for line, level in (("event alarm protection_tripped OVP tripped.", "alarm"), ("event info limits_changed New limits.", "warning")):
+            await self.sim.do(line)
+            m = await self.hub.wait_for(lambda m: m.get("name") == line.split()[2])
+            self.assertEqual((m["level"], m["data"]["message"], m["data"]["utc"]), (level, line.split(" ", 3)[3], "2026-12-23T10:00:00Z"))
+
+
+class RequestTest(DeviceTest):
+    async def test_every_request_in_the_form_of_the_api(self):
+        opt = {"terminal": "output"}
+        cases = [  # action, arguments, op, what of {id, n, query, body} is not empty
+            ("get_presets", {}, "presets_get", {}),
+            ("save_preset", {"n": 3, "voltage_v": 5, "current_a": 1, "ovp_v": 6, "ocp_a": 2, "name": "USB"}, "preset_put", {"n": 3, "body": {"v": 5, "i": 1, "ovp": 6, "ocp": 2, "name": "USB"}}),
+            ("get_auto_off", {}, "auto_off_get", {}),
+            ("set_auto_off", {"enabled": True, "on_for_s": 60, "i_below_a": 0.1, "i_below_for_s": 5}, "auto_off_set", {"body": {"on_for_s": 60, "i_below_a": 0.1, "i_below_for_s": 5}}),
+            ("set_auto_off", {"enabled": False}, "auto_off_clear", {}),
+            ("list_charge_profiles", {}, "profiles", {}),
+            ("check_charge", {"battery_id": "b1", "terminal": "OUTPUT", "current_a": 2, "storage": True}, "charge_check", {"body": {"battery_id": "b1", "options": {**opt, "current_a": 2, "storage": True}}}),
+            ("start_charge", {"battery_id": "b1", "terminal": "output", "record": False}, "charge_start", {"body": {"battery_id": "b1", "options": {**opt, "record": False}}}),
+            ("start_charge", {"battery_id": "b1", "terminal": "output", "record": True}, "charge_start", {"body": {"battery_id": "b1", "options": opt}}),
+            ("get_charge_status", {}, "charge_get", {}),
+            ("stop_charge", {}, "charge_stop", {}),
+            ("list_batteries", {}, "batteries", {}),
+            ("save_battery", {"name": "Bike", "profile_id": "li-ion", "cells": 10, "capacity_ah": 14, "max_charge_a": 0}, "battery_create", {"body": {"name": "Bike", "profile_id": "li-ion", "cells": 10, "capacity_ah": 14, "max_charge_a": None}}),
+            ("save_battery", {"battery_id": "b2", "max_charge_a": 3}, "battery_update", {"id": "b2", "body": {"max_charge_a": 3}}),
+            ("delete_battery", {"battery_id": "b2"}, "battery_delete", {"id": "b2"}),
+            ("get_charge_history", {"battery_id": "b2"}, "battery_history", {"id": "b2"}),
+            ("list_sequences", {}, "programs", {}),
+            ("get_sequence", {"sequence_id": "p3"}, "program_get", {"id": "p3"}),
+            ("delete_sequence", {"sequence_id": "p3"}, "program_delete", {"id": "p3"}),
+            ("check_sequence", {"sequence_id": "p3"}, "run_check", {"body": {"program_id": "p3"}}),
+            ("run_sequence", {"sequence_id": "p3", "revision": "1a2b", "record": True}, "run_start", {"body": {"program_id": "p3", "revision": "1a2b", "record": {}}}),
+            ("run_constant_power", {"target_w": 5, "v_max": 12, "i_max": 1, "adjust": "V", "duration_s": 60}, "run_start", {"body": {"power": {"target_w": 5, "v_max": 12, "i_max": 1, "adjust": "v", "duration_s": 60}}}),
+            ("get_sequence_status", {}, "run_get", {}),
+            ("get_sequence_results", {}, "run_results", {}),
+            ("stop_sequence", {}, "run_stop", {}),
+            ("list_recordings", {}, "recordings", {}),
+            ("start_recording", {"name": "x", "channels": "out1.v,,temp.ext", "step_s": 1}, "recording_start", {"body": {"name": "x", "channels": ["out1.v", "temp.ext"], "step_s": 1}}),
+            ("stop_recording", {}, "recording_stop", {}),
+            ("add_marker", {"recording_id": "r1", "text": "now"}, "recording_marker", {"id": "r1", "body": {"text": "now"}}),
+            ("delete_recording", {"recording_id": "r1"}, "recording_delete", {"id": "r1"}),
+            ("get_recording_data", {"recording_id": "r1", "channels": "out1.v", "from_s": 1.5}, "recording_data", {"id": "r1", "query": "channels=out1.v&from_s=1.5&max_points=500"}),
+            ("get_recording_csv", {"recording_id": "r1", "to_s": 100000}, "recording_csv", {"id": "r1", "query": "bom=false&to_s=100000"}),
+            ("get_history", {}, "history_recent", {"n": 10, "query": "max_points=300"}),
+            ("get_history", {"minutes": 60, "max_points": 50}, "history_long", {"n": 60, "query": "max_points=50"}),
+            ("get_info", {}, "info", {}),
+            ("get_health", {}, "health", {}),
+            ("check_update", {}, "update_result", {}),
+            ("install_update", {"version": "0.2.0"}, "update_install", {"id": "0.2.0"}),
+        ]
+        for action, args, op, want in cases:
+            with self.subTest(action=action, args=args):
+                got = await self.ok(action, args)
+                self.assertEqual(got["op"], op)
+                self.assertEqual({k: v for k, v in got.items() if k != "op" and v}, want)
+        # Every action of the manifest is in the table above or has its own test.
+        own = {"get_status", "set_output", "release_stop", "reset_protection", "set_protection", "recall_preset", "get_limits", "set_limits", "set_supply_settings", "emergency_stop"}
+        names = {a["name"] for a in self.hub.hello["manifest"]["actions"]}
+        self.assertEqual(names - own - {c[0] for c in cases}, set())
+
+    async def test_access_levels(self):
+        acts = {a["name"]: a for a in self.hub.hello["manifest"]["actions"]}
+        explicit = {n for n, a in acts.items() if a.get("access") == "explicit"}
+        self.assertEqual(explicit, {"release_stop", "reset_protection", "set_limits", "start_charge", "save_battery", "delete_battery", "delete_recording", "set_supply_settings"})
+        self.assertEqual({n for n, a in acts.items() if a.get("access") == "dashboard"}, {"check_update", "install_update"})
+
+    async def test_settings_and_protection(self):
+        for action, args in (("set_supply_settings", {"backlight": 3}), ("set_protection", {"ovp_v": 13}), ("recall_preset", {"n": 2})):
+            self.assertIn("outputs", await self.ok(action, args))
+        await self.refused("set_supply_settings", {}, "Give")
+        await self.refused("set_protection", {}, "Give")
+
+    async def test_refusals_come_with_their_reasons(self):
+        await self.sim.do("refuse The supply does not answer.")
+        self.assertEqual(await self.refused("get_info", {}), "The supply does not answer.")
+        await self.sim.do("check It cannot start.")
+        self.assertEqual(await self.refused("check_sequence", {"sequence_id": "p1"}), "It cannot start. First. Second.")
+
+    async def test_nothing_but_channel_names_gets_into_a_query(self):
+        await self.refused("get_recording_data", {"recording_id": "r1", "channels": "out1.v&from_s=9"}, "channels")
+        await self.refused("start_recording", {"channels": 'a"b'}, "channels")
+
+    async def test_one_long_request_at_a_time_and_the_rest_goes_on(self):
+        await self.sim.do("slow 800")
+        first = await self.hub.send("list_batteries")
+        await self.refused("list_sequences", {}, "busy")
+        self.assertTrue((await self.hub.call("get_status"))["ok"])
+        self.assertTrue((await self.hub.answer(first))["ok"])
+        self.assertTrue((await self.hub.call("list_sequences"))["ok"])
+
+    async def test_an_answer_nobody_waits_for_any_more(self):
+        await self.sim.do("slow 500")
+        rid = await self.hub.send("list_batteries")
+        await asyncio.sleep(0.1)
+        await self.hub.ws.send(json.dumps({"type": "cancel", "id": rid, "reason": "timeout"}))
+        await asyncio.sleep(0.8)
+        self.assertFalse(any(m.get("id") == rid for m in self.hub.msgs))
+        self.assertEqual((await self.ok("list_batteries"))["op"], "batteries")
+
+    async def test_long_answers_go_in_pieces(self):
+        for action, args in (("get_recording_data", {"recording_id": "r1"}), ("get_recording_csv", {"recording_id": "r1"})):
+            await self.sim.do("big 200000")
+            r = await self.hub.call(action, args)
+            self.assertTrue(r["ok"], r)
+            n = r["chunks"]
+            await self.hub.wait_for(lambda m: m.get("type") == "chunk" and m.get("id") == r["id"] and m["seq"] == n - 1)
+            data = b"".join(base64.b64decode(m["data_b64"]) for m in self.hub.msgs if m.get("type") == "chunk" and m.get("id") == r["id"])
+            self.assertGreaterEqual(len(data), 200000)
+
+
+class AwayTest(DeviceTest):
+    off_after_s = 10
+
+    async def test_the_output_goes_off_while_benchlink_is_away(self):
+        self.assertIn("after 10 s", self.hub.hello["manifest"]["description"])
+        self.server.close()
+        await self.hub.ws.close(1001, "going away")
+        t0 = time.monotonic()
+        await self.sim.seen("output off (Benchlink away)", timeout=20)
+        self.assertGreater(time.monotonic() - t0, 9.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

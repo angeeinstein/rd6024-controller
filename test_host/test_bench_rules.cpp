@@ -1,0 +1,123 @@
+// The Benchlink connection's rules: the checks of its settings and the "output off while away" rule.
+#include <cstring>
+#include <string>
+
+#include "bench_rules.h"
+#include "testing.h"
+
+using namespace rdc::bench;
+
+namespace {
+
+std::string hub(const char* typed) {
+  char out[kHubMax + 1], err[200] = "";
+  return normalize_hub(typed, out, sizeof(out), err, sizeof(err)) ? out : std::string("! ") + err;
+}
+bool refused(const char* typed) {
+  const std::string s = hub(typed);
+  return s.size() > 10 && s[0] == '!';
+}
+
+}  // namespace
+
+TEST(hub_address_forms) {
+  CHECK_EQ(hub("wss://benchlink.example.com"), "wss://benchlink.example.com");
+  CHECK_EQ(hub("https://benchlink.example.com/"), "wss://benchlink.example.com");
+  CHECK_EQ(hub("benchlink.example.com"), "wss://benchlink.example.com");
+  CHECK_EQ(hub("wss://benchlink.example.com/device/connect"), "wss://benchlink.example.com/device/connect");
+  CHECK_EQ(hub("http://192.168.1.20:8799"), "ws://192.168.1.20:8799");
+  CHECK_EQ(hub("ws://[fd00::1]:8799"), "ws://[fd00::1]:8799");
+  CHECK(hub_is_plain("ws://192.168.1.20"));
+  CHECK(!hub_is_plain("wss://192.168.1.20"));
+}
+
+TEST(hub_address_refused) {
+  CHECK(refused(""));
+  CHECK(refused(nullptr));
+  CHECK(refused("mqtt://host"));
+  CHECK(refused("wss://"));
+  CHECK(refused("wss:///path"));
+  CHECK(refused("wss://user:pw@host"));
+  CHECK(refused("wss://host/device/connect?device_id=x"));
+  CHECK(refused("wss://host:0"));
+  CHECK(refused("wss://host:65536"));
+  CHECK(refused("wss://host:12x"));
+  CHECK(refused("wss://ho st"));
+  CHECK(refused("wss://h\r\nX-Header: 1"));  // it goes into an HTTP request
+  CHECK(refused("wss://ho%st"));
+  CHECK(refused("ws://[fd00::1"));
+  CHECK(refused((std::string("wss://") + std::string(195, 'a')).c_str()));
+  CHECK(!refused((std::string("wss://") + std::string(194, 'a')).c_str()));
+  char small[10], err[80];
+  CHECK(!normalize_hub("wss://benchlink.example.com", small, sizeof(small), err, sizeof(err)));
+  CHECK_EQ(std::string(small), "");
+}
+
+TEST(device_id_and_key) {
+  char err[200];
+  CHECK(check_device_id("rd6024", err, sizeof(err)));
+  CHECK(check_device_id("psu-1_a", err, sizeof(err)));
+  CHECK(!check_device_id("", err, sizeof(err)));
+  CHECK(!check_device_id("-psu", err, sizeof(err)));
+  CHECK(!check_device_id("RD6024", err, sizeof(err)));
+  CHECK(check_device_id(std::string(64, 'a').c_str(), err, sizeof(err)));
+  CHECK(!check_device_id(std::string(65, 'a').c_str(), err, sizeof(err)));
+  CHECK(check_key(std::string(43, 'k').c_str(), err, sizeof(err)));
+  CHECK(!check_key("short", err, sizeof(err)));
+  CHECK(!check_key("with a space in it", err, sizeof(err)));
+  CHECK(!check_key("line\r\nbreak-in-it", err, sizeof(err)));
+  CHECK(!check_key(std::string(129, 'k').c_str(), err, sizeof(err)));
+  CHECK(!check_key(nullptr, nullptr, 0));
+}
+
+TEST(off_after_range) {
+  CHECK(check_off_after(0, nullptr, 0));
+  CHECK(!check_off_after(9, nullptr, 0));
+  CHECK(check_off_after(10, nullptr, 0));
+  CHECK(check_off_after(86400, nullptr, 0));
+  CHECK(!check_off_after(86401, nullptr, 0));
+}
+
+TEST(away_rule_is_off_by_default) {
+  AwayRule r;
+  CHECK(!r.due(1000000000, false));
+  r.configure(0, true, 0);
+  CHECK(!r.due(1000000000, false));
+  r.configure(0, false, 60);  // Benchlink itself is off
+  CHECK(!r.due(1000000000, false));
+}
+
+TEST(away_rule_counts_from_the_loss) {
+  AwayRule r;
+  r.configure(0, true, 60);
+  CHECK(!r.due(50000, true));
+  CHECK(!r.due(100000, true));
+  CHECK(!r.due(100100, false));
+  CHECK(!r.due(159999, false));
+  CHECK(r.due(160000, false));
+  CHECK(r.due(161000, false));  // not accepted yet: asked again
+  r.done();
+  CHECK(!r.due(162000, false));
+  CHECK(!r.due(99999999, false));  // once per absence
+  CHECK(!r.due(100000000, true));
+  CHECK(!r.due(100000000 + 59999, false));
+  CHECK(r.due(100000000 + 60000, false));
+}
+
+TEST(away_rule_counts_from_the_start_without_a_connection) {
+  AwayRule r;
+  r.configure(5000, true, 60);
+  CHECK(!r.due(64999, false));
+  CHECK(r.due(65000, false));
+}
+
+TEST(away_rule_switched_on_during_an_absence) {
+  AwayRule r;
+  r.configure(0, true, 0);
+  CHECK(!r.due(1000, true));
+  CHECK(!r.due(3600000, false));
+  r.configure(3600000, true, 60);  // the absence before it does not count
+  CHECK(!r.due(3600001, false));
+  r.configure(3630000, true, 60);  // unchanged: the time goes on
+  CHECK(r.due(3660000, false));
+}
