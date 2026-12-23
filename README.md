@@ -10,7 +10,7 @@ interface, setpoints, output, live charts and voltage sweeps are in use there. B
 charged a real battery yet.
 Benchlink (phase 3, `docs/spec/benchlink.md`), off until it is set up in Settings › Benchlink: AI agents
 such as Claude and Benchlink's dashboard read and control the supply, with 46 actions, live values and
-events; tested on a PC against a simulated supply, not yet with a real hub.
+events; tested on a PC and, with nothing connected, on the real supply.
 Automation (phase 4: programs with ramps, holds, waits, repeats and sweeps; constant power;
 auto-off for manual mode) is tested in simulation, and sweeps on the real supply; the firmware runs
 them through the API (`/api/programs`, `/api/run`, `/api/auto_off`), with the

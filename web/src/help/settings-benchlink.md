@@ -54,6 +54,6 @@ If you would rather not leave it unattended, choose a time from 10 seconds to 24
 
 A lost connection is noticed at once when the Wi-Fi is gone, otherwise after up to a minute, and the time counts from then. In Local mode (somebody works at the supply's front panel) it does not count. If the supply does not confirm that the output is off, the controller tries again every 10 seconds and sends an alarm.
 
-**Not tried yet:** the actions and the pairing are tested on a PC against a simulated supply, with Benchlink's own test tool. The connection in the firmware is built but has not yet run against a real hub.
+**Tried so far:** on a real supply with nothing connected: pairing, setting the output, a program with a recording, STOP and its release. A charge, a load and a lost connection are tested only on a PC, against a simulated supply. Whether the controller uses the simulated supply is in the answer of `get_status` (`simulated`).
 
 Related: [Settings: Limits](help:settings-limits), [Settings: MQTT](help:settings-mqtt) (Home Assistant), [Settings: Interfaces](help:settings-interfaces) (lab software).

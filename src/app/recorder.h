@@ -87,8 +87,11 @@ struct RecordRequest {
 // Parses a record option: false (off), null/missing (def), or {"channels", "step_s", "name"}.
 // 200, or 422 with the sentence.
 int recorder_parse_request(const cJSON *v, const RecordRequest &def, RecordRequest *out, char *err, size_t len);
-// The charge's default (on: out1.v, out1.i, out1.p, temp.ext at 10 s) and the run's (off).
+// The object's missing fields come from def as well.
+// The charge's default (on: out1.v, out1.i, out1.p, temp.ext at 10 s) and the run's (off; when asked
+// for, the same channels at 1 s, as a program may take only seconds).
 RecordRequest recorder_charge_default(void);
+RecordRequest recorder_run_default(void);
 
 // The length the space allows at this rate, in seconds (record_estimate_s); -1 when there is no
 // space information (no file system).

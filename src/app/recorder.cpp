@@ -54,8 +54,9 @@ constexpr size_t kCoverPoints = 64;
 constexpr uint32_t kStepsMs[] = {0, 1000, 2000, 5000, 10000, 30000, 60000};
 // The recorder task writes the flash, so its stack is in internal RAM (the cache is off during a
 // flash write). Its deepest path: RecSession::stop (two 160 B texts, a 512 B header on resume),
-// LittleFS's append and fsync, cJSON for info.json. 6 KB; the high-water mark is logged.
-constexpr uint32_t kTaskStack = 6144;
+// LittleFS's append and fsync, cJSON for info.json. Of 6 KB, only 1.1 KB were left on the board
+// after one short recording (0.1.9), so 8 KB; the high-water mark is logged.
+constexpr uint32_t kTaskStack = 8192;
 constexpr UBaseType_t kTaskPriority = 3;  // below httpd (5) and the psu task (10)
 constexpr int64_t kLoopMs = 200;
 constexpr int64_t kCoverRefreshMs = 60000;  // the running recording's cover curve
@@ -1932,6 +1933,13 @@ RecordRequest recorder_charge_default(void) {
     return r;
 }
 
+RecordRequest recorder_run_default(void) {
+    RecordRequest r = recorder_charge_default();
+    r.on = false;
+    r.step_ms = 1000;
+    return r;
+}
+
 namespace {
 
 // Channels, time step and name of a request; shared by the manual start and the session record.
@@ -2042,7 +2050,7 @@ int recorder_parse_request(const cJSON *v, const RecordRequest &def, RecordReque
             return 422;
         }
     }
-    RecordRequest r = recorder_charge_default(); // its channels and step as the defaults of an object
+    RecordRequest r = def; // its channels and step as the defaults of an object
     r.on = true;
     const int st = parse_common(v, &r, err, len);
     if (st != 200) {
