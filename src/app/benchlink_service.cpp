@@ -482,6 +482,7 @@ class Service final : public rdc::bench::Backend {
         out.ovp = v_.ovp;
         out.ocp = v_.ocp;
         out.trip = v_.trip;
+        out.simulated = v_.simulated;
         out.charge_active = v_.charge.active || v_.charge_waiting;
         out.charge_waiting = v_.charge_waiting;
         out.soc = v_.charge.soc;
@@ -641,6 +642,7 @@ class Service final : public rdc::bench::Backend {
         cJSON_DeleteItemFromObjectCaseSensitive(s, "presets");     // get_presets
         cJSON_DeleteItemFromObjectCaseSensitive(s, "calibration"); // raw registers
         cJSON_AddItemToObject(o, "supply", s != nullptr ? s : cJSON_CreateNull());
+        cJSON_AddBoolToObject(o, "simulated", v_.simulated);
         cJSON *c = cJSON_AddObjectToObject(o, "controller");
         cJSON_AddStringToObject(c, "version", FIRMWARE_VERSION);
         wifi_status_t ws;

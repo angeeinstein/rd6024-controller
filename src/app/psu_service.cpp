@@ -5859,6 +5859,7 @@ void psu_service_mqtt_view(PsuMqttView &out) {
     out.ovp.reset();
     out.ocp.reset();
     out.trip = rdc::Protection::none;
+    out.simulated = false;
     out.charge_waiting = false;
     out.run_max_ms = 0;
     out.ratings_known = false;
@@ -5874,6 +5875,7 @@ void psu_service_mqtt_view(PsuMqttView &out) {
         Lock lock;
         const Service &s = *g_svc;
         const rdc::Limits limits = s.guard.limits();
+        out.simulated = s.sim_on;
         out.state = rdc::mqtt::state_from(s.state, s.sched.link(now_ms()), s.guard.owner(),
                                           s.guard.stop_latched() || g_stop_req.load(), s.guard.local(),
                                           s.guard.hardware_known() ? &limits : nullptr);

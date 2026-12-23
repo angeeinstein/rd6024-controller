@@ -191,6 +191,11 @@ class OutputTest(DeviceTest):
         await self.refused("set_output", {"voltage_v": 61}, "<= 30")  # above the limit in force
         self.assertEqual((await self.out())["v_set"], 5)
 
+    async def test_a_simulated_supply_is_named_as_one(self):
+        self.assertIs((await self.ok("get_status"))["simulated"], False)
+        await self.sim.do("simulated on")
+        self.assertIs((await self.ok("get_status"))["simulated"], True)
+
     async def test_the_supply_does_not_take_it(self):
         await self.sim.do("fail")
         await self.refused("set_output", {"voltage_v": 7}, "did not take")

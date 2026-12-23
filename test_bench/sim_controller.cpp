@@ -60,6 +60,7 @@ class Sim : public Backend {
     out.trip = latch_.latched();
     out.charge_active = charge_ || waiting_;
     out.charge_waiting = waiting_;
+    out.simulated = simulated_;
     out.run_active = run_;
     if (run_) out.run_progress = 0.25f;
   }
@@ -170,6 +171,7 @@ class Sim : public Backend {
     else if (c == "mute") mute_ = arg == "on";    // the supply never confirms
     else if (c == "charge") charge_ = arg == "on";
     else if (c == "run") run_ = arg == "on";
+    else if (c == "simulated") simulated_ = arg == "on";
     else if (c == "waiting") waiting_ = arg == "on";  // a stored charge after a restart
     else if (c == "local") s_.local = arg == "on", s_.link = s_.local ? LinkState::local : LinkState::ok;
     else if (c == "real") real_ = arg == "on";
@@ -284,7 +286,7 @@ class Sim : public Backend {
   TripLatch latch_;
   double p_max_ = 150;  // its setpoints are not lowered for it: a write that got lost
   std::optional<float> volts_;
-  bool mute_ = false, stuck_ = false, trip_next_ = false, charge_ = false, run_ = false, real_ = false, waiting_ = false;
+  bool mute_ = false, stuck_ = false, trip_next_ = false, charge_ = false, run_ = false, real_ = false, waiting_ = false, simulated_ = false;
   bool busy_ = false, fail_next_ = false, failed_ = false;
 };
 

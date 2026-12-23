@@ -418,7 +418,7 @@ int parse_body(const cJSON *body, RunRequest *r, RecordRequest *record, bool sta
     if (st != 200) {
         return st;
     }
-    return recorder_parse_request(cJSON_GetObjectItemCaseSensitive(body, "record"), RecordRequest(), record, err, len);
+    return recorder_parse_request(cJSON_GetObjectItemCaseSensitive(body, "record"), recorder_run_default(), record, err, len);
 }
 
 int check_or_start(RunRequest &r, const RecordRequest &record, bool start, cJSON **out, char *err, size_t len) {

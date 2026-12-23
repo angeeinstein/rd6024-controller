@@ -97,6 +97,7 @@ struct View {
   // A tripped protection that nobody has reset yet: the supply itself forgets it at the next "output
   // off" (rdc::bench::TripLatch).
   Protection trip = Protection::none;
+  bool simulated = false;  // no real supply: a simulation in the controller
   bool charge_active = false;
   bool charge_waiting = false;  // after a restart, a stored charge that may still resume (charge_active too)
   std::optional<float> soc;           // 0..1, of the running charge

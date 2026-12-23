@@ -1,7 +1,8 @@
 # Benchlink: design and suggested changes
 
 **Status: agreed with the owner (2026-12-23). The controller's side is built, with library 0.10.0, and
-tested on a PC. It has not run against a real hub or the real supply yet.**
+tested on a PC. First test on the board with a real hub and the real supply, with nothing connected:
+2026-12-23 (see "How it will be tested").**
 
 | Built | Version |
 |---|---|
@@ -263,5 +264,13 @@ the controller reconnects, which works, but shows it offline for a moment.
   against the simulated supply, checked by Benchlink's own test tool (`benchlink_agent.conform`) and
   by `test_bench/test_bench.py`: `cmake -S test_bench -B build/bench && cmake --build build/bench -j`,
   then `pip install websockets` and `python test_bench/test_bench.py`. CI runs both.
-- Then on the board with the simulated supply, against the real hub.
-- Then with the real supply, after the owner's OK.
+- On the board with the real hub and the real supply (RD6024, 0.1.9), nothing connected, at most 5 V and
+  0.5 A, with the owner's OK, 2026-12-23. Passed: pairing, setpoints, on and off, a value above the limit
+  refused, a whole program with its results and recording, a change during it refused, `wait_until`, STOP
+  (confirmed by the supply), switching on refused during it, `release_stop` with the output off
+  afterwards, the CSV file, and who asked in the events. The connection's task left 30 KB of its 40 KB
+  unused. Found and fixed in 0.1.10: `get_status` did not say whether the supply is simulated
+  (only `get_info` did, as its interface `sim`), and a program's
+  recording had a step of 10 s.
+- Still open: Benchlink's test tool against the board, the rule for a lost connection, a tripped
+  protection, a load, and a charge.

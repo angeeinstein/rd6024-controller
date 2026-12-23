@@ -621,7 +621,8 @@ that does not answer does.
 **Recording with a session:**
 - `<charge request>` `options.record` is `false`, `null` (the default: on, `recording.md`) or
   `{"channels", "step_s", "name"}`.
-- `<run request>` takes `"record"` next to its one key: `false` (the default) or the same object.
+- `<run request>` takes `"record"` next to its one key: `false` (the default) or the same object; what is
+  missing in it is `out1.v`, `out1.i`, `out1.p`, `out1.on` and 1 s.
 - The start answer carries `"recording": "r13" | null` and, when no recording could start, a
   `"record_note"` sentence.
 - The check carries `"record_estimate_s"`: the length the space allows at this rate, and

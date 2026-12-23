@@ -212,7 +212,8 @@ void BenchDevice::add_output() {
   dev_.action("get_status",
               "The output (on or off, setpoints, measured voltage, current and power, CV or CC), a tripped protection, "
               "OVP and OCP, the limits, and what keeps the output from being changed. null means not known; only "
-              "protection and locked are null when there is nothing.")
+              "protection and locked are null when there is nothing. simulated: true means that no real supply is "
+              "controlled.")
       .ui("Output", "readout")
       .order(0)
       .handler([this](Args&, Reply& r) {
@@ -222,7 +223,8 @@ void BenchDevice::add_output() {
   dev_.action("set_output",
               "Set the voltage and/or the current limit and/or switch the output. Refused above the limits "
               "(get_limits), while a charge or a program controls the output, and while a STOP or a tripped protection "
-              "is active. Switching off (enabled: false alone) always works, and ends a running charge or program.")
+              "is active. Switching off (enabled: false alone) always works, and ends a running charge or program. The "
+              "measured values in the answer are from the moment of the change: look again after a second.")
       .mutating()
       .ui("Output")
       .order(1)
@@ -741,7 +743,7 @@ void BenchDevice::add_program_runs() {
       .optionsFrom("list_sequences", "sequences")
       .object("program", kProgramHere)
       .string("revision", 8, "The revision from check_sequence: refused when the program was changed since")
-      .boolean("record", "Record it")
+      .boolean("record", "Record it, one value a second")
       .handler([this](Args& a, Reply& r) {
         if (blocked(r, true)) return;
         JsonDocument more;
@@ -770,7 +772,7 @@ void BenchDevice::add_program_runs() {
       .number("tolerance", 0, 1, nullptr, "0.01 is 1 %")
       .array("abort_if", kAbortIf)
       .string("name", 47)
-      .boolean("record", "Record it")
+      .boolean("record", "Record it, one value a second")
       .handler([this](Args& a, Reply& r) {
         if (blocked(r, true)) return;
         Body b(a);
@@ -1062,7 +1064,7 @@ void BenchDevice::add_recording_data() {
 // ---- supply and controller -----------------------------------------------------------------------
 
 void BenchDevice::add_controller() {
-  dev_.action("get_info", "The supply (model, serial number, firmware, settings, clock, connection quality) and the controller (version, address).")
+  dev_.action("get_info", "The supply (model, serial number, firmware, settings, clock, connection quality) and the controller (version, address). simulated: true means that no real supply is controlled.")
       .ui("Supply")
       .order(0)
       .handler([this](Args&, Reply& r) {
@@ -1560,6 +1562,7 @@ void BenchDevice::status_json(JsonObject o) const {
   num(o, "ah", s.ah, 3);
   num(o, "wh", s.wh, 3);
   o["supply_answers"] = live;
+  o["simulated"] = view_.simulated;
   if (view_.doing[0] != '\0') o["running"] = view_.doing.data();
   // Why the output cannot simply be changed now, or null.
   if (s.stop_latched) o["locked"] = "STOP is active: release_stop, then switch the output on.";
