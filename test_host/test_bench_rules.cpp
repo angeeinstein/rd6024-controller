@@ -136,6 +136,36 @@ TEST(pairing_codes) {
   CHECK(std::strstr(err, "8 digits") != nullptr);
 }
 
+TEST(waiting_for_a_reading) {
+  WaitRule w;
+  w.above = 5.0f;
+  CHECK(!w.step(0, 4.0f));
+  CHECK(!w.step(100, std::nullopt));
+  CHECK(!w.step(200, 5.0f));
+  CHECK(w.step(300, 5.1f));
+  w = WaitRule();
+  w.below = 1.0f;
+  w.for_ms = 1000;
+  CHECK(!w.step(0, 0.5f));
+  CHECK(!w.step(900, 0.5f));
+  CHECK(!w.step(950, std::nullopt));  // not known: the time starts again
+  CHECK(!w.step(1100, 0.5f));
+  CHECK(!w.step(2000, 0.5f));
+  CHECK(w.step(2100, 0.5f));
+}
+
+TEST(waiting_until_a_reading_is_steady) {
+  WaitRule w;
+  w.within = 0.1f;
+  w.for_ms = 1000;
+  CHECK(!w.step(0, 1.00f));
+  CHECK(!w.step(500, 1.08f));
+  CHECK(!w.step(900, 1.15f));  // 0.15 apart: starts again here
+  CHECK(!w.step(1500, 1.10f));
+  CHECK(!w.step(1800, 1.18f));
+  CHECK(w.step(1900, 1.12f));
+}
+
 TEST(away_off_is_given_until_the_output_reads_off) {
   using Act = AwayOff::Act;
   AwayOff a;

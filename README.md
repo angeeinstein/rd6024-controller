@@ -9,7 +9,7 @@ interface, setpoints, output, live charts and voltage sweeps are in use there. B
 (23 charge profiles, the charge engine, the Battery screen) is tested in simulation, but has not
 charged a real battery yet.
 Benchlink (phase 3, `docs/spec/benchlink.md`), off until it is set up in Settings › Benchlink: AI agents
-such as Claude and Benchlink's dashboard read and control the supply, with 44 actions, live values and
+such as Claude and Benchlink's dashboard read and control the supply, with 46 actions, live values and
 events; tested on a PC against a simulated supply, not yet with a real hub.
 Automation (phase 4: programs with ramps, holds, waits, repeats and sweeps; constant power;
 auto-off for manual mode) is tested in simulation, and sweeps on the real supply; the firmware runs

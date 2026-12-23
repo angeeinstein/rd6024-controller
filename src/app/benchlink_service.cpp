@@ -256,7 +256,7 @@ int write_answer(void *ctx, const char *data, size_t len) {
     return 0;
 }
 
-void no_headers(void *, const char *) {}
+void file_name(void *ctx, const char *name) { static_cast<Sink *>(ctx)->a->file = name; }
 
 void refuse(Answer &a, int status, const char *text) {
     a.status = status;
@@ -294,8 +294,9 @@ void run_job(Job &j) {
     Answer &a = j.answer;
     char err[kErrLen] = "";
     cJSON *out = nullptr;
-    cJSON *body = r.body.empty() ? nullptr : cJSON_Parse(r.body.c_str());
-    if (!r.body.empty() && body == nullptr) {
+    const bool raw = r.body.empty() || r.op == Op::program_create || r.op == Op::program_update; // parsed there
+    cJSON *body = raw ? nullptr : cJSON_Parse(r.body.c_str());
+    if (!raw && body == nullptr) {
         return refuse(a, 500, "Out of memory.");
     }
     Sink sink{&a};
@@ -357,6 +358,16 @@ void run_job(Job &j) {
             take(a, st, out, err);
             break;
         }
+        case Op::program_create: {
+            const int st = program_lib_create(r.body.c_str(), r.body.size(), &out, err, sizeof(err));
+            take(a, st, out, err);
+            break;
+        }
+        case Op::program_update: {
+            const int st = program_lib_update(id, r.body.c_str(), r.body.size(), &out, err, sizeof(err));
+            take(a, st, out, err);
+            break;
+        }
         case Op::program_delete: {
             const int st = program_lib_delete(id, err, sizeof(err));
             take(a, st, nullptr, err);
@@ -403,7 +414,7 @@ void run_job(Job &j) {
         }
         case Op::recording_csv: {
             a.csv = true;
-            const int st = recorder_csv(id, r.query.c_str(), no_headers, write_answer, &sink, err, sizeof(err));
+            const int st = recorder_csv(id, r.query.c_str(), file_name, write_answer, &sink, err, sizeof(err));
             take_stream(a, st, sink, err);
             break;
         }
@@ -434,9 +445,24 @@ void run_job(Job &j) {
     cJSON_Delete(body);
 }
 
+// In the controller's log: who changed what through Benchlink.
+void tell(const Request &r, const Answer &a, const std::string &by) {
+    const char *what = rdc::bench::deed(r);
+    if (what == nullptr || a.status < 200 || a.status > 299) {
+        return;
+    }
+    char text[120];
+    snprintf(text, sizeof(text), "%s: %s.", by.c_str(), what);
+    event(PSU_EV_INFO, "benchlink_action", text);
+}
+
 void job_task(void *arg) {
     Job *j = static_cast<Job *>(arg);
+    const std::string by = rdc::bench::who(j->req.by);
+    psu_service_bench_name(by.c_str());
     run_job(*j);
+    psu_service_bench_name(nullptr);
+    tell(j->req, j->answer, by);
     j->state.store(2);
     vTaskSuspend(nullptr); // the benchlink task deletes this one
 }
@@ -465,12 +491,14 @@ class Service final : public rdc::bench::Backend {
         rdc::copy_text(out.doing.data(), out.doing.size(), doing != nullptr ? doing : "");
     }
 
-    void stop() override { psu_service_stop(PSU_SRC_BENCHLINK); }
+    void stop(const std::string &by) override { psu_service_stop_named(PSU_SRC_BENCHLINK, rdc::bench::who(by).c_str()); }
 
     void quick(const Request &r, Answer &a) override {
         char err[kErrLen] = "";
         cJSON *out = nullptr;
         int st = 200;
+        const std::string by = rdc::bench::who(r.by);
+        psu_service_bench_name(by.c_str());
         switch (r.op) {
             case Op::set_output: st = psu_service_set_output(PSU_SRC_BENCHLINK, r.body.c_str(), buf_, kJsonLen, err, sizeof(err)); break;
             case Op::stop_release: st = psu_service_stop_release(PSU_SRC_BENCHLINK, err, sizeof(err)); break;
@@ -509,13 +537,17 @@ class Service final : public rdc::bench::Backend {
                 } else if (!ota_github_start_install(r.id.c_str(), err, sizeof(err))) {
                     st = 409;
                 } else {
-                    event(PSU_EV_INFO, "ota_started", "Installing an update from GitHub (asked for in Benchlink).");
+                    char text[120];
+                    snprintf(text, sizeof(text), "Installing an update from GitHub (asked for by %s).", by.c_str());
+                    event(PSU_EV_INFO, "ota_started", text);
                     a.text = "The update is being installed. The controller then restarts and comes back in about a minute.";
                 }
                 break;
             default: st = 500; break;
         }
+        psu_service_bench_name(nullptr);
         take(a, st, out, err);
+        tell(r, a, by);
     }
 
     bool start(uint32_t ticket, Request &&r) override {
@@ -681,6 +713,13 @@ void drop_device(Ctx &x) {
     x.was_online = false;
 }
 
+// "http://192.168.1.20"; "" without Wi-Fi.
+std::string own_page() {
+    wifi_status_t ws;
+    wifi_manager_get_status(&ws);
+    return ws.sta_state == WIFI_STA_CONNECTED && ws.ip[0] != '\0' ? std::string("http://") + ws.ip : std::string();
+}
+
 void make_device(Ctx &x) {
     ExtMalloc ext(true);
     rdc::bench::Identity id;
@@ -689,6 +728,7 @@ void make_device(Ctx &x) {
     id.key = x.cfg.key;
     id.firmware = FIRMWARE_VERSION;
     id.off_after_s = x.cfg.off_after_s;
+    id.local_url = own_page();
     x.dev = ext_new<rdc::bench::BenchDevice>(x.platform, x.service, id, x.ratings);
     if (!x.dev || !x.dev->begin()) {
         x.dev.reset();
@@ -818,6 +858,10 @@ void step(Ctx &x) {
     }
     follow_connection(x);
     if (x.dev->online()) {
+        const std::string page = own_page();
+        if (!page.empty()) {
+            x.dev->local_url(page); // only another address is sent
+        }
         send_events(x);
     }
 }

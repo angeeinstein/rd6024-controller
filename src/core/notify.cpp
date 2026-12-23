@@ -115,6 +115,7 @@ constexpr KnownEvent kEvents[] = {
     {"benchlink_disconnected", W, false, "Benchlink connection lost", nullptr},
     {"benchlink_failed", W, false, "Benchlink not reachable", nullptr},
     {"benchlink_changed", I, false, "Benchlink settings changed", nullptr},
+    {"benchlink_action", I, false, "Changed through Benchlink", nullptr},
     {"benchlink_lost_off", W, true, "Output off: Benchlink away", nullptr},
     {"notify_changed", I, false, "Notification settings changed", nullptr},
 };

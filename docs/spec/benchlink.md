@@ -1,17 +1,16 @@
 # Benchlink: design and suggested changes
 
-**Status: agreed with the owner (2026-12-23). The controller's side is built and tested on a PC; it has
-not run against a real hub or the real supply. All of part B is built in Benchlink (library 0.10.0),
-and this controller takes it over step by step.**
+**Status: agreed with the owner (2026-12-23). The controller's side is built, with library 0.10.0, and
+tested on a PC. It has not run against a real hub or the real supply yet.**
 
-| Built now | Next, with library 0.10.0 |
+| Built | Version |
 |---|---|
-| The connection, its settings page, and the setting for a lost connection | A link to the controller's page in the dashboard |
-| Pairing with a link or a code of 8 digits ([issue 24](https://github.com/angeeinstein/rd6024-controller/issues/24)); a key by hand still works | The panels for a charger, programs and recordings |
-| 44 actions and STOP, 15 live values every second, or four times a second while somebody watches (B4), events | `wait_until` (B5), `save_sequence` and a whole program in a call (B2) |
-| Releasing a STOP and resetting a protection as actions of their own (`explicit`) | STOP answering only when the output is confirmed off (B1), "by whom" in the events (B15), clearing alarms in the dashboard (B3) |
+| The connection, its settings page, the setting for a lost connection, 44 actions (STOP is one of them), live values, events; releasing a STOP and resetting a protection as actions of their own (`explicit`) | 0.1.7 |
+| Pairing with a link or a code of 8 digits (B7, [issue 24](https://github.com/angeeinstein/rd6024-controller/issues/24)), faster live values while somebody watches (B4), large buffers in the external memory (B8) | 0.1.8 |
+| STOP answers with what the supply confirms (B1), `save_sequence` and whole programs in a call (B2), events that clear alarms (B3), `wait_until` beside other actions (B5), the panels for programs, charging and recordings (B9 to B11), lists and checks in the dashboard's forms (B12, B13), who asked (B15), ranges that follow the limits (B17), a link to the controller's page (B18) | 0.1.9 |
 
 The code: `src/bench/bench_device.cpp` (actions, live values, events; portable),
+`src/bench/bench_shapes.cpp` (the controller's answers in the form of Benchlink's panels),
 `src/app/benchlink_service.cpp` (tasks, settings), `src/core/bench_rules.cpp` (the checks and the rule
 for a lost connection), `test_bench/` (the tests).
 
@@ -45,7 +44,10 @@ library 0.2.0, the hub and the dashboard.
 
 - Every setpoint passes the same guard as everywhere else, with the same limits.
 - **STOP** from Benchlink does exactly what the STOP button does: output off, everything ends, and
-  the output stays locked until somebody releases it.
+  the output stays locked until somebody releases it. It is given first, before anything else is
+  looked at. The answer then waits up to 2 s for the supply: "the output is off, confirmed", or an error
+  that says that STOP is active but the output is not known to be off.
+- A STOP can be released only while the supply answers and reads "off".
 - While a charge or a program controls the output, `set_output` is refused with a sentence that
   says why.
 - **Releasing a STOP or a tripped protection** is always its own action, for people and AI agents
@@ -58,6 +60,9 @@ library 0.2.0, the hub and the dashboard.
 - An action says "the output is off", "stored" or "reset" only once the supply was read back so, for up
   to 5 s. Otherwise the answer says that the supply has not confirmed it.
 - A value that is not known is sent as "unknown", never as 0.
+- **Who asked** is in the controller's events: "Benchlink (Claude)", or the person's login name. What
+  has no event of its own (output on or off, a changed battery, a started program, …) gets one,
+  `benchlink_action`. It stays in the controller: Benchlink has its own log.
 
 ### Actions
 
@@ -81,7 +86,22 @@ exactly this), **dashboard** (only a person). A person in the dashboard may alwa
 | | `set_supply_settings` (backlight, buzzer, output on at power-up, …) | ask first |
 | | `check_update`, `install_update` (refused while the output is on) | dashboard |
 
-A sweep is a program (`run_sequence` takes a stored one or a whole program in the call).
+A sweep is a program. `check_sequence` and `run_sequence` take a stored one (`sequence_id`) or a whole
+program in the call (`program`), in the form of [automation.md](automation.md) "Program format".
+
+**`wait_until`** changes nothing and runs beside the other actions. `what` is `charge_end`,
+`program_end`, `output_off`, or a reading of `get_status` (`voltage_v`, `current_a`, `power_w`,
+`battery_v`, `temp_probe_c`). A reading has `above`, `below` and/or `within` (its highest and lowest
+value over `for_s` are at most this far apart), and `for_s` says how long it must hold. After `timeout_s`
+(1 to 280, normally 60) it answers `"reached": false` and can be called again. A reading that is missing
+or old never counts. A STOP or a protection that trips meanwhile ends the waiting for a reading.
+
+**Answers in Benchlink's form** (`battery_charger/1`, `sequencer/1`, `recorder/1`, in its
+`docs/traits/README.md`): times in seconds, `active` in each status, the results of a program as named
+columns with units. The controller's own API is unchanged.
+
+**Ranges** in the description (such as 0 to 30 V for `set_output`) end at the limits in force and follow
+them at once. The guard checks every setpoint all the same.
 
 **Not offered on purpose:**
 
@@ -96,7 +116,10 @@ A sweep is a program (`run_sequence` takes a stored one or a whole program in th
   `temp.int`, `temp.ext`, `bat.v`, `bat.ah`, `bat.wh`, `charge.soc`, `run.progress`. One sample a
   second, four a second while somebody watches (B4).
 - Events: everything in the controller's own event list from "info" up, with the same names and
-  levels. A cleared condition clears its alarm in the dashboard too (B3).
+  levels, except `benchlink_*` ones about the connection and who asked. An event that ends a condition
+  clears its alarm in the dashboard (B3): `protection_reset` clears `protection_tripped`,
+  `stop_released` clears `stop`, `link_restored` clears `link_lost`, the start of a charge or a
+  program clears how the last one ended, and so on. This is only a display and releases nothing.
 
 ## Part B: suggested changes in Benchlink
 

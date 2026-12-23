@@ -91,6 +91,21 @@ class AwayOff {
   bool told_ = false;
 };
 
+// "Wait until a reading is above, below or steady" (the action wait_until). A reading that is not known
+// is no value: it never fulfils anything, and the time it must hold starts again.
+class WaitRule {
+ public:
+  std::optional<float> above, below;  // both: between them
+  std::optional<float> within;        // steady: largest minus smallest reading over for_ms
+  int64_t for_ms = 0;
+
+  bool step(int64_t now_ms, std::optional<float> v);  // true: fulfilled now
+
+ private:
+  int64_t since_ms_ = -1;
+  float lo_ = 0, hi_ = 0;
+};
+
 // Remembers a tripped protection until it was reset. The supply itself forgets it at the next "output
 // off", also at one that was not meant as a reset (docs/spec/benchlink.md: only reset_protection
 // releases a trip). When the output reads on again without a trip, a person switched it on at the

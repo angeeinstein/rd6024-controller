@@ -481,7 +481,15 @@ void count_tag_failure_locked(uint32_t tag) {
 char g_stop_names[4][48] = {};
 std::atomic<uint8_t> g_stop_name_slot{0};
 
+// Who asked through Benchlink ("Benchlink (Claude)"), for the events of the calls that this task makes.
+// Another task's calls (the output's "off" while Benchlink is away) are not that person's. Under g_mtx.
+char g_bench_name[48] = "";
+TaskHandle_t g_bench_task = nullptr;
+
 const char *source_phrase(int src) {
+    if (src == PSU_SRC_BENCHLINK && g_bench_name[0] != '\0' && g_bench_task == xTaskGetCurrentTaskHandle()) {
+        return g_bench_name;
+    }
     switch (src) {
         case PSU_SRC_REMOTE: return g_remote_name;
         case PSU_SRC_BUTTON: return "the button";
@@ -552,7 +560,7 @@ void apply_pending_stop_locked() {
     char text[120];
     const int stop_src = g_stop_src.load();
     char who[48];
-    if (stop_src == PSU_SRC_REMOTE) {
+    if (stop_src == PSU_SRC_REMOTE || stop_src == PSU_SRC_BENCHLINK) { // both always give a name
         snprintf(who, sizeof(who), "%s", g_stop_names[g_stop_name_slot.load() & 3]);
     } else {
         snprintf(who, sizeof(who), "%s", source_phrase(stop_src));
@@ -4740,6 +4748,12 @@ void psu_service_remote_name(const char *name, uint32_t tag) {
     snprintf(g_remote_name, sizeof(g_remote_name), "%s", name != nullptr ? name : "an instrument interface");
     g_writer_tag = tag;
     g_writer_task = xTaskGetCurrentTaskHandle();
+}
+
+void psu_service_bench_name(const char *name) {
+    Lock lock; // source_phrase() reads them under the same mutex
+    snprintf(g_bench_name, sizeof(g_bench_name), "%s", name != nullptr ? name : "");
+    g_bench_task = xTaskGetCurrentTaskHandle();
 }
 
 void psu_service_stop_named(psu_source_t src, const char *name) {

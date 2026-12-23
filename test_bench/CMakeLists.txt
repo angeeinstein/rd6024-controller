@@ -39,7 +39,7 @@ file(WRITE ${CMAKE_BINARY_DIR}/benchlink_dir.txt "${BENCHLINK_DIR}")
 add_subdirectory(${BENCHLINK_DIR}/firmware/host ${CMAKE_BINARY_DIR}/benchlink EXCLUDE_FROM_ALL)
 
 file(GLOB CORE CONFIGURE_DEPENDS ${SRC}/core/*.cpp)
-add_executable(sim_controller sim_controller.cpp ${SRC}/bench/bench_device.cpp ${SRC}/bench/bench_pair.cpp ${CORE})
+add_executable(sim_controller sim_controller.cpp ${SRC}/bench/bench_device.cpp ${SRC}/bench/bench_pair.cpp ${SRC}/bench/bench_shapes.cpp ${CORE})
 target_include_directories(sim_controller PRIVATE ${SRC}/bench ${SRC}/core)
 target_link_libraries(sim_controller PRIVATE benchlink)
 target_compile_options(sim_controller PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter

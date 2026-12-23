@@ -21,6 +21,7 @@
 
 #include <Benchlink.h>
 
+#include "bench_rules.h"
 #include "events.h"
 #include "mqtt_payloads.h"
 
@@ -37,7 +38,7 @@ enum class Op : uint8_t {
   limits_set, preset_put,
   profiles, batteries, battery_create, battery_update, battery_delete, battery_history,
   charge_check, charge_start,
-  programs, program_get, program_delete, run_check, run_start, run_results,
+  programs, program_get, program_create, program_update, program_delete, run_check, run_start, run_results,
   recordings, recording_start, recording_stop, recording_marker, recording_delete, recording_data,
   recording_csv, history_recent, history_long,
 };
@@ -50,6 +51,7 @@ struct Request {
   std::string id;      // the battery, program or recording
   std::string body;    // the JSON body, in the form of docs/spec/api.md
   std::string query;   // "from_s=0&max_points=500" (recording data, CSV)
+  std::string by;      // who asked: the AI agent's name, else the person's login; "" when not known
 };
 
 // A text that grows (a list, a CSV). Unlike std::string it says when there is no memory instead of
@@ -84,6 +86,7 @@ struct Answer {
   Text json;           // the answer's JSON (also with some refusals: {"error", "check"})
   std::string text;    // the sentence of a refusal, or a sentence to go with a 200
   bool csv = false;    // `json` holds CSV
+  std::string file;    // and this is the file's name
 };
 
 // The supply as it is now. Nothing known is nullopt, never 0.
@@ -115,7 +118,7 @@ class Backend {
  public:
   virtual ~Backend() = default;
   virtual void view(View& out) = 0;
-  virtual void stop() = 0;  // STOP: at once, never waits, always accepted
+  virtual void stop(const std::string& by) = 0;  // STOP: at once, never waits, always accepted
   virtual void quick(const Request& r, Answer& a) = 0;
   // Takes the work; its answer comes through BenchDevice::done(ticket). False: another one is still
   // running, or no memory.
@@ -131,9 +134,17 @@ class Backend {
 
 struct Identity {
   std::string hub, device_id, key;
-  std::string firmware;       // "0.1.7"
+  std::string firmware;       // "0.1.9"
+  std::string local_url;      // the controller's own page, "http://192.0.2.10"; "" when not known
   uint32_t off_after_s = 0;   // for the description: what happens when the connection is lost
 };
+
+// "Benchlink (Claude)", for the controller's events; "Benchlink" when it is not known who asked. Without
+// control characters and at most 44 bytes: the name comes from outside.
+std::string who(const std::string& by);
+// What a request has changed, in a few words, for the controller's event log ("charge started"). nullptr:
+// nothing, or the controller's own event says who it was already.
+const char* deed(const Request& q);
 
 class BenchDevice {
  public:
@@ -146,6 +157,8 @@ class BenchDevice {
   // Call every few ms. Blocks only while a connection is made (TLS).
   void tick(int64_t now_ms);
   void done(uint32_t ticket, Answer&& a);
+  // The controller got another address.
+  void local_url(const std::string& url);
   // One of the controller's events; utc (ISO 8601) or nullptr when the clock is not set.
   void event(const Event& e, const char* utc);
 
@@ -156,7 +169,9 @@ class BenchDevice {
   using Args = benchlink::Args;
   using Reply = benchlink::Reply;
 
-  enum class Wait : uint8_t { none, work, settle, update };
+  enum class Wait : uint8_t { none, work, settle, update, stop, until };
+  // What wait_until waits for: an end, or a reading.
+  enum class Until : uint8_t { charge_end, program_end, output_off, voltage_v, current_a, power_w, battery_v, temp_probe_c };
   struct Open {
     Wait wait = Wait::none;
     Op op = Op::info;
@@ -167,6 +182,10 @@ class BenchDevice {
     std::optional<float> v_set, i_set;     // before new limits: which setpoints were lowered
     std::optional<bool> on;                // what set_output was asked for
     bool off_only = false;                 // and nothing but "off"
+    Until until = Until::charge_end;       // wait_until
+    WaitRule rule;
+    int64_t since_ms = 0;
+    bool stopped = false, tripped = false;  // was so when the waiting began
     Reply reply;
   };
 
@@ -177,6 +196,7 @@ class BenchDevice {
   void add_batteries();
   void add_programs();
   void add_program_runs();
+  void add_waiting();
   void add_recording();
   void add_recording_data();
   void add_controller();
@@ -188,6 +208,13 @@ class BenchDevice {
                     bool off_only = false);
   void respond(Op op, Reply& r, Answer& a);
   void finish_settled(Open& o, bool in_time);
+  void quick(Reply& r, Request& q, Answer& a);
+  static const char* program_of(Args& a, JsonObject to);
+  void start_waiting(Args& a, Reply& r);
+  void step_waiting(Open& o);
+  void finish_waiting(Open& o, bool reached, std::string text);
+  void finish_stop(Open& o, bool in_time);
+  void apply_limits();
   Open* open_slot();
   bool blocked(Reply& r, bool switches_on);
   void stop_running(Reply& r, Op op);
@@ -198,7 +225,10 @@ class BenchDevice {
 
   Backend& be_;
   Ratings rat_;
+  benchlink::JsonMemory mem_;  // big documents go to the external memory
   benchlink::Device dev_;
+  std::string local_url_;
+  std::optional<Limits> ranges_;  // the limits that the description's ranges follow
   View view_;
   int64_t now_ms_ = 0, viewed_ms_ = -1;
   int64_t stop_since_ms_ = -1, trip_since_ms_ = -1;

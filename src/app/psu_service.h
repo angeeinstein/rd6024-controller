@@ -165,7 +165,10 @@ int psu_service_clock_set(psu_source_t src, int year, int month, int day, int ho
 // instruments task right before each call it makes with PSU_SRC_REMOTE (it is the only caller with
 // that source): the writes the call queues carry the tag (only writes queued from that task).
 void psu_service_remote_name(const char *name, uint32_t tag);
-// STOP from an instrument interface, named in the event. Lock-free like psu_service_stop().
+// The name events use for PSU_SRC_BENCHLINK in the calls that this task makes from now on; NULL ends it.
+void psu_service_bench_name(const char *name);
+// STOP from an instrument interface or Benchlink (which never use psu_service_stop()), named in the event.
+// Lock-free like psu_service_stop().
 void psu_service_stop_named(psu_source_t src, const char *name);
 // Writes with this tag that failed since boot (0 for tag 0).
 uint32_t psu_service_write_failures_for(uint32_t tag);

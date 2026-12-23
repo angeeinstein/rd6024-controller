@@ -829,6 +829,7 @@ the events. **STOP** from Benchlink is `POST /api/stop`.
 **Events:** `benchlink_connected` (info), `benchlink_disconnected` (warning: a connection was lost,
 with the reason), `benchlink_failed` (warning: the first failed attempt after a start or a change;
 then quiet until a connection succeeds), `benchlink_changed` (info, never the key),
+`benchlink_action` (info: what somebody changed through Benchlink, and who, where no other event says so),
 `benchlink_lost_off` (warning: the output was switched off after `off_after_s` and reads off; alarm,
 once per absence: it is not confirmed off after 10 s, it is tried again every 10 s).
 

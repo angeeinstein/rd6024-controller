@@ -75,6 +75,7 @@ class ConformTest(unittest.IsolatedAsyncioTestCase):
         task = asyncio.ensure_future(tool.run())
         await asyncio.wait_for(tool.listening.wait(), 5)
         sim = Sim(tool.port)
+        await sim.do("real on")
         try:
             report = await asyncio.wait_for(task, 100)
         finally:
@@ -97,7 +98,7 @@ class Hub:
     async def handler(self, ws):
         self.hello = json.loads(await ws.recv())
         await ws.send(json.dumps({"type": "welcome", "protocol": 1, "device_id": self.hello["device_id"], "server_time": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-                                  "ping_interval_s": 1, "offline_after_s": 60, "max_frame_bytes": 262144, "chunk_bytes": 49152, "features": ["telemetry", "event_levels"], "telemetry_interval_s": 1}))
+                                  "ping_interval_s": 1, "offline_after_s": 60, "max_frame_bytes": 262144, "chunk_bytes": 49152, "features": ["telemetry", "event_levels", "telemetry_live", "files", "manifest"], "telemetry_interval_s": 1}))
         self.ws = ws
         self.connected.set()
         try:
@@ -126,16 +127,16 @@ class Hub:
             except asyncio.TimeoutError:
                 pass
 
-    async def send(self, action, args=None):
+    async def send(self, action, args=None, by=None):
         self.n += 1
-        await self.ws.send(json.dumps({"type": "request", "id": f"h-{self.n}", "action": action, "args": args or {}, "timeout_ms": 30000}))
+        await self.ws.send(json.dumps({"type": "request", "id": f"h-{self.n}", "action": action, "args": args or {}, "timeout_ms": 30000, **({"by": by} if by else {})}))
         return f"h-{self.n}"
 
     async def answer(self, rid, timeout=5.0):
         return await self.wait_for(lambda m: m.get("type") == "response" and m.get("id") == rid, timeout)
 
-    async def call(self, action, args=None):
-        return await self.answer(await self.send(action, args))
+    async def call(self, action, args=None, by=None):
+        return await self.answer(await self.send(action, args, by))
 
 
 class DeviceTest(unittest.IsolatedAsyncioTestCase):
@@ -185,9 +186,9 @@ class OutputTest(DeviceTest):
         o = (await self.ok("set_output", {"voltage_v": 5, "current_a": 2, "enabled": True}))["outputs"][0]
         self.assertGreater(time.monotonic() - t0, 0.12)  # answered once the supply has it
         self.assertEqual((o["enabled"], o["v_set"], o["i_set"], o["v_meas"], o["mode"]), (True, 5, 2, 5, "CV"))
-        await self.refused("set_output", {"voltage_v": 31}, "limit")
+        await self.refused("set_output", {"voltage_v": 31}, "<= 30")  # the range follows the limits
         await self.refused("set_output", {}, "Give voltage_v")
-        await self.refused("set_output", {"voltage_v": 61}, "60")  # the supply's own range
+        await self.refused("set_output", {"voltage_v": 61}, "<= 30")  # above the limit in force
         self.assertEqual((await self.out())["v_set"], 5)
 
     async def test_the_supply_does_not_take_it(self):
@@ -207,7 +208,10 @@ class OutputTest(DeviceTest):
         await self.ok("set_output", {"enabled": True})
         await self.sim.do("slow 3000")
         waiting = await self.hub.send("list_recordings")
-        self.assertTrue((await self.hub.call("emergency_stop"))["ok"])
+        r = await self.hub.call("emergency_stop", by={"source": "mcp", "user": "octocat", "client": "Claude"})
+        self.assertTrue(r["ok"])
+        self.assertIn("confirmed by the supply", json.dumps(r))
+        await self.sim.seen("STOP by Claude")
         self.assertFalse((await self.hub.answer(waiting))["ok"])  # ended by the STOP
         self.assertFalse((await self.out())["enabled"])
         for action, args in (("set_output", {"enabled": True}), ("set_output", {"voltage_v": 3}), ("recall_preset", {"n": 1}), ("start_charge", {"battery_id": "b1", "terminal": "battery"}),
@@ -217,6 +221,14 @@ class OutputTest(DeviceTest):
         st = await self.ok("release_stop")
         self.assertEqual((st["stop_active"], st["outputs"][0]["enabled"]), (False, False))
         self.assertTrue((await self.ok("set_output", {"enabled": True}))["outputs"][0]["enabled"])
+
+    async def test_a_stop_is_not_released_while_the_output_is_not_known(self):
+        await self.sim.do("link off")
+        await self.refused("emergency_stop", None, "STOP is active", "does not answer")
+        await self.refused("release_stop", None, "stays active")
+        await self.sim.do("link on")
+        self.assertTrue((await self.ok("get_status"))["stop_active"])
+        self.assertFalse((await self.ok("release_stop"))["stop_active"])
 
     async def test_a_tripped_protection(self):
         await self.ok("set_output", {"enabled": True})
@@ -283,7 +295,9 @@ class OutputTest(DeviceTest):
         self.assertIn("No charge was running", json.dumps(await self.hub.call("stop_charge")))
         self.assertIn("has not confirmed", json.dumps(await self.hub.call("set_output", {"enabled": False})))
         self.assertIn("has not confirmed", json.dumps(await self.hub.call("save_preset", {"n": 1, "voltage_v": 5, "current_a": 1, "ovp_v": 6, "ocp_a": 2})))
-        await self.hub.call("emergency_stop")
+        t0 = time.monotonic()
+        await self.refused("emergency_stop", None, "STOP is active", "not confirmed")
+        self.assertLess(time.monotonic() - t0, 2.4)
         r = json.dumps(await self.hub.call("release_stop"))
         self.assertIn("has not confirmed", r)
         self.assertNotIn("stays off", r)
@@ -321,11 +335,157 @@ class OutputTest(DeviceTest):
         self.assertEqual((await self.ok("get_limits"))["v_max"], 10)
         await self.refused("set_limits", {}, "Give")
 
+    async def test_the_ranges_follow_the_limits(self):
+        def top(manifest, action, arg):
+            return next(a for a in manifest["actions"] if a["name"] == action)["input_schema"]["properties"][arg]["maximum"]
+
+        self.assertEqual(top(self.hub.hello["manifest"], "set_output", "voltage_v"), 30)
+        self.hub.msgs.clear()
+        await self.ok("set_limits", {"v_max": 10})
+        m = (await self.hub.wait_for(lambda m: m.get("type") == "manifest"))["manifest"]
+        self.assertEqual((top(m, "set_output", "voltage_v"), top(m, "run_constant_power", "v_max"), top(m, "set_limits", "v_max")), (10, 10, 60))
+        await self.refused("set_output", {"voltage_v": 11}, "<= 10")
+
+    async def test_the_controllers_own_page(self):
+        self.assertEqual(self.hub.hello["manifest"]["local_url"], "http://192.0.2.10")
+        await self.sim.do("url http://192.0.2.11")
+        m = await self.hub.wait_for(lambda m: m.get("type") == "manifest")
+        self.assertEqual(m["manifest"]["local_url"], "http://192.0.2.11")
+
+    async def test_live_values_while_somebody_watches(self):
+        await self.hub.ws.send(json.dumps({"type": "telemetry_live", "on": True, "period_s": 0.25, "for_s": 60}))
+        await asyncio.sleep(0.5)
+        self.hub.msgs.clear()
+        await asyncio.sleep(2)
+        self.assertGreaterEqual(sum(len(m["samples"]) for m in self.hub.msgs if m["type"] == "telemetry"), 6)
+
+    async def test_an_event_that_resolves_an_alarm(self):
+        for name, clears in (("protection_reset", ["protection_tripped"]), ("stop_released", ["stop", "output_on_during_stop"]), ("limits_changed", None)):
+            await self.sim.do(f"event info {name} Text.")
+            m = await self.hub.wait_for(lambda m: m.get("name") == name)
+            self.assertEqual(m.get("clears"), clears)
+
     async def test_events_and_levels(self):
         for line, level in (("event alarm protection_tripped OVP tripped.", "alarm"), ("event info limits_changed New limits.", "warning")):
             await self.sim.do(line)
             m = await self.hub.wait_for(lambda m: m.get("name") == line.split()[2])
             self.assertEqual((m["level"], m["data"]["message"], m["data"]["utc"]), (level, line.split(" ", 3)[3], "2026-12-23T10:00:00Z"))
+
+
+# loops four deep, as deep as a program may go
+PROGRAM = {"format": 1, "name": "Loops", "max_duration_s": 600, "abort_if": [{"what": "i", "above": 1.5, "for_s": 2}],
+           "steps": [{"set": {"v": 5, "i": 1, "on": True}}, {"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [{"repeat": {"times": 2, "steps": [{"hold": {"time_s": 1}}]}}]}}]}}]}}]}
+
+
+class JobTest(DeviceTest):
+    """Answers in the form of Benchlink's battery_charger/1, sequencer/1 and recorder/1, and wait_until."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.sim.do("real on")
+
+    async def test_a_charge(self):
+        self.assertEqual((await self.ok("get_charge_status"))["active"], False)
+        c = await self.ok("check_charge", {"battery_id": "b1", "terminal": "battery"})
+        self.assertEqual((c["ok"], c["message"]), (False, "This looks like 3 cells, not 4."))
+        s = await self.ok("start_charge", {"battery_id": "b1", "terminal": "battery"})
+        self.assertEqual({k: s[k] for k in ("active", "phase", "text", "soc", "elapsed_s", "remaining_s", "outcome")},
+                         {"active": True, "phase": "cc", "text": "Charging at 2.50 A.", "soc": 0.48, "elapsed_s": 1.2, "remaining_s": None, "outcome": "running"})
+        self.assertNotIn("elapsed_ms", s)
+        self.assertEqual((await self.ok("get_charge_history", {"battery_id": "b1"}))["charges"][0]["ah"], 3.2)
+        self.assertEqual((await self.ok("stop_charge"))["active"], False)
+
+    async def test_a_program(self):
+        self.assertEqual((await self.ok("list_sequences"))["sequences"][0]["id"], "builtin:soft-start-12v")
+        self.assertEqual((await self.ok("save_sequence", {"program": PROGRAM}))["id"], "p3")
+        self.assertTrue((await self.ok("check_sequence", {"program": PROGRAM}))["ok"])
+        s = await self.ok("run_sequence", {"program": PROGRAM})
+        self.assertEqual({k: s[k] for k in ("active", "state", "name", "step", "steps", "progress", "elapsed_s", "remaining_s")},
+                         {"active": True, "state": "running", "name": "Sweep", "step": 1, "steps": 2, "progress": 0.25, "elapsed_s": 15, "remaining_s": None})
+        s = await self.ok("stop_sequence")
+        self.assertEqual((s["active"], s["state"], s["progress"], s["step"]), (False, "done", 1, None))
+        r = await self.ok("get_sequence_results")
+        self.assertEqual([c["name"] for c in r["columns"]], ["step", "v_set", "i_set", "time", "samples", "cc", "at_stop", "p", "v", "i"])
+        self.assertEqual((r["name"], r["rows"]), ("Sweep", [[2, 5, 1, 1.5, 3, False, False, 0.5, 4.99, 0.1]]))
+        for args in ({}, {"sequence_id": "p1", "program": PROGRAM}):
+            await self.refused("run_sequence", args, "either sequence_id")
+            c = await self.ok("check_sequence", args)
+            self.assertFalse(c["ok"])
+            self.assertIn("either sequence_id", c["message"])
+
+    async def test_recordings(self):
+        r = (await self.ok("list_recordings"))["recordings"]
+        self.assertEqual([(x["id"], x["active"], "cover" in x) for x in r], [("r2", True, False), ("r1", False, False)])
+        self.assertTrue((await self.ok("start_recording"))["active"])
+        self.assertFalse((await self.ok("stop_recording"))["active"])
+        f = next(i for i in (await self.hub.call("get_recording_csv", {"recording_id": "r1"}))["content"] if i["type"] == "file")
+        self.assertEqual((f["name"], f["mime_type"], base64.b64decode(f["data"])), ("Old_2026-12-18_100000.csv", "text/csv", b"time,V\n0,1\n"))
+
+    async def test_who_asked(self):
+        await self.hub.call("list_batteries", by={"source": "mcp", "user": "octocat", "client": "Claude"})
+        await self.sim.do("real off")
+        await self.hub.call("list_batteries", by={"source": "dashboard", "user": "octocat"})
+        await self.sim.seen("by=Benchlink (octocat) did=-")
+        await self.hub.call("delete_battery", {"battery_id": "b1"}, by={"source": "mcp", "user": "octocat", "client": "A very long name\nof an agent that goes on and on"})
+        await self.sim.seen("by=Benchlink (A very long nameof an agent that) did=battery deleted")
+
+    async def test_the_dashboard_gets_its_lists_and_checks(self):
+        acts = {a["name"]: a for a in self.hub.hello["manifest"]["actions"]}
+        self.assertEqual((acts["start_charge"]["check_action"], acts["run_sequence"]["check_action"]), ("check_charge", "check_sequence"))
+        self.assertTrue(acts["wait_until"]["concurrent"])
+        self.assertEqual({n for n, a in acts.items() if a.get("concurrent")}, {"wait_until"})
+        for action, arg, source in (("start_charge", "battery_id", "list_batteries"), ("run_sequence", "sequence_id", "list_sequences"), ("get_recording_csv", "recording_id", "list_recordings"), ("save_battery", "profile_id", "list_charge_profiles")):
+            self.assertEqual(acts[action]["input_schema"]["properties"][arg]["ui"]["options_from"]["action"], source)
+        self.assertLess(len(json.dumps(self.hub.hello["manifest"])), 55000)  # the hub takes 65536
+
+    async def test_waiting_for_the_end_of_a_charge(self):
+        r = await self.ok("wait_until", {"what": "charge_end"})
+        self.assertEqual((r["reached"], r["charge"]["active"]), (True, False))
+        await self.ok("start_charge", {"battery_id": "b1", "terminal": "battery"})
+        waiting = await self.hub.send("wait_until", {"what": "charge_end", "timeout_s": 20})
+        await asyncio.sleep(0.3)
+        self.assertTrue((await self.ok("list_batteries"))["batteries"])  # it holds up nobody
+        self.assertFalse(any(m.get("id") == waiting for m in self.hub.msgs))
+        await self.sim.do("charge off")
+        r = self.data(await self.hub.answer(waiting))
+        self.assertTrue(r["reached"])
+        self.assertIn("The charge has ended", r["message"])
+
+    async def test_waiting_for_a_reading(self):
+        await self.sim.do("volts 1")
+        waiting = await self.hub.send("wait_until", {"what": "voltage_v", "above": 4, "for_s": 0.5, "timeout_s": 10})
+        await asyncio.sleep(0.8)
+        t0 = time.monotonic()
+        await self.sim.do("volts 5")
+        r = self.data(await self.hub.answer(waiting))
+        self.assertGreater(time.monotonic() - t0, 0.45)
+        self.assertEqual((r["reached"], r["status"]["outputs"][0]["v_meas"]), (True, 5))
+        r = await self.ok("wait_until", {"what": "voltage_v", "within": 0.1, "for_s": 1})
+        self.assertTrue(r["reached"])
+        self.assertGreaterEqual(r["waited_s"], 1)
+        r = await self.ok("wait_until", {"what": "current_a", "above": 9, "timeout_s": 1})
+        self.assertEqual((r["reached"], r["waited_s"]), (False, 1))
+        await self.sim.do("link off")
+        r = await self.ok("wait_until", {"what": "voltage_v", "above": 4, "timeout_s": 1})
+        self.assertFalse(r["reached"])  # an old value is no value
+        self.assertIn("does not answer", r["message"])
+
+    async def test_a_stop_ends_the_waiting(self):
+        for how in ("stop", "trip OCP"):
+            waiting = await self.hub.send("wait_until", {"what": "current_a", "above": 9})
+            await asyncio.sleep(0.4)
+            await self.sim.do(how)
+            r = self.data(await self.hub.answer(waiting))
+            self.assertFalse(r["reached"])
+            self.assertIn("the waiting ends", r["message"])
+        waiting = await self.hub.send("wait_until", {"what": "current_a", "above": 9})
+        await asyncio.sleep(0.2)
+        self.assertTrue((await self.hub.call("emergency_stop"))["ok"])
+        self.assertFalse((await self.hub.answer(waiting))["ok"])
+
+    async def test_a_wait_that_makes_no_sense(self):
+        for args, part in (({"what": "current_a"}, "Give above"), ({"what": "charge_end", "above": 1}, "for a reading"), ({"what": "voltage_v", "within": 0}, "above 0"), ({"what": "voltage_v", "within": 0.1, "for_s": 0}, "for_s"), ({"what": "voltage_v", "above": 1, "for_s": 60}, "longer than")):
+            await self.refused("wait_until", args, part)
 
 
 class RequestTest(DeviceTest):
@@ -350,10 +510,14 @@ class RequestTest(DeviceTest):
             ("get_charge_history", {"battery_id": "b2"}, "battery_history", {"id": "b2"}),
             ("list_sequences", {}, "programs", {}),
             ("get_sequence", {"sequence_id": "p3"}, "program_get", {"id": "p3"}),
+            ("save_sequence", {"program": PROGRAM}, "program_create", {"body": PROGRAM}),
+            ("save_sequence", {"program": PROGRAM, "sequence_id": "p3"}, "program_update", {"id": "p3", "body": PROGRAM}),
             ("delete_sequence", {"sequence_id": "p3"}, "program_delete", {"id": "p3"}),
+            ("check_sequence", {"program": PROGRAM}, "run_check", {"body": {"program": PROGRAM}}),
+            ("run_sequence", {"program": PROGRAM, "record": True}, "run_start", {"body": {"program": PROGRAM, "record": {}}}),
             ("check_sequence", {"sequence_id": "p3"}, "run_check", {"body": {"program_id": "p3"}}),
             ("run_sequence", {"sequence_id": "p3", "revision": "1a2b", "record": True}, "run_start", {"body": {"program_id": "p3", "revision": "1a2b", "record": {}}}),
-            ("run_constant_power", {"target_w": 5, "v_max": 12, "i_max": 1, "adjust": "V", "duration_s": 60}, "run_start", {"body": {"power": {"target_w": 5, "v_max": 12, "i_max": 1, "adjust": "v", "duration_s": 60}}}),
+            ("run_constant_power", {"target_w": 5, "v_max": 12, "i_max": 1, "adjust": "V", "duration_s": 60, "abort_if": [{"what": "temp", "above": 60}]}, "run_start", {"body": {"power": {"target_w": 5, "v_max": 12, "i_max": 1, "adjust": "v", "duration_s": 60, "abort_if": [{"what": "temp", "above": 60}]}}}),
             ("get_sequence_status", {}, "run_get", {}),
             ("get_sequence_results", {}, "run_results", {}),
             ("stop_sequence", {}, "run_stop", {}),
@@ -377,11 +541,11 @@ class RequestTest(DeviceTest):
                 if op in ("preset_put", "charge_stop", "run_stop"):  # these answer with the state after it
                     self.assertIn("outputs", got)
                     line = await self.sim.seen(f'got {{"op":"{op}"')
-                    got = json.loads(line.split("got ", 1)[1])
+                    got = json.loads(line.split("got ", 1)[1].split(" by=")[0])
                 self.assertEqual(got["op"], op)
                 self.assertEqual({k: v for k, v in got.items() if k != "op" and v}, want)
         # Every action of the manifest is in the table above or has its own test.
-        own = {"get_status", "set_output", "release_stop", "reset_protection", "set_protection", "recall_preset", "get_limits", "set_limits", "set_supply_settings", "emergency_stop"}
+        own = {"get_status", "set_output", "release_stop", "reset_protection", "set_protection", "recall_preset", "get_limits", "set_limits", "set_supply_settings", "emergency_stop", "wait_until"}
         names = {a["name"] for a in self.hub.hello["manifest"]["actions"]}
         self.assertEqual(names - own - {c[0] for c in cases}, set())
 
