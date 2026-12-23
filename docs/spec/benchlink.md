@@ -6,9 +6,9 @@ and this controller takes it over step by step.**
 
 | Built now | Next, with library 0.10.0 |
 |---|---|
-| The connection, its settings page, and the setting for a lost connection | Live values while somebody watches (B4), a link to the controller's page in the dashboard |
+| The connection, its settings page, and the setting for a lost connection | A link to the controller's page in the dashboard |
 | Pairing with a link or a code of 8 digits ([issue 24](https://github.com/angeeinstein/rd6024-controller/issues/24)); a key by hand still works | The panels for a charger, programs and recordings |
-| 44 actions and STOP, 15 live values every second, events | `wait_until` (B5), `save_sequence` and a whole program in a call (B2) |
+| 44 actions and STOP, 15 live values every second, or four times a second while somebody watches (B4), events | `wait_until` (B5), `save_sequence` and a whole program in a call (B2) |
 | Releasing a STOP and resetting a protection as actions of their own (`explicit`) | STOP answering only when the output is confirmed off (B1), "by whom" in the events (B15), clearing alarms in the dashboard (B3) |
 
 The code: `src/bench/bench_device.cpp` (actions, live values, events; portable),

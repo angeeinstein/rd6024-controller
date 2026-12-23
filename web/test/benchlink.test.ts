@@ -130,11 +130,15 @@ describe('mock: Benchlink', () => {
     advance(1000);
     expect(view()).toMatchObject({ enabled: true, hub: 'wss://benchlink.example.com', device_id: 'rd6024', key_set: true, pair: { state: 'done', text: 'Paired with benchlink.example.com as rd6024.' } });
     expect(JSON.stringify([r.body, view(), call('GET', '/api/config').body])).not.toContain(SECRET);
+    expect(pair({ link: '' }).status).toBe(422);
+    expect(pair({ link: `benchlink://pair?hub=wss%3A%2F%2Fbenchlink.example.com&t=${SECRET}` }).status).toBe(202);
+    advance(1000);
+    expect(view()).toMatchObject({ hub: 'wss://benchlink.example.com', device_id: 'rd6024-2', pair: { state: 'done' } });
     for (const [end, again] of [['refused', false], ['unreachable', true], ['nvs', false]] as const) {
       hook({ benchlink_pair: end });
       expect(pair({ code: '1234 5678', hub: 'other.example.com' }).status).toBe(202);
       advance(1000);
-      expect(view()).toMatchObject({ hub: 'wss://benchlink.example.com', device_id: 'rd6024', key_set: true, pair: { state: 'failed', again } });
+      expect(view()).toMatchObject({ hub: 'wss://benchlink.example.com', device_id: 'rd6024-2', key_set: true, pair: { state: 'failed', again } });
     }
   });
 

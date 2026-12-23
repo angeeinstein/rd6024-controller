@@ -771,14 +771,16 @@ events) is in `docs/spec/benchlink.md`.
 |---|---|---|
 | `GET /api/benchlink` | | `{"benchlink": <benchlink>}` |
 | `PUT /api/benchlink` | partial `<benchlink config>` | 200 `{"benchlink"}`; 401 without admin; 422 with a sentence; 409 while the Benchlink task is not running; 500 when NVS could not store it (nothing changed) |
-
 | `POST /api/benchlink/pair` | `{"link": "https://…/device/connect/pair#…"}` or `{"code": "1234 5678", "hub": "benchlink.example.com"}` | 202 `{"benchlink"}`: pairing runs, `pair` says how it goes; 401 without admin; 422 with a sentence (nothing was sent); 409 while one runs; 503 without memory |
 
 **Pairing** asks the hub for a device ID and a key with a link or code that works once (Benchlink's
 `docs/PROTOCOL.md` 2.1). It waits up to 15 s for the hub in a task of its own. When it worked, address,
 ID and key are stored together, Benchlink is switched on and connects; `off_after_s` stays. When not,
-nothing changes. Meanwhile `PUT /api/benchlink` and a restore of a backup are refused with 409. The
-link, the code and the key are in no answer, event, log or backup.
+nothing changes. Meanwhile `PUT /api/benchlink` is refused with 409, and so is a restore of a backup
+that holds Benchlink's settings (before any of it is applied). A restart that was asked for waits for the
+pairing to end. If the power goes while the new connection is being stored, the controller may come up
+without a key, and so with Benchlink off: pair again. The link, the code and the key are in no answer,
+event, log or backup.
 
 `<benchlink config>` (every key optional):
 ```json

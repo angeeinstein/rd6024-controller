@@ -53,6 +53,7 @@ export default function BenchlinkPage() {
   const pairing = data?.pair?.state === 'running';
   useEffect(() => {
     if (!pairing) return;
+    setErrs((e) => ({ ...e, pair: undefined })); // of an earlier try
     const id = setInterval(reload, 1000);
     return () => clearInterval(id);
   }, [pairing, reload]);
@@ -75,6 +76,7 @@ export default function BenchlinkPage() {
           },
           (e: unknown) => {
             setBusy(null);
+            if (where === 'pair') reload(); // it may have started although no answer came
             throw e;
           },
         );
@@ -89,7 +91,7 @@ export default function BenchlinkPage() {
     confirmDialog(
       'Replace the connection?',
       <p>
-        The controller is connected to Benchlink already, as <b>{data.device_id}</b>. When the new pairing works, it takes its place, and Benchlink then has a new device. Delete the old one there. The supply and its output are not changed.
+        The controller is connected to Benchlink already, as <b>{data.device_id}</b>. When the new pairing works, it takes its place, and Benchlink then has a new device. Delete the old one there. Pairing itself does not change the output{data.off_after_s ? `, but without a connection it still goes off after ${offAfterText(data.off_after_s)}` : ''}.
       </p>,
       'Pair again',
       start,

@@ -3,6 +3,7 @@
 // check, sequential erase (esp_ota_begin returns at once instead of erasing 3 MB first).
 
 #include "ota.h"
+#include "benchlink_service.h"
 #include "recorder.h"
 
 #include <stdio.h>
@@ -312,6 +313,7 @@ void ota_mark_valid(void) {
 static void reboot_task(void *arg) {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(1500)); // let the HTTP answer reach the browser first
+    benchlink_hold_for_reboot(25000); // a pairing that is running (15 s, and the name server)
     // A clean reboot: the running recording and the long history write what they hold (at most a
     // few blocks; the recorder task does the writing, this task only waits).
     recorder_flush_for_reboot(5000);

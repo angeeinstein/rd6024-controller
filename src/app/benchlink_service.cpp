@@ -1224,6 +1224,12 @@ cJSON *benchlink_json(void) {
 }
 
 int benchlink_pair(const cJSON *body, char *err, size_t err_len) { return start_pairing(body, err, err_len); }
+bool benchlink_pairing(void) { return g_pairing.load(); }
+void benchlink_hold_for_reboot(uint32_t max_ms) {
+    for (uint32_t waited = 0; g_pairing.exchange(true) && waited < max_ms; waited += 100) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
 int benchlink_put(const cJSON *body, char *err, size_t err_len) { return put(body, false, err, err_len); }
 int benchlink_restore(const cJSON *body, char *err, size_t err_len) { return put(body, true, err, err_len); }
 

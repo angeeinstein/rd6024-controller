@@ -515,6 +515,10 @@ class PairTest(unittest.IsolatedAsyncioTestCase):
         ok, _, text = await self.pair(self.link())
         self.assertIn("Make a new link", text)
         self.assertFalse(ok or self.saved.exists())
+        for what, address in ((self.link() + "\n", "-"), (f"benchlink://pair?hub=ws%3A%2F%2F127.0.0.1%3A{self.port}&t={self.SECRET}#x", "-")):
+            self.assertIn("Make a new link", (await self.pair(what, address))[2])
+        self.answer = (410, {"ok": False, "error": "Unknown code 1234 5678."})
+        self.assertIn("Make a new link", (await self.pair("12345678", f"ws://127.0.0.1:{self.port}"))[2])
 
     async def test_not_reachable(self):
         self.server.close()

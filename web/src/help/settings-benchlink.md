@@ -16,7 +16,7 @@ Benchlink makes the device ID from the supply's model, such as `rd6024`, and sen
 
 **When pairing fails**, the page says why, and an existing connection stays as it was. If Benchlink was not reachable, the same link or code still works. If it was wrong, used or expired, make a new one: after 10 tries, right or wrong, no code works any more until you make a new one. If the page says that the link is used up although the pairing did not finish, delete the new device in the dashboard first.
 
-**Pairing again** makes a **new** device in Benchlink, with a new ID. The old one stays in the dashboard until you delete it there. Pairing never changes the output.
+**Pairing again** makes a **new** device in Benchlink, with a new ID. The old one stays in the dashboard until you delete it there. Pairing itself never changes the output. Only a rule under **When the connection is lost** still counts: if you chose a time there, it runs while the controller is not connected.
 
 **Enter a key by hand** is the way without pairing: in the dashboard, choose **With a device key**, tap **Copy the lines**, paste them here, and tap **Save and connect**. The key belongs to one address and one device ID: with another address or ID, the controller asks for the key again.
 

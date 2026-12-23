@@ -114,8 +114,12 @@ export class MockBenchlink {
       if ('error' in r) return no(r.error);
       hub = r.hub;
     } else {
+      const link = b.link as string;
+      if (!link || link.length > 400) return no('This is not a pairing link. Copy it again from the Benchlink dashboard (Devices, + Add device).');
+      const own = link.startsWith('benchlink://pair?') ? new URLSearchParams(link.slice(17).split('#')[0]) : null;
+      const addr = own && /^[\w-]{22}$/.test(own.get('t') ?? '') ? normalizeHub(own.get('hub') ?? '') : null;
       const m = /^(https?):\/\/([^/?#]+)[^#]*#[\w-]{22}$/.exec(b.link as string);
-      hub = m ? (m[1] === 'http' ? 'ws://' : 'wss://') + m[2] : '';
+      hub = m ? (m[1] === 'http' ? 'ws://' : 'wss://') + m[2] : addr && 'hub' in addr ? addr.hub : '';
     }
     if (this.pairing) return no('The controller is being paired with Benchlink. Try again in a moment.', 409);
     this.pair = { state: 'running', text: 'Pairing with Benchlink.', again: false };
