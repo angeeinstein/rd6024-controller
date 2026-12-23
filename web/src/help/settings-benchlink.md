@@ -34,16 +34,17 @@ Everything goes through the same limits and checks as this page: a value above y
 
 | | |
 |---|---|
-| **Freely** | read the values, set the output and its protection, use the presets and auto-off, check a charge before it starts, run stored programs and constant power, record, look at the history, and stop anything |
+| **Freely** | read the values, set the output and its protection, use the presets and auto-off, check a charge before it starts, run programs and constant power, record, look at the history, write and store programs, wait for something to happen, and stop anything |
 | **Only when you ask for exactly this** | start a charge, change the limits, a battery or the supply's settings, delete a recording, **release a STOP** and **reset a tripped protection** |
 | **Only you, in the dashboard** | look for a firmware update and install it (refused while the output is on) |
 | **Never** | Wi-Fi, MQTT, notifications, interfaces, the PIN, the calibration |
 
 - **A tripped protection stays locked for Benchlink** until it is reset as a step of its own, or until you switch the output on again here or at the supply. Switching the output off does not count as a reset.
-- **STOP always works**, also from Benchlink. It does the same as the button here: the output goes off, everything ends, and the output stays locked until somebody releases the STOP.
-- **Releasing a STOP or resetting a protection is always a step of its own.** No other action does it on the way, and afterwards the output is still off.
+- **STOP always works**, also from Benchlink. It does the same as the button here: the output goes off, everything ends, and the output stays locked until somebody releases the STOP. Benchlink reports success only when the supply confirms that the output is off; otherwise it says that this is not known.
+- **Releasing a STOP or resetting a protection is always a step of its own.** No other action does it on the way, and afterwards the output is still off. A STOP can be released from there only when the supply has confirmed it and the output is off.
 - In the Benchlink dashboard you can take rights away from AI agents, or make the supply read-only.
-- Events name the source as "Benchlink".
+- The events say who asked, such as "Benchlink (Claude)" or a person's login name.
+- The dashboard shows panels for the output, charging, programs and recordings. Its **own page** link opens this controller's page; it works only in the same network.
 
 ## When the connection is lost
 

@@ -2,6 +2,9 @@
 // other request is answered with what was asked ({"op","id","n","body","query"}), so the test can
 // compare it with docs/spec/api.md.
 //
+// After "real on" it answers some of them as the controller does (docs/spec/api.md), for the shape of the
+// answers and for Benchlink's test tool.
+//
 //   sim_controller <hub url> <device id> <key> [off_after_s]
 //
 // Lines on the standard input change the simulation: "trip OVP", "clear", "link off", "link on",
@@ -49,18 +52,23 @@ class Sim : public Backend {
   void view(View& out) override {
     out = View();
     s_.mode = OutputMode::cv;
-    s_.v = *s_.on ? *s_.v_set : 0.0f;
+    s_.v = volts_ ? *volts_ : *s_.on ? *s_.v_set : 0.0f;
     s_.i = *s_.on ? *s_.v_set / 100.0f : 0.0f;
     s_.p = *s_.v * *s_.i;
     latch_.on_status(s_.protection, s_.on, settled(false));
     out.state = s_;
     out.trip = latch_.latched();
-    out.charge_active = charge_;
+    out.charge_active = charge_ || waiting_;
+    out.charge_waiting = waiting_;
+    out.run_active = run_;
+    if (run_) out.run_progress = 0.25f;
   }
-  void stop() override {
+  void stop(const std::string& by) override {
+    fprintf(stderr, "sim: STOP by %s\n", by.c_str());
     if (!settled(false)) failures_++;  // a STOP drops the settings on their way
     s_.stop_latched = true;
     switch_off();
+    settle_ = p_.millis() + settle_ms_;
     fprintf(stderr, "sim: STOP\n");
   }
   void quick(const Request& r, Answer& a) override {
@@ -92,9 +100,11 @@ class Sim : public Backend {
       case Op::run_stop:
         echo(r, a);
         change();
-        charge_ = false;
+        charge_ = run_ = waiting_ = false;
         switch_off();
         return;
+      case Op::charge_get:
+      case Op::run_get: real_ ? real(r, a) : echo(r, a); return;
       case Op::limits_get: a.json.append(limits().data(), limits().size()); return;
       case Op::protection_set:
       case Op::preset_recall: change(); return;
@@ -142,6 +152,8 @@ class Sim : public Backend {
       if (*s_.v_set > s_.limits->v_max) s_.v_set = s_.limits->v_max;
       change();
       a.json.append(limits().data(), limits().size());
+    } else if (real_) {
+      real(req_, a);
     } else {
       echo(req_, a);
     }
@@ -157,7 +169,13 @@ class Sim : public Backend {
     else if (c == "stuck") stuck_ = arg == "on";  // the cause of the trip stays
     else if (c == "mute") mute_ = arg == "on";    // the supply never confirms
     else if (c == "charge") charge_ = arg == "on";
-    else if (c == "stop") stop();                 // somebody else presses STOP
+    else if (c == "run") run_ = arg == "on";
+    else if (c == "waiting") waiting_ = arg == "on";  // a stored charge after a restart
+    else if (c == "local") s_.local = arg == "on", s_.link = s_.local ? LinkState::local : LinkState::ok;
+    else if (c == "real") real_ = arg == "on";
+    else if (c == "volts") volts_ = arg.empty() ? std::nullopt : std::optional<float>(static_cast<float>(std::atof(arg.c_str())));
+    else if (c == "url") dev->local_url(arg);
+    else if (c == "stop") stop("somebody");                 // somebody else presses STOP
     else if (c == "link") s_.link = arg == "off" ? LinkState::lost : LinkState::ok;
     else if (c == "owner") s_.owner = arg == "sequence" ? Source::sequence : Source::manual;
     else if (c == "refuse") refuse_ = arg;
@@ -213,17 +231,47 @@ class Sim : public Backend {
              static_cast<double>(s_.limits->v_max), p_max_);
     return b;
   }
+  void real(const Request& r, Answer& a) {
+    std::string j;
+    switch (r.op) {
+      case Op::batteries: j = R"({"batteries":[{"id":"b1","name":"Drone pack 1","cells":4}]})"; break;
+      case Op::battery_history: j = R"({"sessions":[{"started_utc":"2026-12-18T10:00:00Z","outcome":"done","text":"Charged.","ah":3.2,"wh":52}]})"; break;
+      case Op::charge_check: j = R"({"check":{"ok":false,"message":"This looks like 3 cells, not 4.","notes":[]}})"; break;
+      case Op::charge_get:
+      case Op::charge_start:
+        if (r.op == Op::charge_start) charge_ = true;
+        j = charge_ ? R"({"charge":{"active":true,"battery":{"id":"b1","name":"Drone pack 1"},"phase":"cc","phase_name":"constant current","outcome":"running","text":"Charging at 2.50 A.","elapsed_ms":1234,"phase_ms":600,"remaining_ms":null,"v":15.9,"i":2.5,"ah":0.86,"wh":13.4,"soc":0.48},"recording":"r7"})"
+                    : R"({"charge":null})";
+        break;
+      case Op::programs: j = R"({"programs":[{"id":"builtin:soft-start-12v","name":"Soft start","steps":3,"notes":"Long."}]})"; break;
+      case Op::program_create: j = R"({"info":{"id":"p3","name":"Sweep","steps":2}})"; break;
+      case Op::run_check: j = R"({"check":{"ok":true,"message":"Ready: 2 steps.","problems":[],"program":{"steps":[{"repeat":{"times":2,"steps":[{"repeat":{"times":2,"steps":[{"repeat":{"times":2,"steps":[{"repeat":{"times":2,"steps":[{"hold":{"time_s":1}}]}}]}}]}}]}}]},"revision":null}})"; break;
+      case Op::run_get:
+      case Op::run_start:
+        if (r.op == Op::run_start) run_ = true;
+        j = run_ ? R"({"run":{"id":7,"kind":"program","name":"Sweep","outcome":"finishing","text":"Step 1 of 2.","elapsed_ms":15000,"max_duration_s":60,"step":{"index":0,"count":2,"kind":"set","repeat":[]},"v":1,"i":0.1},"recording":null,"record_note":"There is room for only 3 min of recording; the run starts without one."})"
+                 : R"({"run":{"id":7,"kind":"program","name":"Sweep","outcome":"done","text":"Done.","elapsed_ms":60000,"max_duration_s":60,"step":null,"v":null,"i":null}})";
+        break;
+      case Op::run_results: j = R"({"columns":["t_s","step","v_set","i_set","v","i","p","samples","cc","at_stop"],"rows":[[1.5,2,5,1,4.99,0.1,0.5,3,false,false]],"run":{"id":7,"name":"Sweep"}})"; break;
+      case Op::recordings: j = R"({"recordings":[{"id":"r2","name":"Now","state":"recording","bytes":10,"cover":[1,2]},{"id":"r1","name":"Old","state":"done","bytes":20,"cover":[]}],"running":"r2"})"; break;
+      case Op::recording_start: j = R"({"recording":{"id":"r2","name":"Now","state":"recording","text":"Recording."}})"; break;
+      case Op::recording_stop: j = R"({"recording":null})"; break;
+      case Op::recording_csv: a.csv = true, a.file = "Old_2026-12-18_100000.csv", j = "time,V\n0,1\n"; break;
+      default: return echo(r, a);
+    }
+    a.json.append(j.data(), j.size());
+  }
   static void echo(const Request& r, Answer& a) {
     JsonDocument d, body;
     d["op"] = op_name(r.op);
     d["id"] = r.id;
     d["n"] = r.n;
     d["query"] = r.query;
-    if (!r.body.empty()) deserializeJson(body, r.body);
+    if (!r.body.empty()) deserializeJson(body, r.body, DeserializationOption::NestingLimit(40));
     d["body"] = body;
     std::string s;
     serializeJson(d, s);
-    fprintf(stderr, "sim: got %s\n", s.c_str());
+    fprintf(stderr, "sim: got %s by=%s did=%s\n", s.c_str(), who(r.by).c_str(), deed(r) != nullptr ? deed(r) : "-");
     a.json.append(s.data(), s.size());
   }
 
@@ -235,7 +283,8 @@ class Sim : public Backend {
   size_t big_ = 0;
   TripLatch latch_;
   double p_max_ = 150;  // its setpoints are not lowered for it: a write that got lost
-  bool mute_ = false, stuck_ = false, trip_next_ = false, charge_ = false;
+  std::optional<float> volts_;
+  bool mute_ = false, stuck_ = false, trip_next_ = false, charge_ = false, run_ = false, real_ = false, waiting_ = false;
   bool busy_ = false, fail_next_ = false, failed_ = false;
 };
 
@@ -277,6 +326,7 @@ int main(int argc, char** argv) {
   id.device_id = argv[2];
   id.key = argv[3];
   id.firmware = "0.0.0-test";
+  id.local_url = "http://192.0.2.10";
   id.off_after_s = argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 0;
   Ratings ratings;
   copy_text(ratings.model.data(), ratings.model.size(), "RD6024");
@@ -295,9 +345,9 @@ int main(int argc, char** argv) {
     const ssize_t n = read(0, b, sizeof(b));
     if (n > 0) in.append(b, static_cast<size_t>(n));
     for (size_t nl; (nl = in.find('\n')) != std::string::npos; in.erase(0, nl + 1)) sim.command(in.substr(0, nl));
+    sim.tick();  // may send a long answer, for seconds
     now += platform.millis() - last;
     last = platform.millis();
-    sim.tick();
     dev.tick(now);
     if (away.step(now, dev.online(), sim.supply()) == AwayOff::Act::switch_off) sim.off();
     platform.sleepMs(2);

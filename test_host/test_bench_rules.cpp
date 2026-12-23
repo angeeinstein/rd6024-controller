@@ -136,6 +136,46 @@ TEST(pairing_codes) {
   CHECK(std::strstr(err, "8 digits") != nullptr);
 }
 
+TEST(waiting_for_a_reading) {
+  WaitRule w;
+  w.above = 5.0f;
+  CHECK(!w.step(0, 4.0f));
+  CHECK(!w.step(100, std::nullopt));
+  CHECK(!w.step(200, 5.0f));
+  CHECK(w.step(300, 5.1f));
+  w = WaitRule();
+  w.below = 1.0f;
+  w.for_ms = 1000;
+  CHECK(!w.step(0, 0.5f));
+  CHECK(!w.step(900, 0.5f));
+  CHECK(!w.step(950, std::nullopt));  // not known: the time starts again
+  CHECK(!w.step(1100, 0.5f));
+  CHECK(!w.step(2000, 0.5f));
+  CHECK(w.step(2100, 0.5f));
+}
+
+TEST(waiting_does_not_count_time_without_a_look) {
+  WaitRule w;
+  w.above = 1.0f;
+  w.for_ms = 5000;
+  CHECK(!w.step(0, 5.0f));
+  CHECK(!w.step(20000, 5.0f));
+  for (int64_t t = 21000; t < 25000; t += 1000) CHECK(!w.step(t, 5.0f));
+  CHECK(w.step(25000, 5.0f));
+}
+
+TEST(waiting_until_a_reading_is_steady) {
+  WaitRule w;
+  w.within = 0.1f;
+  w.for_ms = 1000;
+  CHECK(!w.step(0, 1.00f));
+  CHECK(!w.step(500, 1.08f));
+  CHECK(!w.step(900, 1.15f));  // 0.15 apart: starts again here
+  CHECK(!w.step(1500, 1.10f));
+  CHECK(!w.step(1800, 1.18f));
+  CHECK(w.step(1900, 1.12f));
+}
+
 TEST(away_off_is_given_until_the_output_reads_off) {
   using Act = AwayOff::Act;
   AwayOff a;
@@ -234,4 +274,20 @@ TEST(a_reset_that_failed_leaves_the_trip) {
   t.reset();
   t.on_status(Protection::none, false, true);
   CHECK(t.latched() == Protection::none);
+}
+
+TEST(steady_within_exactly_one_step) {
+  for (float v : {1.0f, 3.3f, 5.0f, 12.0f, 24.0f, 59.99f})
+    for (float step : {0.01f, 0.001f, 0.0001f}) {
+      WaitRule r;
+      r.within = step;
+      r.for_ms = 1000;
+      bool done = false;
+      for (int k = 0; k <= 5; ++k) done = r.step(k * 250, k % 2 ? v + step : v);
+      CHECK(done);
+      WaitRule more;
+      more.within = step;
+      more.for_ms = 1000;
+      for (int k = 0; k <= 5; ++k) CHECK(!more.step(k * 250, k % 2 ? v + 2 * step : v));
+    }
 }

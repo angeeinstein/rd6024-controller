@@ -32,6 +32,7 @@ struct PsuMqttView {
     int64_t run_max_ms = 0;
     std::optional<float> ovp, ocp;                      // in force; nullopt until read after a change
     rdc::Protection trip = rdc::Protection::none;       // tripped and not reset yet (TripLatch)
+    bool charge_waiting = false; // after a restart, a stored charge that may still resume
     bool ratings_known = false;
     float v_max = 0, i_max = 0, ovp_max = 0, ocp_max = 0;
 

@@ -353,6 +353,7 @@ struct Service {
     int64_t last_write_end_ms = -1;
     int64_t presets_write_end_ms = -1; // the last one that changed a preset, or OVP/OCP (M0)
     rdc::bench::TripLatch trip;        // a tripped protection nobody has reset yet
+    char trip_by[48] = "";             // who asked for its reset last
     // A forwarded read (psu_service_ext_read_start): one at a time, run by the psu task.
     uint8_t xr_state = 0; // XrState
     uint16_t xr_start = 0;
@@ -481,7 +482,23 @@ void count_tag_failure_locked(uint32_t tag) {
 char g_stop_names[4][48] = {};
 std::atomic<uint8_t> g_stop_name_slot{0};
 
+// Who asked through Benchlink ("Benchlink (Claude)"), for the events of the calls that this task makes.
+// Another task's calls (the output's "off" while Benchlink is away) are not that person's. Under g_mtx.
+// One place for each of the two tasks that make them (the benchlink task and its job).
+struct BenchName {
+    TaskHandle_t task;
+    char name[48];
+};
+BenchName g_bench_names[2] = {};
+
 const char *source_phrase(int src) {
+    if (src == PSU_SRC_BENCHLINK) {
+        for (const BenchName &b : g_bench_names) {
+            if (b.task != nullptr && b.task == xTaskGetCurrentTaskHandle()) {
+                return b.name;
+            }
+        }
+    }
     switch (src) {
         case PSU_SRC_REMOTE: return g_remote_name;
         case PSU_SRC_BUTTON: return "the button";
@@ -552,7 +569,7 @@ void apply_pending_stop_locked() {
     char text[120];
     const int stop_src = g_stop_src.load();
     char who[48];
-    if (stop_src == PSU_SRC_REMOTE) {
+    if (stop_src == PSU_SRC_REMOTE || stop_src == PSU_SRC_BENCHLINK) { // both always give a name
         snprintf(who, sizeof(who), "%s", g_stop_names[g_stop_name_slot.load() & 3]);
     } else {
         snprintf(who, sizeof(who), "%s", source_phrase(stop_src));
@@ -1050,6 +1067,10 @@ void apply_mode_locked() {
     s.sim.reset();
     s.load.reset();
     if (s.sim_on != s.want_sim) {
+        if (s.trip.latched() != rdc::Protection::none) {
+            add_event_locked(rdc::EventLevel::info, "protection_reset",
+                             "Another supply is in use now: the tripped protection was the other one's.");
+        }
         s.trip = rdc::bench::TripLatch(); // it was the other supply's
     }
     s.sim_on = s.want_sim;
@@ -1260,7 +1281,18 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
     }
 
     // Protection trips.
+    const rdc::Protection held = s.trip.latched();
     s.trip.on_status(st.protection, st.output, writes_settled_locked());
+    if (held != rdc::Protection::none && s.trip.latched() == rdc::Protection::none) {
+        // Said only now that the supply reads back so, not when the reset was asked for.
+        char text[120];
+        if (st.output && *st.output) {
+            snprintf(text, sizeof(text), "The output was switched on again: the tripped protection counts as reset.");
+        } else {
+            snprintf(text, sizeof(text), "Protection reset from %s. The output is off.", s.trip_by);
+        }
+        add_event_locked(rdc::EventLevel::info, "protection_reset", text);
+    }
     if (st.protection && *st.protection != rdc::Protection::none &&
         (!prev.protection || *prev.protection == rdc::Protection::none)) {
         char text[120];
@@ -3716,7 +3748,6 @@ int psu_service_set_local(psu_source_t src, bool on, char *err, size_t err_len) 
 }
 
 int psu_service_protection_reset(psu_source_t src, char *err, size_t err_len) {
-    (void)src;
     if (g_svc == nullptr) {
         snprintf(err, err_len, "The supply service is not running.");
         return 409;
@@ -3733,7 +3764,12 @@ int psu_service_protection_reset(psu_source_t src, char *err, size_t err_len) {
     const int status = queue_locked(rdc::reg::kOutput, &off, 1, err, err_len);
     if (status == 200) {
         s.trip.reset();
-        add_event_locked(rdc::EventLevel::info, "protection_reset", "Protection reset: the output is off.");
+        snprintf(s.trip_by, sizeof(s.trip_by), "%s", source_phrase(src));
+        if (s.trip.latched() == rdc::Protection::none) { // else the event comes with the supply's answer
+            char text[96];
+            snprintf(text, sizeof(text), "Protection reset from %s: the output is switched off.", source_phrase(src));
+            add_event_locked(rdc::EventLevel::info, "protection_reset", text);
+        }
     }
     return status;
 }
@@ -4742,9 +4778,26 @@ void psu_service_remote_name(const char *name, uint32_t tag) {
     g_writer_task = xTaskGetCurrentTaskHandle();
 }
 
+void psu_service_bench_name(const char *name) {
+    Lock lock; // source_phrase() reads them under the same mutex
+    const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    BenchName *slot = nullptr;
+    for (BenchName &b : g_bench_names) {
+        if (b.task == me || (slot == nullptr && b.task == nullptr)) {
+            slot = &b;
+        }
+    }
+    if (slot == nullptr) {
+        return; // more tasks than expected: the events say "Benchlink"
+    }
+    slot->task = name != nullptr ? me : nullptr;
+    snprintf(slot->name, sizeof(slot->name), "%s", name != nullptr ? name : "");
+}
+
 void psu_service_stop_named(psu_source_t src, const char *name) {
     // Lock-free, like psu_service_stop(): the name goes into the next slot before the flag is set.
-    const uint8_t slot = static_cast<uint8_t>((g_stop_name_slot.load() + 1) & 3);
+    static std::atomic<uint8_t> next{0}; // a slot of its own for each of two STOPs at the same moment
+    const uint8_t slot = static_cast<uint8_t>(next.fetch_add(1) & 3);
     snprintf(g_stop_names[slot], sizeof(g_stop_names[slot]), "%s", name != nullptr ? name : "an instrument interface");
     g_stop_name_slot.store(slot);
     psu_service_stop(src);
@@ -5806,6 +5859,7 @@ void psu_service_mqtt_view(PsuMqttView &out) {
     out.ovp.reset();
     out.ocp.reset();
     out.trip = rdc::Protection::none;
+    out.charge_waiting = false;
     out.run_max_ms = 0;
     out.ratings_known = false;
     if (g_svc == nullptr) {
@@ -5844,6 +5898,7 @@ void psu_service_mqtt_view(PsuMqttView &out) {
         if (s.state.firmware_raw) {
             rdc::format_firmware(*s.state.firmware_raw, out.supply_fw, sizeof(out.supply_fw));
         }
+        out.charge_waiting = s.chg != nullptr && s.chg->session.mode() == rdc::ChargeSession::Mode::resume_pending;
         // The running charge, or the last one since boot (as GET /api/charge).
         if (cv && s.chg != nullptr && s.chg->session.any() &&
             s.chg->session.mode() != rdc::ChargeSession::Mode::resume_pending) {

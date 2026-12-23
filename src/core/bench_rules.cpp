@@ -1,5 +1,7 @@
 #include "bench_rules.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "text_buf.h"
@@ -191,6 +193,28 @@ void TripLatch::on_status(std::optional<Protection> now, std::optional<bool> on,
     latched_ = Protection::none;
   }
   if (settled) resetting_ = false;
+}
+
+bool WaitRule::step(int64_t now_ms, std::optional<float> v) {
+  const bool ok = v && std::isfinite(*v) && (!above || *v > *above) && (!below || *v < *below);
+  if (!ok) {
+    since_ms_ = -1;
+    return false;
+  }
+  if (now_ms - last_ms_ > kGapMs) since_ms_ = -1;
+  last_ms_ = now_ms;
+  if (since_ms_ >= 0 && within) {
+    const float lo = std::min(lo_, *v), hi = std::max(hi_, *v);
+    // One step of the reading is a little more than that as a float: 12.01 - 12.00 > 0.01.
+    if (hi - lo > *within * 1.001f + 1e-5f) since_ms_ = -1;
+    lo_ = lo;
+    hi_ = hi;
+  }
+  if (since_ms_ < 0) {
+    since_ms_ = now_ms;
+    lo_ = hi_ = *v;
+  }
+  return now_ms - since_ms_ >= for_ms;
 }
 
 }  // namespace rdc::bench

@@ -6,6 +6,27 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-23
+
+### Added
+- **Benchlink's dashboard shows panels** for charging, programs and recordings, with lists to choose from,
+  the check before a charge or a program starts, and a recording's CSV as a file to download.
+- AI agents can **write programs**: store one (`save_sequence`), or check and run a whole one without
+  storing it.
+- AI agents can **wait** for the end of a charge or a program, or for a reading to reach a value or become
+  steady (`wait_until`). Everything else, STOP included, works meanwhile.
+- The events say **who** changed something through Benchlink, such as "Benchlink (Claude)".
+- The dashboard has a link to the controller's own page, and its sliders end at your limits.
+
+### Changed
+- **STOP through Benchlink** answers only when the supply confirms that the output is off, and says so
+  when it does not within 2 s. The STOP itself is given at once, as before.
+- A STOP can be released through Benchlink only once the supply has confirmed it and its output is off.
+- *Protection reset* in the events now comes when the supply confirms the reset, and says who asked for it. It
+  also comes when the output is switched on again after a trip.
+- When a condition ends (a protection is reset, the supply answers again), its alarm in Benchlink's
+  dashboard is cleared.
+
 ## [0.1.8] - 2026-12-23
 
 ### Added
