@@ -227,6 +227,9 @@ class OutputTest(DeviceTest):
         await self.refused("emergency_stop", None, "STOP is active", "does not answer")
         await self.refused("release_stop", None, "stays active")
         await self.sim.do("link on")
+        await self.sim.do("local on")
+        await self.refused("release_stop", None, "Local mode")
+        await self.sim.do("local off")
         self.assertTrue((await self.ok("get_status"))["stop_active"])
         self.assertFalse((await self.ok("release_stop"))["stop_active"])
 
@@ -485,6 +488,33 @@ class JobTest(DeviceTest):
         r = await self.ok("wait_until", {"what": "voltage_v", "above": 4, "timeout_s": 1})
         self.assertFalse(r["reached"])  # an old value is no value
         self.assertIn("does not answer", r["message"])
+
+    async def test_requests_that_waited_for_a_long_answer(self):
+        await self.sim.do("real off")
+        await self.sim.do("volts 5")
+        await self.sim.do("big 9000000")
+        long = await self.hub.send("get_recording_csv", {"recording_id": "r1"})
+        await asyncio.sleep(0.05)
+        steady = await self.hub.send("wait_until", {"what": "voltage_v", "within": 0.1, "for_s": 1.5})
+        late = await self.hub.send("wait_until", {"what": "current_a", "above": 9, "timeout_s": 1.5})
+        time.sleep(2.5)  # a slow network
+        n = (await self.hub.answer(long))["chunks"]
+        await self.hub.wait_for(lambda m: m.get("type") == "chunk" and m["seq"] == n - 1)
+        t0 = time.monotonic()  # their time starts now
+        for one, reached in ((steady, True), (late, False)):
+            r = self.data(await self.hub.answer(one))
+            self.assertEqual(r["reached"], reached)
+            self.assertGreaterEqual(r["waited_s"], 1.5)
+        self.assertGreater(time.monotonic() - t0, 1.2)
+
+    async def test_a_charge_that_waits_to_resume(self):
+        await self.sim.do("waiting on")
+        s = await self.ok("get_charge_status")
+        self.assertTrue(s["active"])
+        self.assertIn("waits to resume", s["text"])
+        self.assertFalse((await self.ok("wait_until", {"what": "charge_end", "timeout_s": 1}))["reached"])
+        self.assertIn("was waiting to resume is ended", json.dumps(await self.hub.call("stop_charge")))
+        self.assertFalse((await self.ok("get_charge_status"))["active"])
 
     async def test_a_stop_ends_the_waiting(self):
         for how in ("stop", "trip OCP"):

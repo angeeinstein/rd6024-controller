@@ -36,6 +36,7 @@ class Body {
   JsonDocument& doc() { return doc_; }
   std::string str() const {
     std::string s;
+    if (doc_.overflowed()) return "{";  // out of memory: refused as unreadable, not run without a field
     serializeJson(doc_, s);
     return doc_.isNull() ? "{}" : s;
   }
@@ -270,6 +271,7 @@ void BenchDevice::add_output() {
           status_json(r.json());
           return;
         }
+        if (view_.state.local) return r.error("Local mode is on: the controller does not read the supply, so it is not known whether the output is off. The STOP stays active.");
         // Released only while the output is known to be off: afterwards nothing else keeps it off.
         if (view_.state.link != LinkState::ok || !view_.state.on)
           return r.error("The supply does not answer, so it is not known whether the output is off. The STOP stays active.");
@@ -626,6 +628,7 @@ constexpr const char* kAbortIf = BENCH_CONDITIONS("Any of them ends it early, ou
 // deep it goes is checked only later. Returns what is wrong, or nullptr.
 const char* BenchDevice::program_of(Args& a, const JsonDocument& more, std::string& body) {
   if (a.has("sequence_id") == a.has("program")) return "Give either sequence_id (a stored program) or program (a whole one).";
+  if (more.overflowed()) return "The controller has no memory for this now. Try again in a moment.";
   body = a.has("program") ? "{\"program\":" : "{\"program_id\":";
   std::string part;
   serializeJson(a.raw()[a.has("program") ? "program" : "sequence_id"], part);
@@ -896,7 +899,7 @@ void BenchDevice::finish_waiting(Open& open, bool reached, std::string text) {
     Answer a;
     be_.quick(q, a);
     if (a.status == 200 && !deserializeJson(d, a.json.data(), a.json.size(), DeserializationOption::NestingLimit(40))) {
-      shape(q.op, d, view_.run_active ? view_.run_progress : std::nullopt);
+      shaped(q.op, d);
       if (d["text"].is<const char*>()) text += std::string(" ") + d["text"].as<const char*>();
     }
   }
@@ -1201,6 +1204,15 @@ bool BenchDevice::blocked(Reply& r, bool switches_on) {
   return false;
 }
 
+// The answer in Benchlink's form, with what only the state knows.
+void BenchDevice::shaped(Op op, JsonDocument& d) {
+  shape(op, d, view_.run_active ? view_.run_progress : std::nullopt);
+  if (op == Op::charge_get && view_.charge_waiting) {  // the API has no charge yet
+    d["active"] = true;
+    d["text"] = "A charge from before the restart waits to resume, until the time and fresh readings are there.";
+  }
+}
+
 void BenchDevice::quick(Reply& r, Request& q, Answer& a) {
   q.by = r.by().name();
   be_.quick(q, a);
@@ -1331,12 +1343,13 @@ void BenchDevice::stop_running(Reply& r, Op op) {
   refresh(true);
   const bool charge = op == Op::charge_stop;
   const bool was = charge ? view_.charge_active : view_.run_active;
+  const char* text = charge && view_.charge_waiting ? "The charge that was waiting to resume is ended. The output is off." : "";
   Request q;
   q.op = op;
   Answer a;
   quick(r, q, a);  // always: it also cancels a start that is still waiting for its readings
   if (a.status != 200) return respond(op, r, a);
-  if (was) return wait_settled(r, op, 0);
+  if (was) return wait_settled(r, op, 0, text);
   r.text(charge ? "No charge was running." : "No program and no constant power was running.");
   status_json(r.json());
 }
@@ -1357,6 +1370,10 @@ void BenchDevice::finish_settled(Open& open, bool in_time) {
     case Op::limits_set: return answer_limits(r, o, sure);
     case Op::charge_stop:
     case Op::run_stop:
+      if (off && !o.text.empty()) {
+        say = o.text;
+        break;
+      }
       if (off) {  // its last state, with the sentence of its end
         Request q;
         q.op = o.op == Op::charge_stop ? Op::charge_get : Op::run_get;
@@ -1451,7 +1468,7 @@ void BenchDevice::respond(Op op, Reply& r, Answer& a) {
                                                          : "The controller could not read its own answer. Please report this with the action's name.");
     }
     refresh(true);  // the progress of a program that has just started or ended
-    shape(op, d, view_.run_active ? view_.run_progress : std::nullopt);
+    shaped(op, d);
     std::string say = d["text"] | (d["message"] | "");
     if (d["record_note"].is<const char*>()) say += std::string(say.empty() ? "" : " ") + d["record_note"].as<const char*>();
     if (op == Op::program_create || op == Op::program_update) r.text(std::string("Stored as ") + (d["id"] | "?") + ".");

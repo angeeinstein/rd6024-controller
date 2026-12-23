@@ -102,7 +102,8 @@ class WaitRule {
   bool step(int64_t now_ms, std::optional<float> v);  // true: fulfilled now
 
  private:
-  int64_t since_ms_ = -1;
+  static constexpr int64_t kGapMs = 2000;  // nobody looked for longer: what was between is not known
+  int64_t since_ms_ = -1, last_ms_ = 0;
   float lo_ = 0, hi_ = 0;
 };
 

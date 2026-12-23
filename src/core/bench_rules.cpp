@@ -201,6 +201,8 @@ bool WaitRule::step(int64_t now_ms, std::optional<float> v) {
     since_ms_ = -1;
     return false;
   }
+  if (now_ms - last_ms_ > kGapMs) since_ms_ = -1;
+  last_ms_ = now_ms;
   if (since_ms_ >= 0 && within) {
     const float lo = std::min(lo_, *v), hi = std::max(hi_, *v);
     // One step of the reading is a little more than that as a float: 12.01 - 12.00 > 0.01.

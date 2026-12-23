@@ -154,6 +154,16 @@ TEST(waiting_for_a_reading) {
   CHECK(w.step(2100, 0.5f));
 }
 
+TEST(waiting_does_not_count_time_without_a_look) {
+  WaitRule w;
+  w.above = 1.0f;
+  w.for_ms = 5000;
+  CHECK(!w.step(0, 5.0f));
+  CHECK(!w.step(20000, 5.0f));
+  for (int64_t t = 21000; t < 25000; t += 1000) CHECK(!w.step(t, 5.0f));
+  CHECK(w.step(25000, 5.0f));
+}
+
 TEST(waiting_until_a_reading_is_steady) {
   WaitRule w;
   w.within = 0.1f;

@@ -58,7 +58,8 @@ class Sim : public Backend {
     latch_.on_status(s_.protection, s_.on, settled(false));
     out.state = s_;
     out.trip = latch_.latched();
-    out.charge_active = charge_;
+    out.charge_active = charge_ || waiting_;
+    out.charge_waiting = waiting_;
     out.run_active = run_;
     if (run_) out.run_progress = 0.25f;
   }
@@ -99,7 +100,7 @@ class Sim : public Backend {
       case Op::run_stop:
         echo(r, a);
         change();
-        charge_ = run_ = false;
+        charge_ = run_ = waiting_ = false;
         switch_off();
         return;
       case Op::charge_get:
@@ -169,6 +170,8 @@ class Sim : public Backend {
     else if (c == "mute") mute_ = arg == "on";    // the supply never confirms
     else if (c == "charge") charge_ = arg == "on";
     else if (c == "run") run_ = arg == "on";
+    else if (c == "waiting") waiting_ = arg == "on";  // a stored charge after a restart
+    else if (c == "local") s_.local = arg == "on", s_.link = s_.local ? LinkState::local : LinkState::ok;
     else if (c == "real") real_ = arg == "on";
     else if (c == "volts") volts_ = arg.empty() ? std::nullopt : std::optional<float>(static_cast<float>(std::atof(arg.c_str())));
     else if (c == "url") dev->local_url(arg);
@@ -281,7 +284,7 @@ class Sim : public Backend {
   TripLatch latch_;
   double p_max_ = 150;  // its setpoints are not lowered for it: a write that got lost
   std::optional<float> volts_;
-  bool mute_ = false, stuck_ = false, trip_next_ = false, charge_ = false, run_ = false, real_ = false;
+  bool mute_ = false, stuck_ = false, trip_next_ = false, charge_ = false, run_ = false, real_ = false, waiting_ = false;
   bool busy_ = false, fail_next_ = false, failed_ = false;
 };
 
@@ -342,9 +345,9 @@ int main(int argc, char** argv) {
     const ssize_t n = read(0, b, sizeof(b));
     if (n > 0) in.append(b, static_cast<size_t>(n));
     for (size_t nl; (nl = in.find('\n')) != std::string::npos; in.erase(0, nl + 1)) sim.command(in.substr(0, nl));
+    sim.tick();  // may send a long answer, for seconds
     now += platform.millis() - last;
     last = platform.millis();
-    sim.tick();
     dev.tick(now);
     if (away.step(now, dev.online(), sim.supply()) == AwayOff::Act::switch_off) sim.off();
     platform.sleepMs(2);

@@ -98,6 +98,7 @@ struct View {
   // off" (rdc::bench::TripLatch).
   Protection trip = Protection::none;
   bool charge_active = false;
+  bool charge_waiting = false;  // after a restart, a stored charge that may still resume (charge_active too)
   std::optional<float> soc;           // 0..1, of the running charge
   bool run_active = false;
   std::optional<float> run_progress;  // 0..1 of the longest time the running program may take
@@ -209,6 +210,7 @@ class BenchDevice {
   void respond(Op op, Reply& r, Answer& a);
   void finish_settled(Open& o, bool in_time);
   void quick(Reply& r, Request& q, Answer& a);
+  void shaped(Op op, JsonDocument& d);
   static const char* program_of(Args& a, const JsonDocument& more, std::string& body);
   void start_waiting(Args& a, Reply& r);
   void step_waiting(Open& o, bool first);

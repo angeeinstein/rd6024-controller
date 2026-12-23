@@ -483,6 +483,7 @@ class Service final : public rdc::bench::Backend {
         out.ocp = v_.ocp;
         out.trip = v_.trip;
         out.charge_active = v_.charge.active || v_.charge_waiting;
+        out.charge_waiting = v_.charge_waiting;
         out.soc = v_.charge.soc;
         out.run_active = v_.run.active;
         if (v_.run.active && v_.run_max_ms > 0 && v_.run.elapsed_ms) {
@@ -861,7 +862,7 @@ void step(Ctx &x) {
     }
     {
         ExtMalloc ext(!x.dev->online());
-        x.dev->tick(now);
+        x.dev->tick(time_ms_since_boot()); // not the time from above: an answer sent meanwhile may have taken seconds
     }
     follow_connection(x);
     if (x.dev->online()) {
