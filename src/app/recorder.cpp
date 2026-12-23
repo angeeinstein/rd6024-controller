@@ -757,7 +757,7 @@ cJSON *space_json() {
 
 // ---- commands from the API to the task -------------------------------------------------------------------
 
-enum class CmdKind : uint8_t { none, start, stop, note, rename, remove, marker_at, flush_reboot };
+enum class CmdKind : uint8_t { none, start, stop, note, rename, remove, marker_at, save, flush_reboot };
 
 // A command for the recorder task, which does every flash write of the recordings. Each command
 // has its own storage and two owners (the caller and the task): a caller that gave up waiting
@@ -766,7 +766,7 @@ enum class CmdKind : uint8_t { none, start, stop, note, rename, remove, marker_a
 struct Cmd {
     CmdKind kind = CmdKind::none;
     RecInfo info;                         // start: the settings; the task fills info.id
-    char id[12] = "";                     // rename, remove, note, marker_at
+    char id[12] = "";                     // rename, remove, note, marker_at, save
     char text[kRecNameBytes > kMarkerTextSize + 1 ? kRecNameBytes : kMarkerTextSize + 1] = ""; // note, rename
     double t_s = 0;                       // marker_at
     uint32_t session_seq = 0;
@@ -1599,6 +1599,12 @@ void run_one(Cmd &c) {
         case CmdKind::rename: do_rename(c); break;
         case CmdKind::remove: do_remove(c); break;
         case CmdKind::marker_at: do_marker_at(c); break;
+        case CmdKind::save:
+            if (g_session->active() && strcmp(g_session->info().id, c.id) == 0) {
+                g_session->save_now(g_files, now_ms());
+            }
+            c.status = 200;
+            break;
         case CmdKind::flush_reboot:
             g_session->flush_for_reboot(g_files, now_ms()); // the open time step too
             {
@@ -2424,6 +2430,28 @@ int recorder_add_marker(const char *id, const cJSON *body, char *err, size_t len
 
 namespace {
 
+// Before a recording is read: the running one's readings that are not on the flash yet are written
+// (RecSession::save_now), or a short recording would read as empty for its first 30 s. When the
+// recorder does not get to it in time, the reader gets what is there. Called from the workers that
+// stream a recording, before they take their Hold.
+void save_if_running(const char *id) {
+    {
+        RecLock lock;
+        if (!g_ready || g_st->running < 0 || strcmp(g_st->list[g_st->running].info.id, id) != 0) {
+            return;
+        }
+    }
+    Cmd *c = cmd_new(CmdKind::save);
+    if (c == nullptr) {
+        return;
+    }
+    snprintf(c->id, sizeof(c->id), "%s", id);
+    if (exec_cmd(c, 3000, nullptr, 0) != 200) {
+        ESP_LOGW(TAG, "recording %s is read without its newest readings: %s", id, c->err);
+    }
+    cmd_release(c);
+}
+
 // A copy of a recording's meta for a download, with its reader count held (a delete waits).
 class Hold {
  public:
@@ -2651,6 +2679,7 @@ int recorder_markers(const char *id, psu_write_fn write, void *ctx, char *err, s
 
 int recorder_data(const char *id, double from_s, double to_s, const char *channels, int max_points, psu_write_fn write,
                   void *ctx, char *err, size_t len) {
+    save_if_running(id);
     Hold h(id);
     if (!h.found()) {
         return h.refuse(err, len);
@@ -2904,6 +2933,7 @@ int recorder_csv(const char *id, const char *query, recorder_headers_fn headers,
     if (!query_num(query, "from_s", 0, 1e10, -1, from_s, err, len) || !query_num(query, "to_s", 0, 1e10, -1, to_s, err, len)) {
         return 422;
     }
+    save_if_running(id);
     Hold h(id);
     if (!h.found()) {
         return h.refuse(err, len);
@@ -2993,6 +3023,7 @@ int recorder_csv(const char *id, const char *query, recorder_headers_fn headers,
 
 int recorder_part(const char *id, int k, recorder_headers_fn headers, psu_write_fn write, void *ctx, char *err,
                   size_t len) {
+    save_if_running(id);
     Hold h(id);
     if (!h.found()) {
         return h.refuse(err, len);

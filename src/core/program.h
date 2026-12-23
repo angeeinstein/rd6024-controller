@@ -5,7 +5,7 @@
 //
 //   set         V set, I set and/or the output, at once
 //   ramp        V or I to a target, at a rate (V/s, A/s) or over a time, in register steps,
-//               at most 2 writes per second
+//               2 writes per second, about 4 on a fast bus (automation.h)
 //   hold        wait a time
 //   wait_until  wait until a condition holds (v, i, p, temp, temp_int, ah, wh, mode), with a
 //               timeout and what happens then (abort, or go on)

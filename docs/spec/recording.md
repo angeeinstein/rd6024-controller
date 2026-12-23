@@ -119,6 +119,12 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   starts with ctz(i) + 1 pointers of 4 bytes, so with 4 KB blocks the data of blocks 1, 2, 3, 4
   begins at 4,096, 8,188, 12,276 and 16,368 bytes (`src/core/lfs_layout.h`). A write of the 30 s
   rule that reaches no such place is written whole.
+- **A reader of the running recording** (chart, CSV, a part's file, Benchlink) first makes the recorder
+  task write what is not on the flash yet (`RecSession::save_now`), the open time step included, as
+  a provisional record (below). Without this an 11 s program read right after its end came back
+  empty. At most once every 5 s, so a reader that asks all the time costs at most 17,000 block
+  erases a day, and only as long as it asks. When the recorder task is busy for more than 3 s, the
+  reader gets what is on the flash.
 - **Long time steps:** the 30 s rule includes the time step that is still open. A 60 s step is
   still open when its first reading is 30 s old, so it is then written as it stands: an ordinary
   time step record whose sample count says how many reads it has so far, the *provisional record*.
@@ -128,7 +134,7 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
   with 151 reads; the closed step replaces it at 60.4 s with 299, when the first read after that
   write (30.4 s) is 30 s old. After a power cut the file ends with a good, CRC-checked record that
   holds the readings up to the last write; readers need nothing special. This costs no extra wear:
-  there is still at most one write every 30 s, as with short steps, and each provisional write
+  without a reader there is still at most one write every 30 s, as with short steps, and each provisional write
   rewrites the file's last block, which LittleFS copies at every append to a partly written block
   anyway. Neither the provisional write nor the write that replaces it is cut at a block boundary,
   so the step's readings are never on the flash only as a cut-off record. A clean end (stop, the

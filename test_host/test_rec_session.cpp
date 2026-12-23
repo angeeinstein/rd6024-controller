@@ -1092,3 +1092,68 @@ TEST(an_end_replaces_the_provisional_record_with_the_closed_step) {
     CHECK_EQ(recs[0].count, 151u);
   }
 }
+
+// ---- a reader of the running recording (save_now) ----------------------------------------------------
+
+TEST(a_reader_gets_everything_up_to_now_at_every_time_step) {
+  for (const uint32_t step : {0u, 1000u, 60'000u}) {
+    Run r;
+    REQUIRE(r.start(info_of(step)));
+    r.ramp(11'000);
+    CHECK(r.f.append_sizes.empty());  // the 30 s rule alone: an 11 s program would read as empty
+    r.s.save_now(r.f, r.now);
+    CHECK_EQ(newest_on_file(r.f.parts[1]), 11'000);
+    // Again at once: nothing more is written until 5 s are over.
+    r.ramp(4'800);
+    r.s.save_now(r.f, r.now);
+    CHECK_EQ(r.f.append_sizes.size(), size_t{1});
+    r.ramp(200);
+    r.s.save_now(r.f, r.now);
+    CHECK_EQ(newest_on_file(r.f.parts[1]), 16'000);
+    // It goes on as if nobody had read: no step twice, none cut, every reading counted once.
+    r.ramp(60'000);
+    r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);
+    if (step > 0) CHECK_EQ(ramp_part_ok(r.f, 1, step), static_cast<long>(76'000 / step + 1));
+    uint32_t reads = 0;
+    const std::vector<Record> recs = records_of(r.f.parts[1]);
+    for (const Record& rec : recs) reads += rec.count;
+    CHECK_EQ(step > 0 ? reads : static_cast<uint32_t>(recs.size()), 380u);
+    CHECK(!r.f.past_end);
+  }
+}
+
+TEST(save_now_writes_nothing_without_new_readings_or_a_running_recording) {
+  Run r;
+  r.s.save_now(r.f, r.now);  // never started
+  CHECK(r.f.append_sizes.empty());
+  REQUIRE(r.start(info_of(1000)));
+  r.s.save_now(r.f, r.now);  // no reading yet
+  CHECK(r.f.append_sizes.empty());
+  r.ramp(400);
+  r.s.save_now(r.f, r.now);  // the first readings do not wait 5 s for the empty try before
+  CHECK_EQ(newest_on_file(r.f.parts[1]), 400);
+  r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);
+  const size_t n = r.f.append_sizes.size();
+  r.now += 10'000;
+  r.s.save_now(r.f, r.now);
+  CHECK_EQ(r.f.append_sizes.size(), n);
+}
+
+// A write that fails for a reader counts and is tried again like any other.
+TEST(a_failed_save_now_is_tried_again_at_the_same_place) {
+  Run r;
+  REQUIRE(r.start(info_of(1000)));
+  r.ramp(11'000);
+  r.f.torn_writes = 1;
+  r.f.torn_bytes = 7;
+  r.s.save_now(r.f, r.now);
+  CHECK(r.s.active());
+  r.s.save_now(r.f, r.now);  // not before the 2 s of a retry
+  CHECK(r.f.append_sizes.empty());
+  r.ramp(2'000);
+  r.s.save_now(r.f, r.now);
+  CHECK_EQ(newest_on_file(r.f.parts[1]), 13'000);
+  r.ramp(40'000);
+  r.s.stop(r.f, RecEnd::stopped, "Stopped.", r.now, r.unix0 + r.now);
+  CHECK_EQ(ramp_part_ok(r.f, 1, 1000), 54L);
+}

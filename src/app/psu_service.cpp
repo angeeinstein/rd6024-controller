@@ -1692,6 +1692,7 @@ rdc::LinkSnapshot snapshot_locked(int64_t now) {
         snap.temperature_read_ms = tt; // the internal temperature (a program's temp_int)
     }
     snap.front_panel_change = s.front_panel_flag;
+    snap.fast_bus = s.sched.fast_bus();
     return snap;
 }
 

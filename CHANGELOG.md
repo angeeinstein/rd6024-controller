@@ -6,6 +6,17 @@ section becomes the release notes. Changes that are not part of the firmware wai
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-24
+
+### Changed
+- **Ramps are smoother:** a program changes the voltage or the current about 4 times a second instead
+  of twice, so each step is about half as large. When the supply answers slowly or with errors, it
+  stays at twice a second.
+
+### Fixed
+- A recording that is still running can be read, shown and downloaded up to that moment. Before, its last
+  30 seconds could be missing, so a short program's recording came back empty at first.
+
 ## [0.1.10] - 2026-12-23
 
 ### Added

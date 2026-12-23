@@ -64,7 +64,7 @@ A program is a list of **steps**, numbered in reading order: the steps inside a 
 | Step | Fields | Example | What it does |
 |---|---|---|---|
 | **Set** | voltage, current limit, output (each optional) | *Set 12 V, 1.5 A, output on* | Sets them at once. Steps without time in between go out as one write. |
-| **Ramp** | the voltage or the current, the target, and a rate (per second) **or** a time | *Ramp the voltage to 12 V over 5 s* | Moves from the value set before to the target in the supply's register steps (10 mV, 10 mA), at most twice a second, never past the target. |
+| **Ramp** | the voltage or the current, the target, and a rate (per second) **or** a time | *Ramp the voltage to 12 V over 5 s* | Moves from the value set before to the target in the supply's register steps (10 mV, 10 mA), about 4 times a second (at most twice when the supply answers slowly or with errors), never past the target. |
 | **Hold** | a time | *Hold 50 s* | Waits. |
 | **Wait until** | a condition, at most a time, and what then | *Wait until the current below 0.2 A for 1 min, at most 2 h; then stop the program* | Waits until the condition holds, decided on fresh readings; after the time it stops the program (output off) or goes on with a warning. |
 | **Repeat** | times (1 to 10000), its steps | *Repeat 10 times* | Runs its steps that many times. Repeats nest up to 4 deep. |

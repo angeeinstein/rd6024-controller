@@ -1003,7 +1003,8 @@ void BenchDevice::add_recording() {
 void BenchDevice::add_recording_data() {
   dev_.action("get_recording_data",
               "The values of a recording as numbers, with its markers. With more readings than max_points, each point is "
-              "the minimum, maximum and mean of several.")
+              "the minimum, maximum and mean of several. A recording that still runs comes up to now; asked again within 5 s, "
+              "its newest seconds may be missing.")
       .ui("Recording")
       .order(4)
       .string("recording_id", 11)

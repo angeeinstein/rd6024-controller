@@ -168,6 +168,7 @@ struct Station : AutoPort {
       clock.sleep_us(20000);
       return r;
     }
+    if (rdtest::wide_bench()) clock.sleep_us(38000);  // the real supply: a write takes 143 ms, a read 105
     if (tx.single()) return master.write_single(tx.start, tx.values[0]);
     return master.write_multiple(tx.start, tx.values.data(), tx.count);
   }
@@ -181,6 +182,7 @@ struct Station : AutoPort {
     s.battery_read_ms = battery_ms;
     s.temperature_read_ms = temperature_ms;
     s.front_panel_change = front_panel;
+    s.fast_bus = sched.fast_bus();
     return s;
   }
 

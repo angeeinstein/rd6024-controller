@@ -169,6 +169,12 @@ class RecSession {
   // Every loop: the flush rule, the space rule, the maximum duration, the tail.
   void poll(RecFiles& f, int64_t now_boot, int64_t now_unix);
 
+  // Someone reads the running recording: what is not on the flash yet is written now, the open step as
+  // it stands included (a provisional record), so the reader gets everything up to this moment. At
+  // most once every kSaveNowGapMs, so a reader that asks all the time does not wear the flash.
+  static constexpr int64_t kSaveNowGapMs = 5000;
+  void save_now(RecFiles& f, int64_t now_boot);
+
   // An event raised while recording: a marker (counted and dropped after kMaxMarkers), placed at
   // event_boot, the event's own time on the boot clock (not when the recorder got to it). An event
   // from before the part started is placed at the part's start.
@@ -263,6 +269,7 @@ class RecSession {
   int64_t tail_until_ = -1;
   int failures_ = 0;
   int64_t retry_at_ = 0;
+  int64_t saved_at_ = -1;      // the last save_now() that wrote
   bool low_warned_ = false;
   bool full_ = false;          // a write found no room: end full at the next poll
   bool part_change_ = false;   // the 49.7-day part change waits for a write that failed

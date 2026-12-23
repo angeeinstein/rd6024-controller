@@ -199,6 +199,8 @@ class PollScheduler {
   // stays reserved for a retry).
   size_t free_slots() const { return kWriteQueueSize - size_ - (in_flight_ ? 1u : 0u); }
   uint8_t backoff() const { return backoff_; }
+  // Wide reads are answered and no error slowed the rate down: a program may write more often.
+  bool fast_bus() const { return wide() && backoff_ == 0; }
   int64_t status_period_ms() const;  // with the back-off
   float effective_status_hz() const { return 1000.0f / static_cast<float>(status_period_ms()); }
 

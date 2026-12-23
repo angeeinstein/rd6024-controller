@@ -271,6 +271,8 @@ the controller reconnects, which works, but shows it offline for a moment.
   afterwards, the CSV file, and who asked in the events. The connection's task left 30 KB of its 40 KB
   unused. Found and fixed in 0.1.10: `get_status` did not say whether the supply is simulated
   (only `get_info` did, as its interface `sim`), and a program's
-  recording had a step of 10 s.
+  recording had a step of 10 s. The second test (0.1.10, with an oscilloscope on the output) showed
+  two more, fixed in 0.1.11: a recording read before its first 30 s were over came back empty, and a
+  ramp went in steps of 0.57 s.
 - Still open: Benchlink's test tool against the board, the rule for a lost connection, a tripped
   protection, a load, and a charge.
