@@ -76,6 +76,10 @@ export class MockBenchlink {
   pairEnd: 'ok' | 'refused' | 'unreachable' | 'nvs' = 'ok';
   pair: NonNullable<Benchlink['pair']> = { state: 'none', text: '', again: false };
   private pairing: { at: number; hub: string } | null = null;
+  /** a restore of a backup is refused meanwhile */
+  isPairing(): boolean {
+    return this.pairing !== null;
+  }
   private pairs = 0;
   private connectAt: number | null = null;
   private failTold = false;

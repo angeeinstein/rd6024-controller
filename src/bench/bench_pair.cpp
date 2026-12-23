@@ -32,18 +32,33 @@ std::string link_secret(const std::string& link) {
   return "";
 }
 
+// "%2D" -> "-", as the library reads a benchlink:// link before it sends the secret.
+std::string percent_decoded(const std::string& s) {
+  auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  std::string out;
+  for (size_t k = 0; k < s.size(); ++k) {
+    if (s[k] == '%' && k + 2 < s.size() && hex(s[k + 1]) >= 0 && hex(s[k + 2]) >= 0) {
+      out += static_cast<char>(hex(s[k + 1]) * 16 + hex(s[k + 2]));
+      k += 2;
+    } else {
+      out += s[k];
+    }
+  }
+  return out;
+}
+
 // The hub's own sentence is shown as it is, but never with a secret in it, whatever the hub sent.
 std::string shown(const std::string& text, const std::string& link_or_code) {
   char code[kPairCodeLen + 1];
-  bool leaks;
+  bool leaks = false;
   if (parse_pair_code(link_or_code.c_str(), code, nullptr, 0)) {
     std::string bare;  // also "1234 5678"
     for (char c : text)
       if (c != ' ' && c != '-') bare += c;
     leaks = bare.find(code) != std::string::npos;
   } else {
-    const std::string secret = link_secret(link_or_code);
-    leaks = !secret.empty() && text.find(secret) != std::string::npos;
+    for (const std::string& secret : {link_secret(link_or_code), link_secret(percent_decoded(link_or_code))})
+      leaks = leaks || (!secret.empty() && text.find(secret) != std::string::npos);
   }
   if (leaks) return "Benchlink refused it. Make a new link or code in the Benchlink dashboard.";
   char cut[kTextMax + 1];

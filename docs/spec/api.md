@@ -770,8 +770,8 @@ events) is in `docs/spec/benchlink.md`.
 | Method and path | Body | Answer |
 |---|---|---|
 | `GET /api/benchlink` | | `{"benchlink": <benchlink>}` |
-| `PUT /api/benchlink` | partial `<benchlink config>` | 200 `{"benchlink"}`; 401 without admin; 422 with a sentence; 409 while the Benchlink task is not running; 500 when NVS could not store it (nothing changed) |
-| `POST /api/benchlink/pair` | `{"link": "https://…/device/connect/pair#…"}` or `{"code": "1234 5678", "hub": "benchlink.example.com"}` | 202 `{"benchlink"}`: pairing runs, `pair` says how it goes; 401 without admin; 422 with a sentence (nothing was sent); 409 while one runs; 503 without memory |
+| `PUT /api/benchlink` | partial `<benchlink config>` | 200 `{"benchlink"}`; 401 without admin; 422 with a sentence; 409 while the Benchlink task is not running or a pairing runs; 500 when NVS could not store it (nothing changed) |
+| `POST /api/benchlink/pair` | `{"link": "https://…/device/connect/pair#…"}` or `{"code": "1234 5678", "hub": "benchlink.example.com"}` | 202 `{"benchlink"}`: pairing runs, `pair` says how it goes; 401 without admin; 422 with a sentence (nothing was sent); 409 while one runs, or while the Benchlink task is not running; 503 without memory |
 
 **Pairing** asks the hub for a device ID and a key with a link or code that works once (Benchlink's
 `docs/PROTOCOL.md` 2.1). It waits up to 15 s for the hub in a task of its own. When it worked, address,
@@ -916,7 +916,7 @@ many were dropped.
 | `GET /api/health` | `{"reset_reason", "boot_count", "last_crash": {"task", "pc", "backtrace"} \| null, "heap": {...}, "tasks": [...], "boot_stages_ms": {...}}` |
 | `POST /api/system/reboot` | admin |
 | `GET /api/config` | the whole configuration as JSON (backup; no passwords): `{"wifi": {"mdns_shared", "networks": [{"ssid", "enterprise"}]}, "psu": {"limits", "sim": {"enabled", "model", "load_ohms"}, "baud", "preset_names": {"1": "..."}}, "interfaces": <interfaces config>, "mqtt": <mqtt config without password and ca>, "benchlink": <benchlink config without the key>, "notify": <notify config without token and secret; events: every known event with its effective choice, so a restore brings back exactly this selection; without admin also without the ntfy topic, the webhook address and their "on">}` |
-| `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim, then `interfaces`, `mqtt`, `notify` and `benchlink` as their own PUTs would (each optional; the first refusal stops the restore with its status and sentence; Benchlink stays off when this controller has no key for that address and device ID). Secrets that are not in the backup stay as they are on this controller. |
+| `PUT /api/config` | restore; admin; applies limits, preset names, baud (reopens the UART) and sim, then `interfaces`, `mqtt`, `notify` and `benchlink` as their own PUTs would (each optional; the first refusal stops the restore with its status and sentence; Benchlink stays off when this controller has no key for that address and device ID). Secrets that are not in the backup stay as they are on this controller. 409 while a pairing with Benchlink runs, if the backup has `benchlink` (nothing is applied). |
 | `GET /api/events?limit=100` | `[<event>...]`, newest first |
 | `POST /api/sim` | `{"enabled": bool, "model"?: "RD6024", "load_ohms"?: 10}`, admin; switches to the simulated supply at runtime. 409 while the real output is on or unknown, or writes are still queued. In simulator mode STOP is still sent to a real supply on the UART as well. |
 
