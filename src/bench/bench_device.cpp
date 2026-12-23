@@ -900,7 +900,8 @@ void BenchDevice::finish_waiting(Open& open, bool reached, std::string text) {
     be_.quick(q, a);
     if (a.status == 200 && !deserializeJson(d, a.json.data(), a.json.size(), DeserializationOption::NestingLimit(40))) {
       shaped(q.op, d);
-      if (d["text"].is<const char*>()) text += std::string(" ") + d["text"].as<const char*>();
+      const bool any = d["active"].as<bool>() || !d["outcome"].isNull();  // else: "none since the start"
+      if (any && d["text"].is<const char*>()) text += std::string(" ") + d["text"].as<const char*>();
     }
   }
   r.text(text);
@@ -1371,8 +1372,11 @@ void BenchDevice::finish_settled(Open& open, bool in_time) {
     case Op::charge_stop:
     case Op::run_stop:
       if (off && !o.text.empty()) {
-        say = o.text;
-        break;
+        r.text(o.text);
+        JsonObject j = r.json();  // as get_charge_status: there is no charge to describe
+        j["active"] = false;
+        j["text"] = o.text;
+        return r.send();
       }
       if (off) {  // its last state, with the sentence of its end
         Request q;

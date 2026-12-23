@@ -501,11 +501,12 @@ class JobTest(DeviceTest):
         n = (await self.hub.answer(long))["chunks"]
         await self.hub.wait_for(lambda m: m.get("type") == "chunk" and m["seq"] == n - 1)
         t0 = time.monotonic()  # their time starts now
-        for one, reached in ((steady, True), (late, False)):
-            r = self.data(await self.hub.answer(one))
-            self.assertEqual(r["reached"], reached)
-            self.assertGreaterEqual(r["waited_s"], 1.5)
+        r = self.data(await self.hub.answer(late))  # first: a wrong clock ends it at once
         self.assertGreater(time.monotonic() - t0, 1.2)
+        self.assertFalse(r["reached"])
+        r = self.data(await self.hub.answer(steady))
+        self.assertTrue(r["reached"])
+        self.assertGreaterEqual(r["waited_s"], 1.5)
 
     async def test_a_charge_that_waits_to_resume(self):
         await self.sim.do("waiting on")
@@ -513,7 +514,11 @@ class JobTest(DeviceTest):
         self.assertTrue(s["active"])
         self.assertIn("waits to resume", s["text"])
         self.assertFalse((await self.ok("wait_until", {"what": "charge_end", "timeout_s": 1}))["reached"])
-        self.assertIn("was waiting to resume is ended", json.dumps(await self.hub.call("stop_charge")))
+        waiting = await self.hub.send("wait_until", {"what": "charge_end", "timeout_s": 20})
+        s = await self.ok("stop_charge")
+        self.assertFalse(s["active"])
+        self.assertIn("was waiting to resume is ended", s["text"])
+        self.assertEqual(self.data(await self.hub.answer(waiting))["message"], "The charge has ended.")
         self.assertFalse((await self.ok("get_charge_status"))["active"])
 
     async def test_a_stop_ends_the_waiting(self):
