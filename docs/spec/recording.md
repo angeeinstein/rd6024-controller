@@ -122,8 +122,9 @@ without a probe) is stored as missing (NaN) in that read only. Missing data is n
 - **A reader of the running recording** (chart, CSV, a part's file, Benchlink) first makes the recorder
   task write what is not on the flash yet (`RecSession::save_now`), the open time step included, as
   a provisional record (below). Without this an 11 s program read right after its end came back
-  empty. At most once every 4 s, so a reader that asks all the time (an open recording page, every
-  5 s) costs about 17,000 block erases a day, and only as long as it asks. When the recorder task is busy for more than 3 s, the
+  empty. At most once every 4 s: an open recording page
+  (every 5 s) costs about 17,000 block erases a day, a reader that asks without a pause up to
+  21,600, and only as long as it asks. When the recorder task is busy for more than 3 s, the
   reader gets what is on the flash.
 - **Long time steps:** the 30 s rule includes the time step that is still open. A 60 s step is
   still open when its first reading is 30 s old, so it is then written as it stands: an ordinary

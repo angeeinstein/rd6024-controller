@@ -186,7 +186,8 @@ Every tick, in this order:
    `abort_if` needs missing for 10 s, the maximum duration.
 3. Each `stop_if`, judged only with the output commanded on and on a settled reading taken after
    the last write was read back: not at switch-on or right after a step (a capacitive load can show
-   CC for a moment), not with the output off. Otherwise its `for_s` time starts again. The sweep
+   CC for a moment), not with the output off. Otherwise its `for_s` time starts again. A
+   tick without a new reading changes nothing. The sweep
    builder gives its compliance condition `for_s` 0.5 s.
 4. The steps, from where it is, until one needs time:
    - `set` steps and the start of a repeat take no time; their setpoints go out as **one** write.

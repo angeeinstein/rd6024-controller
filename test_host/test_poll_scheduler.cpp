@@ -971,3 +971,32 @@ TEST(a_group_the_supply_refuses_is_given_up) {
     CHECK(clock >= 10);
   }
 }
+
+// The presets count as confirmed only when no write that touches them is on its way: queued, on the
+// wire, or put back for a retry. Other writes (a ramp's) do not matter.
+TEST(write_waiting_sees_queued_sent_and_retried_writes) {
+  PollScheduler s;
+  const uint16_t vi[] = {500, 100};
+  const uint16_t preset[] = {1, 2, 3, 4};
+  CHECK(!s.write_waiting(0, 119));
+  REQUIRE(s.queue_write(8, vi, 2) == QueueResult::queued);
+  CHECK(!s.write_waiting(80, 119));
+  CHECK(!s.write_waiting(0, 7));
+  CHECK(!s.write_waiting(10, 18));
+  CHECK(s.write_waiting(9, 18));  // only its second register
+  CHECK(s.write_waiting(0, 8));   // only its first
+  REQUIRE(s.queue_write(84, preset, 4) == QueueResult::queued);
+  CHECK(s.write_waiting(80, 119));
+  const PollTx first = s.next(0);
+  REQUIRE(first.kind == PollKind::write);
+  CHECK(s.write_waiting(8, 9));  // on the wire
+  s.on_result(first, modbus::Result::ok, 100);
+  CHECK(!s.write_waiting(8, 9));
+  const PollTx second = s.next(100);
+  REQUIRE(second.kind == PollKind::write && second.start == 84);
+  CHECK(s.write_waiting(87, 87));
+  CHECK(s.on_result(second, modbus::Result::timeout, 200) == TxOutcome::retry);
+  CHECK(s.write_waiting(80, 119));  // back in the queue
+  s.cancel_writes();
+  CHECK(!s.write_waiting(0, 119));
+}
