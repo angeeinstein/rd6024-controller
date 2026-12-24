@@ -45,6 +45,7 @@ struct Station : AutoPort {
   Guard guard;
   PendingSetpoints pending;
   std::optional<int64_t> status_ms, battery_ms, temperature_ms;
+  int64_t clock_ms = -1;  // the last read of the supply's clock
   bool wrote_since_read = false;
   bool front_panel = false;
   bool dead = false;            // the supply stopped answering
@@ -223,6 +224,7 @@ struct Station : AutoPort {
         }
         if (tx.covers(group(GroupId::battery))) battery_ms = now;
         if (tx.covers(group(GroupId::temperature))) temperature_ms = now;
+        if (tx.group == GroupId::clock) clock_ms = now;
         if (tx.group == GroupId::status) {
           status_ms = now;
           status_read = true;

@@ -798,12 +798,13 @@ void Session::check_failures() {
       error(kHardwareError, "A write to the supply failed after it was accepted (see the events).");
     }
   }
-  if (unsettled_write_ && supply_.writes_settled()) unsettled_write_ = false;
+  if (unsettled_write_ && supply_.settled_since(write_mark_)) unsettled_write_ = false;
 }
 
 void Session::wrote(const RemoteResult& r) {
   if (r.ok()) {
     unsettled_write_ = true;
+    write_mark_ = supply_.settled_mark();
     return;
   }
   error(outcome_code(r.outcome), r.text[0] != '\0' ? r.text.data() : outcome_sentence(r.outcome));
@@ -954,12 +955,12 @@ void Session::run_urgent_ahead(char* ahead, size_t len, size_t from, int64_t now
 
 void Session::process(int64_t now_ms) {
   check_failures();
-  if (opc_armed_ && supply_.writes_settled()) {
+  if (opc_armed_ && supply_.settled_since(opc_mark_)) {
     opc_armed_ = false;
     esr_ |= kEsrOpc;
   }
   if (wait_ != Wait::none) {
-    const bool settled = supply_.writes_settled();
+    const bool settled = supply_.settled_since(wait_mark_);
     if (!settled && now_ms < wait_deadline_ms_) {
       run_urgent(now_ms);
       return;
@@ -1236,13 +1237,15 @@ void Session::exec_unit(const char* text, size_t len, int64_t now_ms) {
       if (!no_params()) return;
       if (!query) {
         opc_armed_ = true;
-        if (supply_.writes_settled()) {
+        opc_mark_ = supply_.settled_mark();
+        if (supply_.settled_since(opc_mark_)) {
           opc_armed_ = false;
           esr_ |= kEsrOpc;
         }
         return;
       }
-      if (supply_.writes_settled()) {
+      wait_mark_ = supply_.settled_mark();
+      if (supply_.settled_since(wait_mark_)) {
         answer("1");
         return;
       }
@@ -1251,7 +1254,8 @@ void Session::exec_unit(const char* text, size_t len, int64_t now_ms) {
       return;
     case Id::wai:
       if (!no_params()) return;
-      if (!supply_.writes_settled()) {
+      wait_mark_ = supply_.settled_mark();
+      if (!supply_.settled_since(wait_mark_)) {
         wait_ = Wait::wai;
         wait_deadline_ms_ = now_ms + kOpcTimeoutMs;
       }

@@ -99,11 +99,13 @@ TEST(a_ramp_on_a_fast_bus_takes_fine_steps_and_the_readings_go_on) {
   REQUIRE(s.start(P(R"({"format": 1, "name": "ramp", "max_duration_s": 60, "steps": [
       {"set": {"v": 1, "i": 0.5, "on": true}}, {"hold": {"time_s": 1}},
       {"ramp": {"v": 5, "time_s": 6}}, {"hold": {"time_s": 1}}]})")).ok);
-  int64_t oldest_status = 0, oldest_temp = 0;
+  int64_t oldest_status = 0, oldest_temp = 0, clock_was = -1;
+  int clocks = 0;
   while (s.session.running() && s.clock.now_ms() < 60000) {
     s.loop_for(20);
     oldest_status = std::max(oldest_status, s.clock.now_ms() - *s.status_ms);
     oldest_temp = std::max(oldest_temp, s.clock.now_ms() - *s.temperature_ms);
+    if (s.clock_ms != clock_was) clock_was = s.clock_ms, ++clocks;
   }
   REQUIRE(s.run_to_idle(5000));
   CHECK_EQ(s.session.status().outcome, AutoOutcome::done);
@@ -123,8 +125,29 @@ TEST(a_ramp_on_a_fast_bus_takes_fine_steps_and_the_readings_go_on) {
     CHECK(widest <= 27);  // hundredths of a volt; the clock's or the settings' read makes one step longer
     CHECK(oldest_status < 700);
     CHECK(oldest_temp < 700);
+    CHECK(clocks >= 2);  // 8 s: the clock is read every 3 s or a little more
   } else {
     CHECK(v.size() <= 14);  // short reads: the half second stays, the slow groups need the rest
+  }
+}
+
+// The real supply's times: a write and a slow group's read together take about 250 ms, so a tick comes
+// without a new reading, with a write on its way, about once a second. A stop condition's time goes on.
+TEST(a_stop_condition_with_a_time_fires_during_a_ramp_at_every_answer_time) {
+  for (const int64_t latency_us : {40'000, 95'000, 100'000, 105'000, 110'000, 120'000}) {
+    for (const char* for_s : {"0.5", "1", "2"}) {
+      Station s;
+      s.transport.set_latency_us(latency_us);
+      s.sim.internal_load().set_ohms(10.0f);
+      const std::string json = std::string(R"({"format": 1, "name": "stop", "max_duration_s": 120, "steps": [
+          {"set": {"v": 1, "i": 5, "on": true}}, {"ramp": {"v": 20, "rate": 0.5}}],
+          "stop_if": [{"what": "i", "above": 0.5, "for_s": )") + for_s + "}]}";
+      REQUIRE(s.start(P(json.c_str())).ok);
+      REQUIRE(s.run_to_idle(60000));
+      CHECK_EQ(s.session.status().end, AutoEnd::stop_condition);
+      // 0.5 A is 5 V; then the time at 0.5 V/s, and at most a second for the readings and the ramp's steps.
+      CHECK_NEAR(s.v_set(), 5.3 + 0.5 * std::atof(for_s), 0.5);
+    }
   }
 }
 

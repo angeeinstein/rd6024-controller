@@ -171,8 +171,9 @@ class RecSession {
 
   // Someone reads the running recording: what is not on the flash yet is written now, the open step as
   // it stands included (a provisional record), so the reader gets everything up to this moment. At
-  // most once every kSaveNowGapMs, so a reader that asks all the time does not wear the flash.
-  static constexpr int64_t kSaveNowGapMs = 5000;
+  // most once every kSaveNowGapMs, so a reader that asks all the time does not wear the flash. Shorter than the recording page's refresh (5 s,
+  // RecordingView.tsx), so each refresh gets a save.
+  static constexpr int64_t kSaveNowGapMs = 4000;
   void save_now(RecFiles& f, int64_t now_boot);
 
   // An event raised while recording: a marker (counted and dropped after kMaxMarkers), placed at

@@ -29,6 +29,7 @@ struct FakeRemote : rdc::RemoteSupply {
   rdc::RemoteOutcome outcome = rdc::RemoteOutcome::ok;
   const char* sentence = "";
   bool settled = true;
+  uint32_t moments = 0;  // moments at which every write was confirmed
   uint32_t failures = 0;
   // The clock write the supply would end up with: the psu service only queues a write, and the
   // scheduler replaces the values of the newest queued write to the same registers
@@ -174,7 +175,8 @@ struct FakeRemote : rdc::RemoteSupply {
     if (r.ok()) queued_clock = c;  // coalesced into the newest queued clock write
     return r;
   }
-  bool writes_settled() override { return settled; }
+  uint32_t settled_mark() override { return moments; }
+  bool settled_since(uint32_t mark) override { return settled || moments != mark; }
   uint32_t write_failures() override { return failures; }
 
   bool wrote_never_write() const {

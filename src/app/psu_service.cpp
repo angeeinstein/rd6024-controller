@@ -351,6 +351,7 @@ struct Service {
     // When the last write transaction ended (-1: none since boot): *OPC? waits for a status read
     // sent after it.
     int64_t last_write_end_ms = -1;
+    uint32_t settled_moments = 0; // status reads that found every write confirmed (psu_service_settled_mark)
     int64_t presets_write_end_ms = -1; // the last one that changed a preset, or OVP/OCP (M0)
     rdc::bench::TripLatch trip;        // a tripped protection nobody has reset yet
     char trip_by[48] = "";             // who asked for its reset last
@@ -517,6 +518,7 @@ void wake_task() {
 
 void clear_pending_locked(); // below
 bool writes_settled_locked(); // below
+bool preset_write_waiting_locked();
 
 // Forgets the cached presets and settings, which the status read does not cover: after Local mode
 // or a lost link they may have been changed at the front panel, and a preset recall must never be
@@ -620,6 +622,14 @@ bool writes_settled_locked() {
     return s.sched.pending_writes() == 0 && !s.sched.write_in_flight() && !s.sched.stop_pending() && s.pending.empty() &&
            (s.last_write_end_ms < 0 ||
             s.group_read_ms[static_cast<size_t>(GroupId::status)] >= s.last_write_end_ms);
+}
+
+// A write that changes a preset is queued or on the wire. M0 holds the OVP and OCP in force; a recall
+// changes them as well.
+bool preset_write_waiting_locked() {
+    const rdc::PollScheduler &q = g_svc->sched;
+    return q.write_waiting(rdc::reg::kPreset, rdc::reg::kPreset) ||
+           q.write_waiting(rdc::reg::kPresetsFirst, rdc::reg::kPresetsFirst + 4 * 10 - 1);
 }
 
 void clear_pending_locked() {
@@ -1282,7 +1292,12 @@ void after_status_locked(const rdc::SupplyState &prev, int64_t t_ms) {
 
     // Protection trips.
     const rdc::Protection held = s.trip.latched();
-    s.trip.on_status(st.protection, st.output, writes_settled_locked());
+    // Counted here, before a program's tick on this read may queue the next write.
+    const bool settled = writes_settled_locked();
+    if (settled) {
+        s.settled_moments++;
+    }
+    s.trip.on_status(st.protection, st.output, settled);
     if (held != rdc::Protection::none && s.trip.latched() == rdc::Protection::none) {
         // Said only now that the supply reads back so, not when the reset was asked for.
         char text[120];
@@ -1566,11 +1581,11 @@ void psu_task(void *arg) {
             if (tx.group == GroupId::identity && s.state.model_id) {
                 update_model_locked();
             }
-            // With no write queued, this read shows what the supply holds, so every written
+            // With no write to a preset queued, this read shows what the supply holds, so every written
             // preset is confirmed (or, if its write was dropped, the cache shows the old values
             // the supply still has). The bus task is the only one sending, so a write queued
             // while this read was on the wire is still pending here and keeps its mark.
-            if (tx.group == GroupId::presets && s.sched.pending_writes() == 0) {
+            if (tx.group == GroupId::presets && !preset_write_waiting_locked()) {
                 s.presets_unconfirmed = 0;
             }
             if (tx.group == GroupId::status) {
@@ -4866,10 +4881,27 @@ bool psu_service_writes_settled(void) {
     return writes_settled_locked();
 }
 
+uint32_t psu_service_settled_mark(void) {
+    if (g_svc == nullptr) {
+        return 0;
+    }
+    Lock lock;
+    return g_svc->settled_moments;
+}
+
+bool psu_service_settled_since(uint32_t mark) {
+    if (g_svc == nullptr) {
+        return true;
+    }
+    Lock lock;
+    return g_svc->settled_moments != mark || writes_settled_locked();
+}
+
 // The presets (and the OVP and OCP in force, M0) were read after the last write that changed them.
+// Other writes, such as a ramp's, do not matter here.
 static bool presets_settled_locked() {
     const Service &s = *g_svc;
-    return s.presets_unconfirmed == 0 && s.sched.pending_writes() == 0 && !s.sched.write_in_flight() &&
+    return s.presets_unconfirmed == 0 && !preset_write_waiting_locked() &&
            (s.presets_write_end_ms < 0 ||
             s.group_read_ms[static_cast<size_t>(GroupId::presets)] >= s.presets_write_end_ms);
 }

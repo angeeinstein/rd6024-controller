@@ -303,12 +303,14 @@ class Session {
 
   Wait wait_ = Wait::none;
   int64_t wait_deadline_ms_ = 0;
+  uint32_t wait_mark_ = 0;  // RemoteSupply::settled_mark() when the wait began
   bool out_hold_ = false;  // the next line waits for room in the output (output_held())
   bool urgent_line_done_ = false;  // the waiting line's rest was scanned
   size_t urgent_in_pos_ = 0;       // the input up to here was scanned
   size_t urgent_extra_pos_ = 0;    // run_urgent_in's `extra` up to here was scanned
   bool quiet_ = false;
-  bool opc_armed_ = false;  // *OPC: set ESR bit 0 once the writes are settled
+  bool opc_armed_ = false;  // *OPC: set ESR bit 0 once the writes before it are settled
+  uint32_t opc_mark_ = 0;
 
   uint8_t esr_ = kEsrPon;
   uint8_t ese_ = 0;
@@ -318,6 +320,7 @@ class Session {
 
   uint32_t failures_seen_ = 0;
   bool unsettled_write_ = false;  // this session wrote, and the writes are not settled yet
+  uint32_t write_mark_ = 0;       // settled_mark() after its last write
   ClockMemo clock_memo_;          // the last SYST:DATE or SYST:TIME, until the readings show it
 };
 

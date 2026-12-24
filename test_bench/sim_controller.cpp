@@ -122,6 +122,8 @@ class Sim : public Backend {
     return true;
   }
   bool settled(bool) override { return !mute_ && static_cast<int32_t>(p_.millis() - settle_) >= 0; }
+  uint32_t settled_mark() override { return 0; }
+  bool settled_since(uint32_t, bool presets) override { return settled(presets); }
   uint32_t write_failures() override { return failures_; }
   bool update_check_done() override { return static_cast<int32_t>(p_.millis() - update_ms_) >= 0; }
 

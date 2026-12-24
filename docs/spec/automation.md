@@ -399,6 +399,10 @@ safety part is the **same code** (`SessionCore`):
   1.5 register steps, else the run ends: a lost write never leaves the supply at a setpoint the
   run did not mean.
 - **The front panel:** a changed setpoint or the output switched on at the supply ends the run.
+  During a fast ramp every status read follows a write of our own, so such a change is not told apart
+  from it: it ends the run as `external` (the read-back does not match), or the ramp's next write
+  replaces it. Output off at the supply always ends the run. The keypad is locked while the
+  controller reads the supply, so this needs someone who unlocked it on purpose.
   The output switched off is the engine's own end (`output_off`).
 - **The end:** "output off" as the scheduler's STOP write, retried until the supply confirms it.
   The output stays owned until a status read sent after the confirmation shows it off; if a later
@@ -472,9 +476,10 @@ loss, failed and refused writes, the read-back, the reboot refusal and auto-off.
 - Whether the supply keeps every new setpoint in its own memory, and what such a write costs it, is
   not known. A fast ramp now writes up to twice as often as before; a slow one (up to 20 mV or 20 mA
   a second) writes as often as before, because it only writes when the value changes by a register step.
-- How fast the RD6024's own measurement follows a new setpoint. The engines read only after the
-  write was confirmed and at least 500 ms after it; a slower measurement would make sweep points
-  and the constant-power loop read early. `settle_s` covers sweeps; constant power may need a
+- How fast the RD6024's own measurement follows a new setpoint. Constant power reads only after the
+  write was confirmed and at least 500 ms after it, a `measure` after its `settle_s`; a slower
+  measurement would make them read early. A program's `stop_if` without a `for_s` is judged on the
+  very read that confirms a write, so during a ramp it may see the value of the step before. `settle_s` covers sweeps; constant power may need a
   longer wait on the real supply.
 - Whether the supply reports CC for a moment when the output comes on or a setpoint steps up
   (capacitive loads): a sweep's compliance `stop_if` would end early. A `for_s` of 0.5 s on it is

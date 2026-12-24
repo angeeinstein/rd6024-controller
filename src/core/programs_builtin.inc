@@ -92,7 +92,7 @@ const char* const kTexts[kCount] = {
     "{\n"
     "  \"format\": 1,\n"
     "  \"name\": \"Lowest start voltage\",\n"
-    "  \"notes\": \"Raises the voltage from 0 V at 0.2 V/s (with a 1 A current limit) until the load draws more than 0.2 A: that is where it starts (a motor, a fan, an LED string). The program then ends and the result table holds one row with the voltage it took. The threshold is above 0.15 A because the RD6024 measures current to +-(0.5 % + 50 mA): a smaller one would not be a reliable sign. The ramp writes every 0.5 s in 0.1 V steps and the supply is read 5 times a second, so the value found is up to about 0.2 V above the true one; ramp more slowly for a finer answer.\",\n"
+    "  \"notes\": \"Raises the voltage from 0 V at 0.2 V/s (with a 1 A current limit) until the load draws more than 0.2 A: that is where it starts (a motor, a fan, an LED string). The program then ends and the result table holds one row with the voltage it took. The threshold is above 0.15 A because the RD6024 measures current to +-(0.5 % + 50 mA): a smaller one would not be a reliable sign. The ramp writes about every 0.25 s in 0.05 V steps (every 0.5 s in 0.1 V steps on a supply that only answers short requests), so the value found is up to about 0.1 V (0.2 V) above the true one; ramp more slowly for a finer answer.\",\n"
     "  \"max_duration_s\": 90,\n"
     "  \"end\": \"off\",\n"
     "  \"stop_if\": [{\"what\": \"i\", \"above\": 0.2}],\n"
@@ -131,7 +131,7 @@ const char* const kTexts[kCount] = {
 const size_t kLengths[kCount] = {
     843,
     2452,
-    834,
+    884,
     426,
     339,
 };

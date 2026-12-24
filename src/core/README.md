@@ -296,7 +296,7 @@ battery fast mode → master → simulated RD6024 with a battery model → `make
 → guard as `Source::charger` → write queue).
 
 - `Measurement make_measurement(LinkSnapshot, Terminal, Freshness)`: `LinkSnapshot { state*, link,
-  now_ms, status_read_ms?, battery_read_ms?, front_panel_change }`. Battery terminal: `v` = register
+  now_ms, status_read_ms?, battery_read_ms?, front_panel_change, fast_bus }`. Battery terminal: `v` = register
   33 only with battery mode on (register 32) and the battery group fresh (2.5 s); output terminal:
   the output voltage. Status values only while the status block is fresh (1.5 s) and the link is
   ok. Stale, unread or NaN values stay empty; a probe value outside −40…125 °C counts as missing;
@@ -462,7 +462,7 @@ Python twin is `tools/rec2csv.py`; the golden files in `tools/tests/data/` hold 
   parameter), `block_start(i, block_size)`, `next_block_start(size, block_size)`.
 - `rec_session.h`: `RecInfo` (info.json in memory), `RecFiles` (the file layer), `ClosedParts`,
   `RecSession` (`start`, `resume`, `add`, `poll`, `event_marker`, `note`, `session_ended`, `stop`,
-  `flush_for_reboot`, live `bytes/duration_ms/elapsed_ms/gaps/gap_ms/left_s`); `part_ran_ms()`,
+  `flush_for_reboot`, `save_now` (someone reads it), live `bytes/duration_ms/elapsed_ms/gaps/gap_ms/left_s`); `part_ran_ms()`,
   `rec_bytes_per_s()`,
   `rec_end_key()`/`parse_rec_end()`, `rec_source_key()`/`parse_rec_source()`. `RecWriter` counts its
   gaps as `scan_part()` does (`gap_runs()`, `gap_ms()`), so the running recording's statistics need
@@ -479,7 +479,8 @@ The spec is `docs/spec/instruments.md`; the firmware side is `src/app/instrument
 - `remote.h`: `RemoteMode` (`remote_mode_name()`, `parse_remote_mode()`); `RemoteSupply`, the
   supply as a remote client may use it: `readings()` (fresh values only), `set_output()`, `stop()`,
   `stop_release()`, `protection_set()`, `protection_clear()`, `preset_recall()`, `preset_put()`,
-  `settings_set()` (registers 66..72), `clock_set()`, `writes_settled()`, `write_failures()`.
+  `settings_set()` (registers 66..72), `clock_set()`, `settled_mark()`,
+  `settled_since()`, `write_failures()`.
   There is no raw register write, so no request can reach 55..62 or 256. `RemoteResult` with
   `RemoteOutcome` (`ok`, `conflict`, `refused`, `link`, `busy`). `RegisterCopy` (registers 0..119,
   the time each group was read, the link), `copy_fresh()` (status 2 s, slow groups 5 s, identity and
