@@ -1,6 +1,6 @@
 /* The mock's automation (docs/spec/api.md "Automation", docs/spec/automation.md): reading and
    checking programs with the controller's sentences, the builders, a program runner (steps,
-   nested repeats, ramps in register steps at most twice a second, wait_until, measure rows,
+   nested repeats, ramps in register steps about 4 times a second, wait_until, measure rows,
    stop_if and abort_if with their "for" times, the maximum duration, "end": "off" and "hold"),
    constant power on the simulated load, and the auto-off watcher of manual mode. Time is "run
    time": the device advances it faster than real time (autoSpeed), in steps of 0.2 s.
@@ -11,7 +11,8 @@ import type { AutoEnd, AutoOff, AutoOffConfig, Condition, Program, ProgramInfo, 
 import type { EventLevel } from '../src/api/types';
 
 export const SAMPLE_S = 0.2; // the mock's tick; the firmware reads 8 to 9 times a second
-const WRITE_S = 0.5;
+const WRITE_S = 0.5; // constant power
+const WRITE_PROGRAM_S = SAMPLE_S; // a program, on a supply that answers fast: every reading
 const V_STEP = 0.01;
 const I_STEP = 0.01;
 const I_FLOOR = 0.15;
@@ -868,7 +869,7 @@ abstract class MockRunBase {
   }
 
   protected canWrite(): boolean {
-    return this.lastWrite < 0 || this.t - this.lastWrite >= WRITE_S - 1e-9 || this.lastWrite === this.t;
+    return this.lastWrite < 0 || this.t - this.lastWrite >= WRITE_PROGRAM_S - 1e-9 || this.lastWrite === this.t;
   }
 
   abstract step(m: AutoMeas, confirmMs: number): void;

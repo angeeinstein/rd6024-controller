@@ -604,6 +604,10 @@ class Service final : public rdc::bench::Backend {
     bool settled(bool presets) override {
         return psu_service_writes_settled() && (!presets || psu_service_presets_settled());
     }
+    uint32_t settled_mark() override { return psu_service_settled_mark(); }
+    bool settled_since(uint32_t mark, bool presets) override {
+        return psu_service_settled_since(mark) && (!presets || psu_service_presets_settled());
+    }
     uint32_t write_failures() override { return psu_service_write_failures(); }
     bool update_check_done() override {
         ota_github_check_state_t st;

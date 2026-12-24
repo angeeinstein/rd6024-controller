@@ -56,6 +56,8 @@ struct LinkSnapshot {
   std::optional<int64_t> temperature_read_ms;
   // Setpoints or the output changed without a write from the controller since the last tick.
   bool front_panel_change = false;
+  // Wide status reads and no back-off (PollScheduler::fast_bus()): there is room for more writes.
+  bool fast_bus = false;
 };
 
 // The charger's view of the supply:

@@ -118,6 +118,7 @@ bool RecSession::start(RecFiles& f, const RecInfo& info, const PartHeader& heade
   tail_until_ = -1;
   failures_ = 0;
   retry_at_ = 0;
+  saved_at_ = -1;
   part_change_ = false;
   low_warned_ = false;
   full_ = false;
@@ -182,6 +183,7 @@ bool RecSession::resume(RecFiles& f, const RecInfo& stored, const PartHeader& he
   tail_until_ = -1;
   failures_ = 0;
   retry_at_ = 0;
+  saved_at_ = -1;
   part_change_ = false;
   low_warned_ = false;
   full_ = false;
@@ -350,6 +352,15 @@ bool RecSession::write_pending(RecFiles& f, int64_t now_boot) {
     return true;
   }
   return true;
+}
+
+void RecSession::save_now(RecFiles& f, int64_t now_boot) {
+  if (!active_ || parked_ || part_change_) return;
+  if (saved_at_ >= 0 && now_boot - saved_at_ < kSaveNowGapMs) return;
+  const FlushChunk c = w_.provisional();  // the pending bytes and the open step's readings
+  const bool open = c.size > 0;
+  const size_t n = open ? c.size : w_.pending();
+  if (n > 0 && write_some(f, now_boot, n, open)) saved_at_ = now_boot;
 }
 
 void RecSession::new_part_at_limit(RecFiles& f, int64_t t_ms, int64_t now_boot, int64_t now_unix) {

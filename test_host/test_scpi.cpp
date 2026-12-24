@@ -443,6 +443,37 @@ TEST(opc_query_waits_for_the_writes) {
   CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("1;12.000\n1.5000\n"));
 }
 
+// A program's ramp: its next write is queued in the step that confirms the last one, so the writes
+// are never settled when a session looks. What was written before the question counts.
+TEST(opc_ends_while_a_ramp_keeps_writing) {
+  Bench b;
+  b.cmd("*ESR?");
+  b.supply.settled = false;
+  b.supply.moments = 7;
+  b.cmd("VOLT 5;*OPC");
+  CHECK_EQ(b.cmd("*ESR?"), std::string("0\n"));
+  CHECK_EQ(b.cmd("*OPC?"), std::string(""));  // a moment before the question does not count
+  CHECK(b.s.busy());
+  b.supply.moments = 8;
+  b.s.process(b.now);
+  CHECK(!b.s.busy());
+  CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("1\n"));
+  b.s.consume(b.s.output_len());
+  CHECK_EQ(b.cmd("*ESR?"), std::string("1\n"));
+  CHECK_EQ(b.cmd("*WAI;*OPC?"), std::string(""));
+  b.supply.moments = 9;  // ends the *WAI; the *OPC? after it asks again
+  b.s.process(b.now);
+  CHECK(b.s.busy());
+  b.supply.moments = 10;
+  b.s.process(b.now);
+  CHECK_EQ(std::string(b.s.output(), b.s.output_len()), std::string("1\n"));
+  b.s.consume(b.s.output_len());
+  // Its own write was confirmed: a failure after that is somebody else's.
+  b.supply.failures = 1;
+  b.s.process(b.now);
+  CHECK_EQ(b.s.errors().size(), 0u);
+}
+
 TEST(opc_query_gives_up_after_10_s_with_an_error) {
   Bench b;
   b.supply.settled = false;

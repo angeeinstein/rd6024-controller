@@ -15,8 +15,9 @@
 //    the end's "off" is a STOP write retried until a status read shows the output off, with the
 //    30 s deadline and the STOP latch.
 //  - The engine is ticked on every status read (8 to 9 a second), and at the latest 250 ms after the
-//    last tick (so time-outs run without readings). Setpoint writes: at most one every 500 ms, and
-//    only when nothing is outstanding (write_ready).
+//    last tick (so time-outs run without readings). Setpoint writes: only when nothing is
+//    outstanding, and at most one every 500 ms, or every 200 ms for a program on a fast bus
+//    (write_ready; kAutoWriteGapMs, kAutoWriteGapFastMs).
 //  - A program that ends as done with "end": "hold" leaves the output on: its last setpoints go out,
 //    the output stays owned until they are read back (nothing outstanding, the read-back matches),
 //    then it goes back to manual. A refused or failed last write, a mismatch, or no read-back

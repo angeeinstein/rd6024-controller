@@ -38,7 +38,7 @@ Sizes on this screen count 1 KB as 1,024 bytes and 1 MB as 1,048,576 bytes (so 1
   * the 17th part: “Stopped after 16 restarts of the controller.”
   * writing failed 3 times: “The recording stopped: writing to the flash failed (…).”
 * Shortly before the space is used up an event says “Recording "Bench test": room for only 9 min more.”
-* **What a power cut costs:** the controller writes at most every 30 s (or every 4 KB), to spare the flash. A power cut loses up to the last 30 s; a clean restart (update, the Restart button) writes everything first.
+* **What a power cut costs:** the controller writes at most every 30 s (or every 4 KB), to spare the flash. Opening or downloading the running recording also writes what is there, so you get it up to that moment; while its page is open, that happens about every 5 s. A power cut loses up to the last 30 s; a clean restart (update, the Restart button) writes everything first.
 
 ## View
 

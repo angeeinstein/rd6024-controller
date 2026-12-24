@@ -45,10 +45,10 @@ owns it: the guard's single owner decides (PLAN section 3). STOP always works an
 | Number | Value | Why |
 |---|---|---|
 | Engine tick | every status read (8 to 9 a second), at the latest 250 ms after the last tick | Steps, conditions and ramps decide on the freshest reading; without readings the timeouts still run. |
-| Setpoint writes | at most one every 500 ms (2 per second), and only when no write is outstanding. One write is one Modbus transaction for V and I (registers 8–9 together), plus one for the output when it changes as well (a `set` with `on`). | The stock firmware answers fewer than 10 queries per second (PLAN 4.2). The status block takes 5 of them at 5 Hz, the slow groups (temperatures, battery/Ah/Wh, clock, settings, presets) need the rest to stay fresh within a few seconds, and STOP must always find room. Two writes per second leave both. Waiting for the read-back before the next write also means the read-back check always gets a moment to compare. |
+| Setpoint writes | only when no write is outstanding (the last one was read back), and at most one every 500 ms. A program on a fast bus (the supply answers the wide reads, and no errors: `PollScheduler::fast_bus()`) writes sooner, at the earliest after 200 ms: in practice after each status read that confirms the last write, about 4 times a second. One write is one Modbus transaction for V and I (registers 8–9 together), plus one for the output when it changes as well (a `set` with `on`). | The stock firmware answers about 9 requests per second (PLAN 4.2), and STOP must always find room. With short reads the status block takes 5 of them and the slow groups need the rest. The wide read brings the temperatures and the battery group along, so a write (143 ms) and a read (105 ms) can take turns: a ramp of 4 V in 6 s goes in steps of about 0.17 V instead of 0.38 V, with still about 4 readings a second. Constant power keeps the 500 ms, because its steps are tuned to them. Waiting for the read-back also means the read-back check always gets a moment to compare. |
 | Ramp resolution | the model's register step (RD6024: 10 mV, 10 mA) | The supply cannot hold anything finer; a smaller change is never written. |
 | Ramp lead | the ramp's value is at most 1 s of its rate (or one register step) ahead of the value last written | On a slow bus (writes outstanding, back-off) the ramp gets longer instead of jumping. |
-| Readings missing → stop | 5 s (V, I or the output state) | The scheduler calls the link "lost" after 5 s. A charge waits 10 s because it changes its setpoints slowly; a program may change them twice a second, so it must not run blind as long. |
+| Readings missing → stop | 5 s (V, I or the output state) | The scheduler calls the link "lost" after 5 s. A charge waits 10 s because it changes its setpoints slowly; a program may change them several times a second, so it must not run blind as long. |
 | A needed temperature missing → stop | 10 s | Temperatures come with the slow groups (every 1–2 s, or the probe at 1 Hz in fast mode); 10 s allows a few missed rounds. |
 | Temperature age | a reading is used up to 5 s old | The same slow groups. |
 | Status age | up to 1.5 s (`Freshness`, as for the charger) | One missed status read and some delay. |
@@ -186,7 +186,8 @@ Every tick, in this order:
    `abort_if` needs missing for 10 s, the maximum duration.
 3. Each `stop_if`, judged only with the output commanded on and on a settled reading taken after
    the last write was read back: not at switch-on or right after a step (a capacitive load can show
-   CC for a moment), not with the output off. Otherwise its `for_s` time starts again. The sweep
+   CC for a moment), not with the output off. Otherwise its `for_s` time starts again. A
+   tick without a new reading changes nothing. The sweep
    builder gives its compliance condition `for_s` 0.5 s.
 4. The steps, from where it is, until one needs time:
    - `set` steps and the start of a repeat take no time; their setpoints go out as **one** write.
@@ -399,6 +400,10 @@ safety part is the **same code** (`SessionCore`):
   1.5 register steps, else the run ends: a lost write never leaves the supply at a setpoint the
   run did not mean.
 - **The front panel:** a changed setpoint or the output switched on at the supply ends the run.
+  During a fast ramp every status read follows a write of our own, so such a change is not told apart
+  from it: it ends the run as `external` (the read-back does not match), or the ramp's next write
+  replaces it. Output off at the supply always ends the run. The keypad is locked while the
+  controller reads the supply, so this needs someone who unlocked it on purpose.
   The output switched off is the engine's own end (`output_off`).
 - **The end:** "output off" as the scheduler's STOP write, retried until the supply confirms it.
   The output stays owned until a status read sent after the confirmation shows it off; if a later
@@ -465,12 +470,17 @@ Tested only against the simulated RD6024 (`test_host/`): every step, condition a
 on a resistor and a diode, constant power on the three load models, STOP, the front panel, link
 loss, failed and refused writes, the read-back, the reboot refusal and auto-off. Not tested yet:
 
-- The poll budget with 2 setpoint writes per second on the real bus: an answer takes about 105 ms and
-  a write 143 ms, so 6 to 7 readings a second should remain. The engines' tests run with these times
-  too (`RDC_WIDE=1`).
-- How fast the RD6024's own measurement follows a new setpoint. The engines read only after the
-  write was confirmed and at least 500 ms after it; a slower measurement would make sweep points
-  and the constant-power loop read early. `settle_s` covers sweeps; constant power may need a
+- The poll budget with 4 setpoint writes per second on the real bus (since 0.1.11): an answer takes
+  about 105 ms and a write 143 ms, so about 4 readings a second should remain during a ramp. The
+  engines' tests run with these times too (`RDC_WIDE=1`). Measured with 2 writes per second
+  (0.1.10, 2026-12-23): 5.6 to 7.8 readings a second.
+- Whether the supply keeps every new setpoint in its own memory, and what such a write costs it, is
+  not known. A fast ramp now writes up to twice as often as before; a slow one (up to 20 mV or 20 mA
+  a second) writes as often as before, because it only writes when the value changes by a register step.
+- How fast the RD6024's own measurement follows a new setpoint. Constant power reads only after the
+  write was confirmed and at least 500 ms after it, a `measure` after its `settle_s`; a slower
+  measurement would make them read early. A program's `stop_if` without a `for_s` is judged on the
+  very read that confirms a write, so during a ramp it may see the value of the step before. `settle_s` covers sweeps; constant power may need a
   longer wait on the real supply.
 - Whether the supply reports CC for a moment when the output comes on or a setpoint steps up
   (capacitive loads): a sweep's compliance `stop_if` would end early. A `for_s` of 0.5 s on it is

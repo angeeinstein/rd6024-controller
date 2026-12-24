@@ -154,6 +154,14 @@ bool PollScheduler::push_front(const Entry& e) {
 
 void PollScheduler::cancel_writes() { clear_queue(); }
 
+bool PollScheduler::write_waiting(uint16_t first, uint16_t last) const {
+  const auto touches = [&](const Entry& e) { return e.start <= last && e.start + e.count > first; };
+  if (in_flight_ && touches(in_flight_entry_)) return true;
+  for (size_t k = 0; k < size_; ++k)
+    if (touches(queue_[(head_ + k) % kWriteQueueSize])) return true;
+  return false;
+}
+
 void PollScheduler::request_stop() {
   stop_pending_ = true;
   clear_queue();

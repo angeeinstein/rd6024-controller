@@ -45,6 +45,7 @@ struct Station : AutoPort {
   Guard guard;
   PendingSetpoints pending;
   std::optional<int64_t> status_ms, battery_ms, temperature_ms;
+  int64_t clock_ms = -1;  // the last read of the supply's clock
   bool wrote_since_read = false;
   bool front_panel = false;
   bool dead = false;            // the supply stopped answering
@@ -168,6 +169,7 @@ struct Station : AutoPort {
       clock.sleep_us(20000);
       return r;
     }
+    if (rdtest::wide_bench()) clock.sleep_us(38000);  // the real supply: a write takes 143 ms, a read 105
     if (tx.single()) return master.write_single(tx.start, tx.values[0]);
     return master.write_multiple(tx.start, tx.values.data(), tx.count);
   }
@@ -181,6 +183,7 @@ struct Station : AutoPort {
     s.battery_read_ms = battery_ms;
     s.temperature_read_ms = temperature_ms;
     s.front_panel_change = front_panel;
+    s.fast_bus = sched.fast_bus();
     return s;
   }
 
@@ -221,6 +224,7 @@ struct Station : AutoPort {
         }
         if (tx.covers(group(GroupId::battery))) battery_ms = now;
         if (tx.covers(group(GroupId::temperature))) temperature_ms = now;
+        if (tx.group == GroupId::clock) clock_ms = now;
         if (tx.group == GroupId::status) {
           status_ms = now;
           status_read = true;

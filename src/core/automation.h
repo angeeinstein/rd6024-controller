@@ -31,7 +31,7 @@ namespace rdc {
 
 // V, I or the output state missing this long stops an engine that owns the output (link_lost).
 // The scheduler calls the link "lost" after 5 s too; a charge waits 10 s because it changes its
-// setpoints slowly, a program may change them every 0.5 s.
+// setpoints slowly, a program may change them several times a second.
 constexpr int64_t kAutoMissingMs = 5000;
 // A temperature that an abort_if condition needs, missing this long, stops the engine
 // (probe_lost). With short reads temperatures come only every 1-2 s.
@@ -42,6 +42,12 @@ constexpr int64_t kAutoTempMaxAgeMs = 5000;
 // At most one setpoint write every 500 ms (2 per second): the stock firmware answers fewer than
 // 10 requests per second, and the readings need most of them.
 constexpr int64_t kAutoWriteGapMs = 500;
+// A program on a supply that answers wide reads without errors (LinkSnapshot::fast_bus) writes sooner:
+// as soon as the read-back confirmed the last write, so writes and status reads take turns. A write
+// takes about 143 ms and a read 105 ms, so that is about 4 writes and 4 readings a second. The wide
+// read brings the temperatures along, and the slow groups keep their turn, so nothing gets stale.
+// Constant power keeps kAutoWriteGapMs: its steps are tuned to it.
+constexpr int64_t kAutoWriteGapFastMs = 200;
 // Samples further apart than this: Ah/Wh count the higher of the two instead of the trapezoid, and
 // a condition's "for" time starts again.
 constexpr int64_t kAutoGapMs = 3000;

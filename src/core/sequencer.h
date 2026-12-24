@@ -7,7 +7,7 @@
 //  - Steps that take no time (set, the start of a repeat) run in the same tick as the step before
 //    them, and their setpoints go out as one write.
 //  - At most one setpoint write per tick, and only when the session says the write budget allows
-//    it (write_ready: nothing outstanding and kAutoWriteGapMs since the last write). A set step
+//    it (write_ready: nothing outstanding and the write gap over, automation.h). A set step
 //    waits for that; a ramp moves on the next write.
 //  - A ramp moves in register steps of the model, at its rate, while the supply is seen (fresh
 //    readings). Its value is never more than 1 s of its rate (or one register step) ahead of the

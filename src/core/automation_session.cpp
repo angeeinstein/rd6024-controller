@@ -430,7 +430,8 @@ void AutomationSession::poll(AutoPort& port, const LinkSnapshot& snap, bool owne
     apply(port, engine_abort(now, AutoEnd::external, text), now);
     return;
   }
-  const bool write_ready = settled && (last_write_ms_ < 0 || now - last_write_ms_ >= kAutoWriteGapMs);
+  const int64_t gap = kind_ == AutoKind::program && snap.fast_bus ? kAutoWriteGapFastMs : kAutoWriteGapMs;
+  const bool write_ready = settled && (last_write_ms_ < 0 || now - last_write_ms_ >= gap);
   apply(port, engine_tick(r, write_ready), now);
 }
 

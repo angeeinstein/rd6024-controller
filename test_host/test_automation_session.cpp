@@ -1,6 +1,7 @@
 // An automation run (automation_session.h) through the same loop the firmware's psu task runs:
 // scheduler -> Modbus master -> simulated RD6024 with a load -> state cache -> AutomationSession
 // -> sequencer / regulator -> guard (Source::sequence) -> write queue, with the end read back.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -72,8 +73,8 @@ TEST(a_program_with_ramp_hold_wait_until_and_repeat_runs_to_its_end) {
   CHECK_EQ(s.markers_erased, 1);
   CHECK(s.saw_event("program_started", EventLevel::info));
   CHECK(s.saw_event("program_done", EventLevel::info));
-  // On the wire: the ramp rose in 10 mV steps up to 10 V, at most 2 writes a second, then 6, 8 V
-  // three times.
+  // On the wire: the ramp rose in 10 mV steps up to 10 V, at most 2 writes a second (5 on a fast
+  // bus), then 6, 8 V three times.
   std::vector<uint16_t> v;
   std::vector<int64_t> t;
   for (const Station::Wire& w : s.wire)
@@ -85,10 +86,94 @@ TEST(a_program_with_ramp_hold_wait_until_and_repeat_runs_to_its_end) {
   size_t k = 1;
   while (k < v.size() && v[k] > v[k - 1]) ++k;
   CHECK_EQ(v[k - 1], 1000);  // 10.00 V
-  for (size_t j = 1; j < k; ++j) CHECK(t[j] - t[j - 1] >= kAutoWriteGapMs);
+  for (size_t j = 1; j < k; ++j) CHECK(t[j] - t[j - 1] >= (rdtest::wide_bench() ? kAutoWriteGapFastMs : kAutoWriteGapMs));
   const uint16_t tail[] = {600, 800, 600, 800, 600, 800};
   REQUIRE(v.size() - k == 6);
   for (size_t j = 0; j < 6; ++j) CHECK_EQ(v[k + j], tail[j]);
+}
+
+// 1 to 5 V in 6 s, as in the test on the real supply (2026-12-23), where the voltage climbed 0.38 V
+// every 0.57 s. With wide reads a write follows each confirmed one; the readings and the clock go on.
+TEST(a_ramp_on_a_fast_bus_takes_fine_steps_and_the_readings_go_on) {
+  Station s;
+  REQUIRE(s.start(P(R"({"format": 1, "name": "ramp", "max_duration_s": 60, "steps": [
+      {"set": {"v": 1, "i": 0.5, "on": true}}, {"hold": {"time_s": 1}},
+      {"ramp": {"v": 5, "time_s": 6}}, {"hold": {"time_s": 1}}]})")).ok);
+  int64_t oldest_status = 0, oldest_temp = 0, clock_was = -1;
+  int clocks = 0;
+  while (s.session.running() && s.clock.now_ms() < 60000) {
+    s.loop_for(20);
+    oldest_status = std::max(oldest_status, s.clock.now_ms() - *s.status_ms);
+    oldest_temp = std::max(oldest_temp, s.clock.now_ms() - *s.temperature_ms);
+    if (s.clock_ms != clock_was) clock_was = s.clock_ms, ++clocks;
+  }
+  REQUIRE(s.run_to_idle(5000));
+  CHECK_EQ(s.session.status().outcome, AutoOutcome::done);
+  std::vector<uint16_t> v;
+  std::vector<int64_t> t;
+  for (const Station::Wire& w : s.wire)
+    if (w.reg == reg::kVSet) v.push_back(w.value), t.push_back(w.t);
+  REQUIRE(v.size() > 5);
+  CHECK_EQ(v.front(), 100);
+  CHECK_EQ(v.back(), 500);
+  int widest = 0;
+  for (size_t k = 2; k < v.size(); ++k) widest = std::max(widest, v[k] - v[k - 1]);
+  const int64_t took = t.back() - t[1];
+  CHECK(took > 5000 && took < 7000);  // the ramp keeps its time
+  if (rdtest::wide_bench()) {
+    CHECK(v.size() >= 18);
+    CHECK(widest <= 27);  // hundredths of a volt; the clock's or the settings' read makes one step longer
+    CHECK(oldest_status < 700);
+    CHECK(oldest_temp < 700);
+    CHECK(clocks >= 2);  // 8 s: the clock is read every 3 s or a little more
+  } else {
+    CHECK(v.size() <= 14);  // short reads: the half second stays, the slow groups need the rest
+  }
+}
+
+// The real supply's times: a write and a slow group's read together take about 250 ms, so a tick comes
+// without a new reading, with a write on its way, about once a second. A stop condition's time goes on.
+TEST(a_stop_condition_with_a_time_fires_during_a_ramp_at_every_answer_time) {
+  for (const int64_t latency_us : {40'000, 95'000, 100'000, 105'000, 110'000, 120'000}) {
+    for (const char* for_s : {"0.5", "1", "2"}) {
+      Station s;
+      s.transport.set_latency_us(latency_us);
+      s.sim.internal_load().set_ohms(10.0f);
+      const std::string json = std::string(R"({"format": 1, "name": "stop", "max_duration_s": 120, "steps": [
+          {"set": {"v": 1, "i": 5, "on": true}}, {"ramp": {"v": 20, "rate": 0.5}}],
+          "stop_if": [{"what": "i", "above": 0.5, "for_s": )") + for_s + "}]}";
+      REQUIRE(s.start(P(json.c_str())).ok);
+      REQUIRE(s.run_to_idle(60000));
+      CHECK_EQ(s.session.status().end, AutoEnd::stop_condition);
+      // 0.5 A is 5 V; then the time at 0.5 V/s, and at most a second for the readings and the ramp's steps.
+      CHECK_NEAR(s.v_set(), 5.3 + 0.5 * std::atof(for_s), 0.5);
+    }
+  }
+}
+
+// Errors on the line (back-off): the half second between writes is back.
+TEST(a_ramp_writes_less_often_while_the_line_has_errors) {
+  Station s;
+  REQUIRE(s.start(P(R"({"format": 1, "name": "ramp", "max_duration_s": 60, "steps": [
+      {"set": {"v": 1, "i": 0.5, "on": true}}, {"ramp": {"v": 9, "time_s": 12}}]})")).ok);
+  s.loop_for(3000);
+  int64_t last = -1;
+  size_t slow = 0;
+  for (int k = 0; k < 6; ++k) {
+    s.transport.corrupt_next(1);
+    s.loop_for(150);
+    const size_t from = s.wire.size();
+    s.loop_for(650);
+    if (s.sched.fast_bus()) continue;
+    for (size_t w = from; w < s.wire.size(); ++w) {
+      if (s.wire[w].reg != reg::kVSet) continue;
+      if (last >= 0 && w > from) CHECK(s.wire[w].t - last >= kAutoWriteGapMs);
+      last = s.wire[w].t;
+      ++slow;
+    }
+  }
+  CHECK(slow > 0);
+  CHECK(s.session.running());
 }
 
 TEST(a_voltage_sweep_of_a_resistor_gives_ohms_law) {

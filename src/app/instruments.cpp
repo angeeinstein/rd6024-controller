@@ -370,7 +370,8 @@ class Adapter : public rdc::RemoteSupply {
                                             sizeof(err)),
                       err);
     }
-    bool writes_settled() override { return psu_service_writes_settled(); }
+    uint32_t settled_mark() override { return psu_service_settled_mark(); }
+    bool settled_since(uint32_t mark) override { return psu_service_settled_since(mark); }
     uint32_t write_failures() override { return psu_service_write_failures_for(tag_); }
 
  private:

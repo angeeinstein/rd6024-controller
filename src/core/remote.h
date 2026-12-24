@@ -103,9 +103,13 @@ class RemoteSupply {
   // The supply's clock, all six registers 48..53 as one write.
   virtual RemoteResult clock_set(const ClockValue& c) = 0;
 
-  // True when no write is queued or on the wire, every accepted setpoint was read back (or given
-  // up), and a status read sent after the last write has arrived (*OPC?, *WAI).
-  virtual bool writes_settled() = 0;
+  // *OPC?, *WAI: was every write accepted before `mark` (settled_mark() at that time) confirmed? True
+  // when, now or at some moment since, no write was queued or on the wire, every accepted setpoint
+  // was read back (or given up), and a status read sent after the last write had arrived. "Now"
+  // alone is not enough: a program's ramp queues its next write in the same step that confirms the
+  // last one, so nobody ever sees such a moment.
+  virtual uint32_t settled_mark() = 0;
+  virtual bool settled_since(uint32_t mark) = 0;
   // Counts the writes to the supply that failed since boot (a later failure of an accepted write).
   virtual uint32_t write_failures() = 0;
 };

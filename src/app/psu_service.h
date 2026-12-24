@@ -197,6 +197,11 @@ void psu_service_limits_now(psu_limits_t *out);
 // True when no write is queued or on the wire, no accepted setpoint waits for its read-back, and a
 // status read sent after the last write has arrived (SCPI *OPC?).
 bool psu_service_writes_settled(void);
+// The same for the writes accepted before the mark was taken: true now, or at some moment since. A
+// program's ramp queues its next write in the same step that confirms the last one, so "now" alone
+// would not come true before the ramp ends.
+uint32_t psu_service_settled_mark(void);
+bool psu_service_settled_since(uint32_t mark);
 // Writes to the supply that failed since boot (the write_failed event).
 uint32_t psu_service_write_failures(void);
 // The presets, and the OVP and OCP in force, were read after the last write that changed them.

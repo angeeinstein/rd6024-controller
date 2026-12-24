@@ -1003,7 +1003,8 @@ void BenchDevice::add_recording() {
 void BenchDevice::add_recording_data() {
   dev_.action("get_recording_data",
               "The values of a recording as numbers, with its markers. With more readings than max_points, each point is "
-              "the minimum, maximum and mean of several.")
+              "the minimum, maximum and mean of several. A recording that still runs comes up to now; asked again within 4 s, "
+              "its newest seconds may be missing.")
       .ui("Recording")
       .order(4)
       .string("recording_id", 11)
@@ -1314,6 +1315,7 @@ void BenchDevice::wait_settled(Reply& r, Op op, uint32_t failures, std::string t
   o->op = op;
   o->until_ms = now() + kSettleMs;
   o->failures = failures;
+  o->mark = be_.settled_mark();
   o->text = std::move(text);
   o->on = on;
   o->off_only = off_only;
@@ -1331,6 +1333,7 @@ void BenchDevice::done(uint32_t ticket, Answer&& a) {
     if ((o.op == Op::limits_set || o.op == Op::preset_put) && a.status == 200) {
       o.wait = Wait::settle;  // a lowered setpoint or the preset goes to the supply first
       o.until_ms = now() + kSettleMs;
+      o.mark = be_.settled_mark();
       return;
     }
     Reply r = o.reply;
@@ -1584,7 +1587,7 @@ void BenchDevice::tick(int64_t now_ms) {
     if (!o.reply.active()) {
       o = Open();
     } else if (o.wait == Wait::settle) {
-      const bool ok = be_.settled(changes_presets(o.op));
+      const bool ok = be_.settled_since(o.mark, changes_presets(o.op));
       if (ok || now_ms >= o.until_ms) finish_settled(o, ok);
     } else if (o.wait == Wait::stop) {
       refresh(true);

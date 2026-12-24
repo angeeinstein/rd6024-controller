@@ -128,6 +128,10 @@ class Backend {
   // Every accepted setting has reached the supply and the state was read after it; with `presets`, the
   // presets and the OVP and OCP in force too.
   virtual bool settled(bool presets) = 0;
+  // The same for the settings accepted before `mark` was taken, now or at some moment since (a program
+  // that changes its setpoints all the time never leaves a quiet moment to be seen).
+  virtual uint32_t settled_mark() = 0;
+  virtual bool settled_since(uint32_t mark, bool presets) = 0;
   // Settings that did not reach the supply since the start: it did not take them, or a STOP or Local
   // mode dropped them on the way.
   virtual uint32_t write_failures() = 0;
@@ -180,6 +184,7 @@ class BenchDevice {
     uint32_t ticket = 0;
     int64_t until_ms = 0;
     uint32_t failures = 0;
+    uint32_t mark = 0;                     // Backend::settled_mark() once the setting was given
     std::string text;                      // a sentence to go with the answer
     std::optional<float> v_set, i_set;     // before new limits: which setpoints were lowered
     std::optional<bool> on;                // what set_output was asked for

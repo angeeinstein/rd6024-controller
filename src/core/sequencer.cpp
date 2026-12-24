@@ -143,15 +143,17 @@ AutoCommand Sequencer::tick(const AutoReading& r, bool write_ready) {
   // stop_if (a sweep's compliance) is judged only with the output commanded on and on a settled
   // reading taken after the last write: not at switch-on or right after a step, when a capacitive
   // load can show CC for a moment, and not on the output being off. Otherwise its time starts again.
-  // (A tick without a new status read changes nothing.)
+  // A tick without a new status read (250 ms after the last one, when a write and a slow group's read
+  // came in between) changes nothing: the write on its way then is judged with the next reading.
   const bool judge = on_cmd_ && rel.settled && last_write_t_ >= 0 && t > last_write_t_;
   for (size_t k = 0; k < prog_.stop_if.count; ++k) {
     const Condition& c = prog_.stop_if.list[k];
+    if (!rel.new_status && on_cmd_) continue;
     if (!judge) {
       stop_watch_[k].reset();
       continue;
     }
-    if (!rel.new_status || !stop_watch_[k].update(c, rel, energy_.ah(), energy_.wh())) continue;
+    if (!stop_watch_[k].update(c, rel, energy_.ah(), energy_.wh())) continue;
     if (rel.v && rel.i) {
       ResultRow row;
       row.t_ms = t;
